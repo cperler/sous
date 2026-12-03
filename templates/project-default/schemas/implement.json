@@ -9,10 +9,23 @@
       "type": "array",
       "items": {"type": "string"}
     },
+    "commits": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "#590: SHAs (full or abbreviated, nothing else in the string) of the commits THIS stage made; empty or omitted when it made none. The engine fails the stage when one is not on the branch."
+    },
     "summary": {"type": "string"},
     "committed": {
       "type": "boolean",
-      "description": "true when the change was committed. false ONLY when the work is already done on the base and no commit was needed (#682): the engine then ends the task as no_change_needed and posts `summary` on the source issue. Never false for unfinished or blocked work."
+      "description": "true when the change was committed. false ONLY when the work is already done on the base and no commit was needed (#682): the engine then ends the task as no_change_needed and posts `summary` on the source issue. Never false for unfinished work; for blocked work set `blocked_reason`."
+    },
+    "blocked_reason": {
+      "type": ["string", "null"],
+      "description": "why the task cannot be done as specified, and what a human must decide. A non-blank value parks the task at the human gate (#707), whatever `committed` says. Null or absent when the work was done, or was already done on the base."
+    },
+    "pr_notes": {
+      "type": ["string", "null"],
+      "description": "text the task spec, or a review issue, asks the PR to state (#661), in Markdown without a heading. DELIVER puts it in the PR description under `## Notes`. A non-blank value replaces the notes an earlier pass recorded; null or absent keeps them."
     }
   },
   "additionalProperties": true

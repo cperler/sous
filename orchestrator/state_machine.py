@@ -28,7 +28,7 @@ from .schemas.enums import (
     StageStatus,
 )
 from .schemas.status import ResumeCursor, StageRecord, Task
-from .schemas.work import StageResult
+from .schemas.work import Metered, StageResult
 
 
 def plan_pipeline(task: Task) -> None:
@@ -145,7 +145,7 @@ def apply_result(
     *,
     now: str,
     cost_usd: float | None,
-    metered: bool = True,
+    metered: Metered = True,
     iteration: int | None = None,
     parallel_safe_paths: Sequence[str] = (),
 ) -> FoldNotices:
@@ -154,7 +154,7 @@ def apply_result(
     ``cost_usd`` and ``metered`` travel TOGETHER (#319) — they are the ledger row's own
     two fields and mean nothing apart. ``metered=False`` says the cost is an unknown, not
     a measured zero, so a consumer of the task doc can render it honestly instead of as a
-    confident ``$0.0000``. Defaulting to True keeps every existing call site's meaning.
+    confident ``$0.0000``; ``"estimated"`` (#616) says it is a floor. Defaulting to True keeps every existing call site's meaning.
 
     ``parallel_safe_paths`` is the project adapter's glob list (#628), passed in so the fold
     stays pure; only a SCOPE result reads it.
@@ -174,8 +174,8 @@ def apply_result(
     rec.lane = result.lane_used.execution_mode
     rec.cost_usd = cost_usd
     rec.metered = metered
-    rec.input_tokens = result.token_usage.input
-    rec.output_tokens = result.token_usage.output
+    rec.input_tokens = result.total_usage.input
+    rec.output_tokens = result.total_usage.output
     rec.output = result.structured_output
     rec.attempt = result.attempt
     if iteration is not None:
@@ -260,6 +260,8 @@ _MAX_STR = 2000  # a single string value
 _MAX_ITEM_STR = 500  # a string element inside a list value (the default per-item cap)
 _MAX_LIST = 40  # elements kept from a list value
 _MAX_CONTEXT_BYTES = 16_384  # whole-context ceiling
+# #661: Task.pr_notes. Well under GitHub's 65,536-character PR body, which the issue text shares.
+_MAX_PR_NOTES = 8000
 _MAX_DROPPED_VALUE = 200  # a dropped pr_* value / its reason, in a drop notice (#201)
 # #591: Task.baseline_lint entries kept. Generous because a repo can carry hundreds of old lint
 # errors, and bounded because the task doc is rewritten on every update. An entry past the cap
@@ -453,6 +455,8 @@ def _absorb_outputs(
                         "value": _bound_dropped_value(out[field]),
                         "reason": _short_validation_reason(exc),
                     })
+    if result.stage is Stage.IMPLEMENT:
+        _absorb_pr_notes(task, out, dropped, truncations)
     # Generalized fold: every whitelisted key present in the result, bounded.
     engine_lane = result.lane_used.execution_mode is ExecutionMode.ENGINE
     for key in CONTEXT_KEYS.get(result.stage, ()):
@@ -505,6 +509,35 @@ def _absorb_outputs(
         file_claims=file_claims, relaxed_claims=relaxed_claims, budgets=budgets,
         baseline_refreshes=[],
     )
+
+
+def _absorb_pr_notes(
+    task: Task,
+    out: dict,
+    dropped: list[dict[str, str]],
+    truncations: list[dict[str, object]],
+) -> None:
+    """Fold IMPLEMENT's ``pr_notes`` onto the task (#661), adding to the caller's notices.
+
+    A non-blank value replaces what an earlier pass recorded. Null, blank or absent keeps it: a
+    fix cycle that only changes code has nothing new to say, and codex must send null for a field
+    it does not use. An attempt that reported itself blocked made no change to describe."""
+    notes = out.get("pr_notes")
+    blocked = out.get("blocked_reason")
+    if notes is None or (isinstance(blocked, str) and blocked.strip()):
+        return
+    if not isinstance(notes, str):
+        dropped.append({"field": "pr_notes", "value": _bound_dropped_value(notes),
+                        "reason": "not a string"})
+        return
+    notes = notes.strip()
+    if not notes:
+        return
+    if len(notes) > _MAX_PR_NOTES:
+        truncations.append({"field": "pr_notes", "part": "value", "kept_chars": _MAX_PR_NOTES,
+                            "dropped_chars": len(notes) - _MAX_PR_NOTES})
+        notes = notes[:_MAX_PR_NOTES] + " … [truncated]"
+    task.pr_notes = notes
 
 
 def _tail_notice(field: str, total: int, kept: int) -> list[dict[str, object]]:
@@ -746,6 +779,73 @@ def deliver_push_mismatch(checkpoint_sha: str, remote_sha: str | None, branch: s
         f"{branch}` and confirm with `git ls-remote origin refs/heads/{branch}`; a "
         "remote-tracking ref (`origin/<branch>`, `git log origin/...`) can be stale after a "
         "bare-refspec `git fetch` and is not proof of a push."
+    )
+
+
+# #590: the stages that commit, so the ones whose reported work must be on the branch. INTAKE is
+# absent: it creates the branch, and has no worktree in the task context yet.
+CLAIM_CHECKED_STAGES: frozenset[Stage] = frozenset(
+    {Stage.IMPLEMENT, Stage.SIMPLIFY, Stage.OPTIMIZE, Stage.TEST, Stage.DELIVER}
+)
+_MAX_CLAIMED_FILES_SHOWN = 10
+_SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+
+
+class StageClaims(NamedTuple):
+    """What a stage's output says it landed (#590). ``malformed`` holds the reported SHAs that
+    are not SHAs, shortened, so the engine can say it could not check them."""
+
+    files: list[str]
+    shas: list[str]
+    malformed: list[str]
+
+
+def stage_claims(result: StageResult) -> StageClaims:
+    """Read a result's structured claims: ``files_changed``, ``commits``, and the checkpoint
+    SHA the runner stamped. Prose is never read, so a stage that reports neither field claims
+    nothing. Tolerant of any shape a model returns. Only a bare hex string counts as a SHA,
+    which also keeps anything option-shaped away from git."""
+    out = result.structured_output or {}
+    raw_files, raw_commits = out.get("files_changed"), out.get("commits")
+    files = (
+        [f.strip() for f in raw_files if isinstance(f, str) and f.strip()]
+        if isinstance(raw_files, list) else []
+    )
+    reported = list(raw_commits) if isinstance(raw_commits, list) else []
+    if stamped := (result.checkpoint or {}).get("sha"):
+        reported.insert(0, stamped)
+    shas: list[str] = []
+    malformed: list[str] = []
+    for item in reported:
+        text = item.strip() if isinstance(item, str) else repr(item)
+        if not isinstance(item, str) or not _SHA_RE.fullmatch(text):
+            malformed.append(text[:80])
+        elif text not in shas:
+            shas.append(text)
+    return StageClaims(files, shas, malformed)
+
+
+def empty_range_reason(stage: Stage, files: Sequence[str], commit_range: str) -> str:
+    """Why a stage that reported ``files`` over a range with no commits fails (#590). It is the
+    retry's learning, so it says what did not land and what to do about it."""
+    shown = ", ".join(f[:200] for f in files[:_MAX_CLAIMED_FILES_SHOWN])
+    if len(files) > _MAX_CLAIMED_FILES_SHOWN:
+        shown += f" (+{len(files) - _MAX_CLAIMED_FILES_SHOWN} more)"
+    return (
+        f"stage claim check: {stage.value} reported changes to {shown}, but it added no commit "
+        f"to the branch ({commit_range} is empty), so none of that work landed. Redo the change, "
+        "commit it, and confirm with `git status` and `git log` that the commit is there. If "
+        "this pass has nothing to add, return files_changed=[]."
+    )
+
+
+def off_branch_reason(stage: Stage, sha: str, head: str) -> str:
+    """Why a stage that reported a commit missing from the branch fails (#590)."""
+    return (
+        f"stage claim check: {stage.value} reported commit {sha}, which is not on the branch "
+        f"(HEAD is {head}), so later stages would not have that work. Redo the change on the "
+        f"task branch, and confirm with `git merge-base --is-ancestor <sha> HEAD` that each "
+        "commit you report is there."
     )
 
 

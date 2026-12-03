@@ -10,10 +10,11 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import jsonschema
 import pytest
 
 from adapters.project.email_sink import render_body, render_subject
-from orchestrator.alerting import NOTIFY_RUN_FINALIZED, NOTIFY_TASK_COMPLETED
+from orchestrator.alerting import NOTIFY_RUN_FINALIZED, NOTIFY_TASK_BLOCKED, NOTIFY_TASK_COMPLETED
 from orchestrator.batch_plan import apply_plan
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.engine import Engine
@@ -27,6 +28,9 @@ from orchestrator.schemas.enums import (
     StageStatus,
     TaskState,
 )
+from orchestrator.schemas.stage_schemas import load_stage_schema
+from orchestrator.schemas.status import Learning
+from orchestrator.stages import render_prompt
 from orchestrator.status_store import StatusStore
 from tests.conftest import FakeProject, make_result
 
@@ -110,6 +114,8 @@ def _finish(eng: Engine, task_id: str) -> list[Stage]:
     while (work := eng.next_work("r1", task_id)) is not None:
         stages.append(work.stage)
         out = eng.project.setup_task(task_id) if work.stage is Stage.INTAKE else None
+        if work.stage is Stage.IMPLEMENT:
+            eng.project.commit(task_id)  # the default output claims a file (#590)
         eng.record("r1", make_result(work, structured_output=out))
     return stages
 
@@ -399,3 +405,161 @@ def test_the_batch_breaker_ignores_no_change_endings(eng, wt_project, failing, s
         "r1", lambda items: [dispatch(w) for w in items]
     )
     assert eng.store.load_run("r1").state.value == state
+
+
+# --- blocked is not "already done" (#707) ----------------------------------------------------
+
+BLOCKED = "The spec needs the v2 export API, which does not exist. Decide: build it or drop it."
+
+
+def _blocked(eng: Engine, task_id: str, **output) -> dict:
+    return _no_change(eng, task_id, **{"blocked_reason": BLOCKED, **output})
+
+
+def test_a_blocked_implement_on_the_lite_lane_parks_and_holds_its_dependents(
+    tmp_path, wt_project
+) -> None:
+    """Lite has no SCOPE to say ``feasible: false``, so this is its only way to say "I can't".
+    The branch is empty and clean: without the reason, git would confirm a no-change ending."""
+    root = tmp_path / "lite"
+    eng = Engine(StatusStore(root), CostLedger(root / "stage-costs.jsonl"), wt_project)
+    eng.create_run("r1", ExecutionLane.LITE)
+    eng.add_task("r1", "t1")
+    eng.add_task("r1", "t2", depends_on=["t1"])
+    out = _blocked(eng, "t1")
+
+    task = eng.store.load_task("r1", "t1")
+    assert Stage.SCOPE not in task.pipeline
+    assert out["outcome"] == "implement_blocked_held"
+    assert out["task_state"] == "blocked_on_human"
+    assert task.stages[Stage.TEST].status is StageStatus.PENDING
+    assert eng.next_work("r1", "t1") is None
+    assert eng.dispatchable("r1") == []
+    assert eng.store.load_run("r1").state is RunState.RUNNING
+    assert [e["blocked_reason"] for e in _events(eng, "implement_blocked")] == [BLOCKED]
+    assert not _events(eng, "task_no_change_needed")
+    assert not _events(eng, "no_change_unconfirmed")
+    assert wt_project.task_source.notes == []
+    [alert] = [p for p in wt_project.notified if p["kind"] == NOTIFY_TASK_BLOCKED]
+    assert alert["gate"] == "implement_blocked_held" and alert["reason"] == BLOCKED
+
+
+def test_approving_a_blocked_implement_runs_it_again_in_the_same_worktree(eng) -> None:
+    eng.add_task("r1", "t1")
+    work = _to_implement(eng, "t1")
+    # An earlier checkpoint is what a FAILED stage's retry would normally reset to.
+    eng.store.update_task(
+        "r1", "t1", lambda t: setattr(t, "last_checkpoint", {"tag": "good", "sha": "abc"})
+    )
+    eng.record("r1", make_result(
+        work, structured_output={**NO_CHANGE, "blocked_reason": BLOCKED}, session_ref="s-blocked"
+    ))
+    eng.approve("r1", "t1", approved_by="craig")
+
+    again = eng.next_work("r1", "t1")
+    assert again.stage is Stage.IMPLEMENT and again.attempt == 1
+    assert BLOCKED in again.prompt and "A human has since released it" in again.prompt
+    assert again.reset_to is None  # a human may have fixed the blocker in the worktree
+    assert again.session_ref is None
+    _assert_continued(eng, eng.record("r1", make_result(again)))
+
+
+def test_a_blocked_implement_settles_no_learning_until_its_rerun_succeeds(eng, wt_project) -> None:
+    """#666 retires learnings when a stage succeeds. A blocked IMPLEMENT reports SUCCESS but
+    did not do the work, so the re-run must still see them, and then retire the blocker too."""
+    eng.add_task("r1", "t1")
+    work = _to_implement(eng, "t1")
+    eng.store.update_task("r1", "t1", lambda t: t.learnings.extend([
+        Learning(kind="base_conflict", stage=Stage.DELIVER, text="resolve the conflict"),
+        Learning(kind="review_rejection", stage=Stage.REVIEW, text="fix the finding"),
+    ]))
+    sha = wt_project.commit("t1", "scrap.txt")
+    eng.record("r1", make_result(
+        work, structured_output={**NO_CHANGE, "blocked_reason": BLOCKED},
+        checkpoint={"tag": "blocked", "sha": sha},
+    ))
+    conflict, finding, blocker = eng.store.load_task("r1", "t1").learnings
+    assert (conflict.resolved, finding.applied_sha, blocker.resolved) == (False, None, False)
+
+    eng.approve("r1", "t1", approved_by="craig")
+    again = eng.next_work("r1", "t1")
+    assert "resolve the conflict" in again.prompt and BLOCKED in again.prompt
+    wt_project.commit("t1")
+    eng.record("r1", make_result(again))
+    conflict, _, blocker = eng.store.load_task("r1", "t1").learnings
+    assert conflict.resolved and blocker.resolved
+
+
+def test_rejecting_a_blocked_implement_blocks_its_dependents(eng) -> None:
+    eng.add_task("r1", "t1")
+    eng.add_task("r1", "t2", depends_on=["t1"])
+    _blocked(eng, "t1")
+    eng.reject("r1", "t1", rejected_by="craig", reason="drop it")
+    assert eng.store.load_task("r1", "t1").state is TaskState.CLOSED_INFEASIBLE
+    assert eng.store.load_task("r1", "t2").state is TaskState.CASCADE_BLOCKED
+
+
+@pytest.mark.parametrize("reason", [None, "", "  \n", False, ["x"]])
+def test_only_a_stated_reason_parks(eng, reason) -> None:
+    eng.add_task("r1", "t1")
+    assert _blocked(eng, "t1", blocked_reason=reason)["outcome"] == "task_no_change_needed"
+    assert not _events(eng, "implement_blocked")
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_a_blocked_fix_cycle_parks_whatever_the_branch_holds(eng, wt_project, committed) -> None:
+    eng.add_task("r1", "t1")
+    work = _to_implement(eng, "t1")
+    sha = wt_project.commit("t1")
+    good = {"tag": "good", "sha": "abc"}
+
+    def delivered(t) -> None:
+        t.pr_number, t.last_checkpoint = 1, good
+
+    eng.store.update_task("r1", "t1", delivered)
+    out = eng.record("r1", make_result(
+        work,
+        structured_output={**NO_CHANGE, "committed": committed, "blocked_reason": BLOCKED},
+        checkpoint={"tag": "blocked", "sha": sha},
+    ))
+    assert out["outcome"] == "implement_blocked_held"
+    # A blocked attempt's commits are not a known-good state to reset to.
+    assert eng.store.load_task("r1", "t1").last_checkpoint == good
+
+
+def test_a_blocked_implement_with_scraps_is_not_also_an_unconfirmed_no_change(
+    eng, wt_project
+) -> None:
+    eng.add_task("r1", "t1")
+    work = _to_implement(eng, "t1")
+    (wt_project.worktree("t1") / "scrap.txt").write_text("an abandoned try\n")
+    out = eng.record("r1", make_result(
+        work, structured_output={**NO_CHANGE, "blocked_reason": BLOCKED}
+    ))
+    assert out["outcome"] == "implement_blocked_held"
+    assert not _events(eng, "no_change_unconfirmed")
+
+
+def test_a_failed_implement_with_a_reason_still_retries(eng) -> None:
+    eng.add_task("r1", "t1")
+    work = _to_implement(eng, "t1")
+    out = eng.record("r1", make_result(
+        work, status=ResultStatus.FAILURE, error="boom",
+        structured_output={**NO_CHANGE, "blocked_reason": BLOCKED},
+    ))
+    assert out["outcome"] == "stage_failed_will_retry"
+    assert not _events(eng, "implement_blocked")
+
+
+def test_the_implement_contract_names_blocked_reason() -> None:
+    schema = load_stage_schema("implement")
+    for extra in ({}, {"blocked_reason": None}, {"blocked_reason": BLOCKED}):
+        jsonschema.validate({**NO_CHANGE, **extra}, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**NO_CHANGE, "blocked_reason": 3}, schema)
+    assert "`blocked_reason`" in render_prompt(Stage.IMPLEMENT, task_id="t1", title="x", body="")
+    repo = Path(__file__).resolve().parent.parent
+    for persona in (".claude/agents/generic-implementer.md",
+                    ".codex/agents/generic-implementer.toml",
+                    "templates/project-default/agents/generic-implementer.md"):
+        assert "set `blocked_reason`" in (repo / persona).read_text()

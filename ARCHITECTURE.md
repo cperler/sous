@@ -260,6 +260,22 @@ so its cost and failures are visible without restoring the old opaque quality lo
   completion-time PR check (`completion_pr_invalid`) stays as the backstop for what
   this cannot see, such as a PR closed or retargeted after DELIVER.
 
+- **A stage's reported work must be on the branch (#590, #543).** A stage can report a change
+  that never landed (the edit did not apply, the commit printed "nothing to commit"), and later
+  stages trust the report. So the engine checks IMPLEMENT, SIMPLIFY, OPTIMIZE, TEST and DELIVER
+  with git before it absorbs a success (`Engine._stage_claim_gate`). Only structured fields are
+  claims: `files_changed`, `commits` (the SHAs the stage made), and the runner's checkpoint SHA.
+  Prose is never read, and a TEST that only ran tests reports neither field and passes. Two
+  checks run. Listed files need at least one commit since the previous checkpoint, and every
+  reported SHA must be an ancestor of HEAD. A confirmed false claim fails the stage
+  (warning-grade `stage_claim_false`), and the ordinary retry is told what did not land. It
+  spends the normal budget and is never classified as infra. When git cannot answer, the stage
+  stands with a warning-grade `stage_claim_unverified`. IMPLEMENT keeps three outcomes apart: a
+  `blocked_reason` parks the task (#707); `committed: false` over a clean worktree is a pass
+  with nothing to add, which may end the task as `no_change_needed` (#682); anything else that
+  lists files with no commit is a false claim. The check runs before OPTIMIZE's benchmark gate,
+  so a commit the engine itself reverts is never blamed on the stage.
+
 - **DELIVER's PR must target the project's base branch (#667).** A dependent task's worktree is
   cut from its dependency's branch, and a PR opened against that branch merges nowhere useful and
   closes no issue. `base_sync.base_branch_name` resolves the base the engine already syncs the
@@ -307,6 +323,16 @@ so its cost and failures are visible without restoring the old opaque quality lo
   Decomposition children do not inherit the setting: each child's PR closes its own new issue, and
   no PR names the parent's. Closing keywords in commit messages are not covered: GitHub honors them
   at merge, and only the PR description gets repaired.
+
+- **Text the task asks the PR to state (#661).** IMPLEMENT returns it as the optional `pr_notes`,
+  stored on `Task.pr_notes`. A fix cycle is shown the recorded text; a non-blank value replaces it,
+  and null or absent keeps it. DELIVER puts it in the PR description as one marked `## Notes` block
+  (`orchestrator/pr_notes.py`). The engine-lane runner also replaces that block in a PR that is
+  already open, with or without new commits, and fails the stage if it cannot; on a model lane the
+  prompt asks for the same. The keep-open keyword rewrite above covers the notes. When the task's
+  title or body matches the adapter's optional `pr_notes_pattern` (default: the words "in the PR")
+  and there are no notes, DELIVER emits a warning-grade `pr_notes_missing` and the completion note
+  says to check the PR before merging. It never fails the stage.
 
 - **Who writes which docstrings (#382).** IMPLEMENT owns design rationale (why a choice was
   made). DELIVER's `docstring` agent owns API description (contracts, and refreshing docs
@@ -456,7 +482,11 @@ so its cost and failures are visible without restoring the old opaque quality lo
   model/attempt does not answer the outstanding dispatch is refused (`ContractError`) and
   audited as a warning-grade `result_rejected` event — never folded silently (#311). Cost
   is computed from the engine's own
-  `model_table`, never the runner's self-report (`orchestrator/cost_ledger.py`).
+  `model_table`, never the runner's self-report (`orchestrator/cost_ledger.py`). A headless
+  claude call killed before its final usage report is priced from the per-message usage in its
+  stream, and its row says `metered: "estimated"` (#616). It counts toward the run total and
+  `--budget-usd`, as a floor (streamed output counts read low), and every total that includes
+  one says so. With no usable usage in the stream the row stays `metered: false`, cost unknown.
 - **Context plane.** Stages hand data forward through an engine-owned whitelist, not free
   text: `CONTEXT_KEYS` in `state_machine.py` names exactly which structured keys each stage
   folds into `task.context` (e.g. intake → `branch`/`worktree`/`baseline_failures`/
@@ -496,7 +526,9 @@ conversation:
   order, translating local `depends_on` ids into real `Depends-on: #N` refs.
 - **batch-plan** (`orchestrator/batch_plan.py`, `schemas/batch_plan.json`) — a pile of
   *already-filed*, independently-authored issues → a validated dependency-ordered plan
-  applied to a run via `Engine.add_task`. Reuses spec-intake's DAG validation, over the plan
+  applied to a run via `Engine.add_task`. `candidates` gives the planner each issue's body with
+  the same bounded comments the task will get (#641), and the default-branch commits that
+  already name the issue (#677). Reuses spec-intake's DAG validation, over the plan
   and the run's existing graph together. An edge to a task already in the run is kept, one to a
   closed issue outside it is reported and needs no scheduling, and any other fails unless
   `--drop-external-deps` is passed (#678). `Engine.add_dependency` (`add-dependency`) adds an
@@ -594,7 +626,8 @@ never satisfy.
   no cross-provider fallthrough — a bad argv is a harness bug to fix, not a provider to route
   around — and it is evented error-grade as `stage_invocation_rejected`.
 - **Human approval gate.** A task parks in the non-terminal `BLOCKED_ON_HUMAN` state — via an
-  explicit `hold`, a scope stage reporting `feasible=false`, or exhausted fix cycles — and the
+  explicit `hold`, a scope stage reporting `feasible=false`, an IMPLEMENT reporting a
+  `blocked_reason` (#707; `approve` re-runs IMPLEMENT), or exhausted fix cycles — and the
   run cannot silently complete past it. The only exits are `Engine.approve()` (writes a durable
   approval artifact recording who/what) and `Engine.reject()` (task ends
   `completed_with_rejections`, rejection surfaced to the task source). This is the engine-side
@@ -620,7 +653,9 @@ never satisfy.
   review confirms the claim, so the engine posts IMPLEMENT's summary on the source issue, puts it
   on the `task_completed` alert (`no_change_summary`), and leaves the issue open for a human. A
   fix cycle that adds nothing to a branch with commits or a PR continues as before (#168). A claim
-  git cannot confirm also continues, with a `no_change_unconfirmed` warning event.
+  git cannot confirm also continues, with a `no_change_unconfirmed` warning event. An IMPLEMENT
+  that sets `blocked_reason` is never a no-change claim: the task parks at the human gate, and its
+  dependents wait (#707).
 - **Retire path for a superseded run.** `Engine.retire()` (`orchestrator retire`) finalizes a
   whole run the human deliberately SUPERSEDED — the issue was amended and the batch rebuilt
   as a successor run. It is run-level, needs NO lease (the common case is a cleanly-recorded
@@ -892,7 +927,7 @@ than overwriting the earlier pass's.
   links, current stage and time in it, model, stream active/stalled/none (or waiting, naming the
   tasks and shared files, when parked at the same-file gate; #538), a per-stage list with
   status and cost, dependencies and what the task waits on), a plain-words driver summary, a
-  cost breakdown by task and stage with unmetered counts, and recent events as sentences;
+  cost breakdown by task and stage with unmetered and estimated counts, and recent events as sentences;
   attention items (blocked, parked, paused, failed task, budget, unreadable, stale) carry the
   exact commands that resolve them. `dashboard_render.py` renders it for the console in the
   order an operator asks — needs you, running now, progress by project, cost with account
@@ -909,7 +944,8 @@ than overwriting the earlier pass's.
   `--heartbeat-interval` seconds while stages run (from a background thread, naming them in
   `running`; state `running_engine_stage` when one is on the ENGINE lane, #600) and while
   sleeping (naming the wait reason and the utilization that gated it), so a driver that is
-  busy or waiting out a capacity stall is distinguishable from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped for a last-gasp exit record and
+  busy or waiting out a capacity stall is distinguishable from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped to end the driver's child
+  processes (`orchestrator/process_tree.py`, #601) and write a last-gasp exit record, and are
   then re-raised unchanged. `status`'s `driver` block merges the #313 pid claim with the
   log's last heartbeat (`alive`, `heartbeat_age_s`, `last_state`), so a dead driver does
   not present identically to a working one. "Same host" for that claim, and for a queue
@@ -958,8 +994,8 @@ than overwriting the earlier pass's.
   off the run's own store root so they paste and run. The email sink leads a park mail with
   ACTION NEEDED and prints that block above the cost/stage detail. All three park paths route
   through it — the `next_work` `hold_before` checkpoint, `record`'s autonomous park
-  (scope-infeasible, review-rejected-held, review-fixup-held) and `_hold_decomposition`,
-  which until #409 parked an umbrella with no alert at all. It fires ONCE per park episode:
+  (scope-infeasible, implement-blocked, review-rejected-held, review-fixup-held) and
+  `_hold_decomposition`, which until #409 parked an umbrella with no alert at all. It fires ONCE per park episode:
   the dedupe key `<stage>:<gate>` is persisted on the task doc (`notified_blocks`) and tested
   inside the store mutation, because engine memory does not survive the CLI rebuild a resumed
   driver performs — and it is cleared by `approve`, so a later re-park at the same stage

@@ -114,12 +114,14 @@ def test_local_file_resolve_supports_string_and_structured_comments(tmp_path) ->
         )
     )
 
-    spec = LocalFileTaskSource(path).resolve("t1")
+    source = LocalFileTaskSource(path)
+    spec = source.resolve("t1")
 
     assert "Plain correction" in spec.body
     assert "### Comment by @maintainer — 2026-08-07T10:00:00Z" in spec.body
     assert "(edited 2026-08-07T10:30:00Z)" in spec.body
     assert "Structured correction" in spec.body
+    assert [task.body for task in source.list_tasks()] == [spec.body]  # the planner's view (#641)
 
 
 def test_comment_edit_is_stale_and_refreshes_the_next_prompt(tmp_path, project) -> None:

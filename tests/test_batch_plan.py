@@ -9,15 +9,18 @@ work); here we exercise only the code around it.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from adapters.project.github_issues import GitHubIssuesSource, _parse_depends_on
+from adapters.project.task_discussion import _DISCUSSION_COMMENT_CHARS
 from orchestrator.batch_plan import (
     BatchPlanError,
     apply_plan,
     load_plan,
+    merged_commits,
     topological_order,
     validate_plan,
 )
@@ -412,6 +415,113 @@ def test_list_tasks_omits_label_filter_when_none() -> None:
     assert src.list_tasks() == []
 
 
+def test_list_tasks_rereads_a_thread_longer_than_the_list_page() -> None:
+    """`gh issue list` returns only the oldest 100 comments, so a longer thread would lose the
+    newest ones: the ones a plan most needs."""
+    viewed: list[str] = []
+
+    def fake_gh(argv: list[str]) -> str:
+        page = [{"body": f"note {n}"} for n in range(100)]
+        if argv[:3] == ["gh", "issue", "view"]:
+            viewed.append(argv[3])
+            return json.dumps({"comments": [*page, {"body": "already merged"}]})
+        return json.dumps([
+            {"number": 7, "title": "Long", "body": "x", "labels": [], "comments": page},
+            {"number": 8, "title": "Short", "body": "x", "labels": [], "comments": page[:99]},
+        ])
+
+    tasks = GitHubIssuesSource("o/r", runner=fake_gh).list_tasks()
+    assert viewed == ["7"]
+    assert "already merged" in tasks[0].body
+    assert "note 98" in tasks[1].body
+
+
+# --- merged commits (#677) ---------------------------------------------------------
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+         "-c", "commit.gpgsign=false", *args],
+        cwd=cwd, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _checkout(tmp_path: Path, *messages: str) -> Path:
+    """A clone whose origin/main carries one empty commit per message, oldest first."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-b", "main")
+    for message in messages:
+        _git(origin, "commit", "--allow-empty", "-m", message)
+    _git(tmp_path, "clone", str(origin), "checkout")
+    return tmp_path / "checkout"
+
+
+class _Project:
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = str(repo_root)
+
+
+def test_merged_commits_match_whole_issue_refs_only(tmp_path) -> None:
+    checkout = _checkout(
+        tmp_path, "Start", "Detector pass (#1483)", "Rollback\n\nCloses #1483, o/r#14.",
+        "Port the fix from other/repo#14",
+    )
+    found = merged_commits(_Project(checkout), ["#14", "#1483", "#9"], "o/r")
+
+    assert (found.ref, found.note) == ("origin/main", None)
+    assert [c["subject"] for c in found.by_task["#1483"]["commits"]] == [
+        "Rollback", "Detector pass (#1483)"]
+    assert [c["subject"] for c in found.by_task["#14"]["commits"]] == ["Rollback"]
+    assert found.by_task["#9"] == {"total": 0, "commits": []}
+    newest = found.by_task["#1483"]["commits"][0]
+    assert _git(checkout, "rev-parse", "HEAD~1").startswith(newest["sha"])
+    assert newest["date"] == _git(checkout, "log", "-1", "--format=%cs", "HEAD~1")
+
+
+def test_merged_commits_read_the_fetched_default_branch_not_the_checked_out_one(tmp_path) -> None:
+    checkout = _checkout(tmp_path, "Start")
+    _git(checkout, "checkout", "-b", "wip")
+    _git(checkout, "commit", "--allow-empty", "-m", "Unmerged work (#5)")
+    _git(tmp_path / "origin", "commit", "--allow-empty", "-m", "Merged since the clone (#5)")
+
+    found = merged_commits(_Project(checkout), ["#5"])
+    assert [c["subject"] for c in found.by_task["#5"]["commits"]] == [
+        "Merged since the clone (#5)"]
+
+
+def test_merged_commits_list_the_newest_ten_and_count_them_all(tmp_path) -> None:
+    checkout = _checkout(tmp_path, *[f"Step {n} (#5)" for n in range(12)])
+    entry = merged_commits(_Project(checkout), ["#5"]).by_task["#5"]
+    assert entry["total"] == 12
+    assert [c["subject"] for c in entry["commits"]] == [
+        f"Step {n} (#5)" for n in range(11, 1, -1)]
+
+
+def test_merged_commits_without_a_checkout_are_a_note_not_a_failure(tmp_path) -> None:
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "empty").mkdir()
+    _git(tmp_path / "empty", "init")
+    for name in ("missing", "plain", "empty"):  # no directory, no repository, no commits
+        found = merged_commits(_Project(tmp_path / name), ["#5"])
+        assert found.by_task == {"#5": {"total": None, "commits": []}}
+        assert found.ref is None
+        assert found.note and "not checked" in found.note
+
+
+def test_merged_commits_say_when_the_answer_may_be_old_or_unmerged(tmp_path) -> None:
+    checkout = _checkout(tmp_path, "Done (#5)")
+    (tmp_path / "origin").rename(tmp_path / "gone")
+    stale = merged_commits(_Project(checkout), ["#5"])
+    assert stale.by_task["#5"]["total"] == 1
+    assert stale.note and "git fetch failed" in stale.note and "may be old" in stale.note
+
+    _git(checkout, "remote", "remove", "origin")
+    local = merged_commits(_Project(checkout), ["#5"])
+    assert (local.ref, local.by_task["#5"]["total"]) == ("HEAD", 1)
+    assert local.note and "HEAD was read" in local.note
+
+
 # --- CLI ---------------------------------------------------------------------------
 
 def _write_plan(tmp_path, plan: dict) -> str:
@@ -524,6 +634,7 @@ def test_cli_candidates_smoke(tmp_path, capsys, monkeypatch) -> None:
     from tests.conftest import FakeProject
 
     project = FakeProject()
+    project.repo_root = str(tmp_path / "missing")
     project.task_source.candidates = [
         TaskSpec(task_id="#1", title="A", body="do a", labels=["ready"]),
         TaskSpec(task_id="#2", title="B", body="do b", depends_on=["#1"], labels=["ready"]),
@@ -535,6 +646,56 @@ def test_cli_candidates_smoke(tmp_path, capsys, monkeypatch) -> None:
     out = json.loads(capsys.readouterr().out)
     assert out["count"] == 2
     assert out["candidates"][1]["depends_on"] == ["#1"]
+    assert out["candidates"][0]["merged_commits"] == {"total": None, "commits": []}
+    assert "not checked" in out["merged_commits_note"]
+
+
+def test_cli_candidates_give_the_planner_the_text_the_task_gets(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    """#641: same body, same comments, same bound as ``resolve``, plus what already merged."""
+    from tests.conftest import FakeProject
+
+    issue = {
+        "number": 5, "title": "Build the R2 pass", "state": "OPEN", "labels": [],
+        "body": "b" * 600 + "\n\nDepends-on: #1",
+        "comments": [
+            {"author": {"login": "craig"}, "body": "PR #1323 merged this.\n\nDepends-on: #2"},
+            {"author": {"login": "craig"}, "body": "z" * (_DISCUSSION_COMMENT_CHARS + 1)},
+        ],
+    }
+
+    def fake_gh(argv: list[str]) -> str:
+        fields = argv[argv.index("--json") + 1].split(",")
+        picked = {k: v for k, v in issue.items() if k in fields}
+        return json.dumps([picked] if argv[2] == "list" else picked)
+
+    source = GitHubIssuesSource("o/r", runner=fake_gh)
+    project = FakeProject()
+    project._task_source = source
+    project.repo_root = str(_checkout(tmp_path, "R2 pass (o/r#5)"))
+    monkeypatch.setattr("orchestrator.cli.load_project", lambda _arg: project)
+
+    assert main(["--project", "ignored", "batch-plan", "candidates"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    [candidate] = out["candidates"]
+    assert "PR #1323 merged this." in candidate["body"]
+    assert "z" * _DISCUSSION_COMMENT_CHARS + " … [truncated]" in candidate["body"]
+    assert "1 comment chars dropped" in candidate["body"]
+    assert candidate["body"] == source.resolve("#5").body
+    assert candidate["body_excerpt"] == "b" * 500 + "…"
+    assert candidate["depends_on"] == ["#1"]  # a comment is discussion, not a recorded edge
+    assert candidate["merged_commits"]["total"] == 1
+    assert (out["merged_commits_ref"], out["merged_commits_note"]) == ("origin/main", None)
+
+
+@pytest.mark.parametrize("skills_dir", [".claude", ".agents"])
+def test_batch_plan_skill_reads_comments_and_merged_commits(skills_dir) -> None:
+    root = Path(__file__).resolve().parents[1]
+    skill = " ".join((root / skills_dir / "skills/batch-plan/SKILL.md").read_text().split())
+    assert "Read each `body` **and its comments**" in skill
+    assert "Say in the plan `rationale` what the latest comment changed" in skill
+    assert "work out what is left **before** picking a lane" in skill
 
 
 @pytest.mark.parametrize("skills_dir", [".claude", ".agents"])

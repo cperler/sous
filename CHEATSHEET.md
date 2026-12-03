@@ -29,7 +29,7 @@ project repo has no front doors. (Cockpit model — `USING.md` phase 1.)
 | `/orchestrate-batch-headless` | **Ordinary batches — the default** | Real cost, session-free |
 | `/orchestrate-batch-interactive` | Only when watching stages live | Records `$0.00`, burns session context |
 | `/orchestrate-task-interactive` | One task, watched live | Same caveat |
-| `/triage-followups` | After a run, walk auto-filed issues | Keep / close / promote / edit |
+| `/triage-followups` | After a run, walk auto-filed issues | Keep / close / already-resolved / promote / fix-now / edit |
 
 Producer rule: `/spec-intake` for a **new idea** (it authors the edges as it files);
 `/batch-plan` when the issues **already exist** and only need analysis + lane wiring.

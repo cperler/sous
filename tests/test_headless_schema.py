@@ -58,17 +58,20 @@ def test_transport_omits_json_schema_without_a_provider(monkeypatch) -> None:
     assert "--append-system-prompt" not in calls[0]
 
 
-def test_transport_appends_json_only_directive_with_schema(monkeypatch) -> None:
+def test_transport_names_the_result_tool_with_schema(monkeypatch) -> None:
     calls: list = []
     monkeypatch.setattr(subprocess, "run", _stub_json_run(calls))
 
     claude_cli_transport(lambda ref: '{"type":"object"}')(_work())
 
-    # --json-schema is best-effort on `claude -p`, so a system-prompt directive forces
-    # the JSON object as the final output (so an agentic stage doesn't end in prose).
+    # #625: with --json-schema the CLI takes the result only through its StructuredOutput tool,
+    # so the directive must name that tool and must not ask for a JSON final message (which the
+    # CLI answers with "You MUST call the StructuredOutput tool", costing a turn).
     assert "--append-system-prompt" in calls[0]
     directive = calls[0][calls[0].index("--append-system-prompt") + 1]
-    assert "ONLY a single" in directive and "JSON object" in directive
+    assert "calling the `StructuredOutput` tool" in directive
+    assert "Do NOT write the result as a message" in directive
+    assert "FINAL message must be" not in directive and "ONLY a single" not in directive
 
 
 def test_transport_omits_json_schema_when_provider_returns_none(monkeypatch) -> None:

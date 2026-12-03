@@ -18,6 +18,7 @@ from datetime import datetime
 from .render import format_review_issue
 from .schemas.enums import StageStatus
 from .schemas.status import Run, Task
+from .schemas.work import ESTIMATED
 
 # Caps on what a payload carries. Generous for a normal task; a sprawling PR or review
 # still produces a mail that fits on a screen, and the cut is always stated as a count.
@@ -206,12 +207,14 @@ def pr_facts(info: dict) -> dict:
 
 
 def cost_rollup(rows: list[dict]) -> dict:
-    """Ledger rows → ``{usd, invocations, unmetered_calls}``. The unmetered count travels
-    WITH the figure (#319) so no consumer renders a confident total for unknown usage."""
+    """Ledger rows → ``{usd, invocations, unmetered_calls, estimated_calls}``. Both counts
+    travel WITH the figure so no consumer renders a confident total for unknown usage (#319)
+    or for usage estimated from a cut-off stream (#616; those calls ARE in ``usd``)."""
     return {
         "usd": round(sum(r.get("cost_usd") or 0.0 for r in rows), 6),
         "invocations": len(rows),
         "unmetered_calls": sum(1 for r in rows if r.get("metered") is False),
+        "estimated_calls": sum(1 for r in rows if r.get("metered") == ESTIMATED),
     }
 
 

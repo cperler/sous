@@ -335,6 +335,18 @@ def test_an_implement_with_nothing_to_change_runs_no_gate(tmp_path, work) -> Non
     assert out["outcome"] == "task_no_change_needed" and project.calls == []
 
 
+def test_a_blocked_implement_parks_whatever_the_gate_would_say(tmp_path, work) -> None:
+    """#707 on the micro lane: a human's decision is not something a lint fix can supply."""
+    project = _Gated([_red()])
+    eng = _engine(tmp_path, project)
+    _start(eng, work, ExecutionLane.MICRO)
+    out = eng.record("r1", make_result(_until(eng, Stage.IMPLEMENT), structured_output={
+        "files_changed": [], "summary": "cannot", "committed": False,
+        "blocked_reason": "the vendor API has no such endpoint"}))
+    assert out["outcome"] == "implement_blocked_held" and project.calls == []
+    assert _task(eng).state is TaskState.BLOCKED_ON_HUMAN
+
+
 def test_a_pipeline_with_no_review_runs_no_gate(tmp_path, work) -> None:
     project = _Gated([_red()])
     eng = _engine(tmp_path, project)

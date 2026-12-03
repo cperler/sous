@@ -207,8 +207,8 @@ and stamps `session_ref` + `prompt_sha256`/`prompt_chars`/`prompt_file` onto
 are all answerable from a finished `runs/<run>/` (`events_audit` reports the continuity
 block; a dispatch predating #314 counts as `unknown`, never a false 0%).
 
-The driver owns the run for its whole duration: Ctrl-C kills the `claude -p` children via the
-process group. Monitor from a second terminal. **The driver is no longer silent (#323):** it
+The driver owns the run for its whole duration: Ctrl-C or `kill <pid>` ends its model
+stages, tests and installs before it exits (#601; `kill -9` cannot, so never start with it). Monitor from a second terminal. **The driver is no longer silent (#323):** it
 writes `runs/<run>/driver.jsonl` (start record with pid/ppid/argv/resolved settings, a
 heartbeat per tick, per sleep slice and per interval while stages run (#600), an exit
 record for every catchable termination including a trapped SIGTERM/SIGINT/SIGHUP) and mirrors each line to stderr, while stdout

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .model_table import Role
+from .pr_notes import render_notes_section
 from .schemas.enums import STAGE_ORDER, Effort, Stage
 from .schemas.work import FinderSpec, ReviewPlan, ToolPolicy
 
@@ -86,6 +87,14 @@ class StageSpec:
     # the command comes from the project adapter, not the stage.
     tool_policy: ToolPolicy | None = None
 
+
+# #590: what a committing stage reports, which ``Engine._stage_claim_gate`` checks with git.
+# "This pass" because a fix cycle that repeats the whole task's list claims work it did not do.
+_COMMITS_FIELD = "commits (SHAs of the commits this pass made, [] if none)"
+_THIS_PASS_ONLY = (
+    "files_changed and commits cover THIS pass only ([] when it had nothing to add); the "
+    "engine checks them against git and fails a stage whose reported work is not on the branch."
+)
 
 # The collapsed stages. Templates are deliberately terse, goal-plus-constraints
 # (newer models do better with that than enumerated micro-steps — design-doc §2).
@@ -185,8 +194,16 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "If the work is ALREADY done on the base and nothing is left to change, commit "
             "nothing, return committed=false, and name in `summary` the commit or code that "
             "already does it: that ends the task, and the summary is posted on the issue. "
-            "Never return committed=false for unfinished or blocked work.\n"
-            "Return: files_changed, summary, committed."
+            "If the task CANNOT be done as specified, do not force a bad change: set "
+            "`blocked_reason` to what blocks it and what a human must decide, which parks "
+            "the task for a human. Without a blocked_reason, committed=false means already "
+            "done, never unfinished or blocked.\n"
+            "If the task spec or a review issue asks the PR to state something, write that text "
+            "in `pr_notes`, which DELIVER puts in the PR description. Nothing in `summary` or a "
+            "commit message reaches it.\n"
+            f"Return: files_changed, {_COMMITS_FIELD}, summary, committed, blocked_reason only "
+            "when blocked, and pr_notes only when the PR must state something. "
+            f"{_THIS_PASS_ONLY}"
         ),
     ),
     Stage.SIMPLIFY: StageSpec(
@@ -202,7 +219,7 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "working tree. Remove needless indirection, duplication, and accidental "
             "complexity without changing behavior or expanding scope. Run focused checks "
             "when useful and commit any simplification; a clean no-op is valid.\n"
-            "Return: files_changed, summary, committed."
+            f"Return: files_changed, {_COMMITS_FIELD}, summary, committed. {_THIS_PASS_ONLY}"
         ),
     ),
     Stage.OPTIMIZE: StageSpec(
@@ -251,10 +268,12 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "benchmark before and after your commit and reverts the commit only if a metric "
             "gets slower beyond the project's tolerance (or the change breaks the benchmark). "
             "Commit everything you mean to keep: the engine discards uncommitted leftovers.\n"
-            "Return: impact (none|local|hot_path), files_changed, summary, committed, "
+            f"Return: impact (none|local|hot_path), files_changed, {_COMMITS_FIELD}, summary, "
+            "committed, "
             "changes (list of {description, rationale}), optional measurements "
             "(name/before/after/unit per thing you actually timed — never an estimate), and "
-            "suggestions (list of {description, rationale, disposition})."
+            "suggestions (list of {description, rationale, disposition}). "
+            f"{_THIS_PASS_ONLY}"
         ),
     ),
     Stage.TEST: StageSpec(
@@ -273,7 +292,9 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "change. Tests under baseline_flaky failed at base but passed on a re-run: "
             "they are unreliable, so re-run one that fails before treating it as caused.\n"
             "Return: passed, failures (list of failing test ids), validation_notes (what "
-            "ran and what failed)."
+            "ran and what failed). If you fixed anything, commit it and also return "
+            f"files_changed and {_COMMITS_FIELD}; omit both when you only ran tests. "
+            f"{_THIS_PASS_ONLY}"
         ),
     ),
     Stage.DELIVER: StageSpec(
@@ -455,6 +476,30 @@ _TEST_VERDICT_VERIFIED_DIRECTIVE = (
     "regressions, then commit and return. If you do need a wide run, use the declared command "
     "exactly as written."
 )
+
+
+def _recorded_pr_notes_directive(notes: str) -> str:
+    """The IMPLEMENT block showing a fix cycle the notes an earlier pass recorded (#661).
+
+    A fix cycle starts a fresh session, so without this it could not extend or correct them."""
+    return (
+        "\n\n## PR notes already recorded\n"
+        "An earlier pass recorded the text below for the PR description, and DELIVER keeps it "
+        "there if you leave `pr_notes` out. If it is now wrong or incomplete, return the whole "
+        f"corrected text in `pr_notes`, which replaces it.\n\n{notes}"
+    )
+
+
+def _deliver_pr_notes_directive(notes: str) -> str:
+    """The DELIVER block carrying IMPLEMENT's notes into the PR description (#661)."""
+    return (
+        "\n\n## Notes for the PR description\n"
+        "Include the block below in the PR description as written, with its marker comments. "
+        "If you are reusing an open PR, update its description with `gh pr edit`: replace the "
+        "block between the same markers, or append this one if there is none, and leave the "
+        "rest as it is. Change the text only where an instruction above forbids a closing "
+        f"keyword.\n\n{render_notes_section(notes)}"
+    )
 
 
 def _unit_suite_denied_directive(command: str) -> str:
@@ -998,6 +1043,7 @@ def render_prompt(
     denied_unit_suite: str | None = None,
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
+    pr_notes: str | None = None,
 ) -> str:
     """Assemble a stage prompt as ordered sections, stable parts FIRST for prompt-cache
     reuse (2026-07-01 context-plane design note §4):
@@ -1078,6 +1124,10 @@ def render_prompt(
       this dispatch's ``tool_policy`` denies, and says TEST runs it next. Default None, so a
       project with no declared unit command gets a byte-identical prompt.
 
+    - IMPLEMENT and DELIVER + ``pr_notes`` (#661): what IMPLEMENT recorded for the PR
+      description. DELIVER is told to put it there, also in a PR that is already open. A
+      fix-cycle IMPLEMENT is shown it, so it can correct it. Default None adds nothing.
+
     The frontend and inherited-changes blocks read model-influenced context rather than
     ENGINE-lane parameters (unlike ``change_class``) because both ADD scrutiny or attribution — never a relaxation; see
     ``render_review_plan`` for the same boundary stated over the finder set.
@@ -1101,6 +1151,10 @@ def render_prompt(
     instruction = f"## {stage.value.upper()}\n{template}"
     if stage is Stage.IMPLEMENT and denied_unit_suite:
         instruction += _unit_suite_denied_directive(denied_unit_suite)
+    if stage is Stage.IMPLEMENT and pr_notes:
+        instruction += _recorded_pr_notes_directive(pr_notes)
+    if stage is Stage.DELIVER and pr_notes:
+        instruction += _deliver_pr_notes_directive(pr_notes)
     # #41: a deterministically-tagged docs-only change has no behavioral surface. Tell REVIEW
     # to skip test-coverage / tests_meaningful criteria for it, so the
     # reviewer doesn't demand (or reject over) unreachable coverage. The tag is set only by

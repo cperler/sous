@@ -21,12 +21,27 @@ topological order. **Applying mutates a real run: the human confirms the plan be
 
 ## The flow
 1. **Fetch the candidates.** `uv run orchestrator --project "$PROJECT" batch-plan candidates
-   [--label X --limit N]` prints the open issues as JSON: `task_id` (`#N`), `title`,
-   `body_excerpt`, `labels`, and `depends_on` — the last **pre-populated** from any
-   `Depends-on: #M` line already in the body (the spec front door's own encoding). Those are
-   edges someone already recorded; keep them unless a body contradicts them. Narrow with
-   `--label` when the human names a batch (e.g. a `spec:<slug>` group, or a milestone label).
-2. **Analyze — the model work.** Read each body and infer:
+   [--label X --limit N] > <file>` writes the open issues as JSON. Redirect it: full bodies
+   make it long. Each candidate has:
+   - `task_id` (`#N`), `title`, `labels`, and `body_excerpt` (the first 500 characters, for
+     skimming).
+   - `body`: the full issue text **with its comments** under `## Discussion`, exactly what the
+     task itself will be given. A `[truncated …]` marker means some of the discussion was cut;
+     read the rest with `gh issue view <N> --comments`.
+   - `depends_on`: **pre-populated** from any `Depends-on: #M` line already in the body (the
+     spec front door's own encoding). Those are edges someone already recorded; keep them
+     unless the body or a comment contradicts them.
+   - `merged_commits`: commits on the default branch whose message names the issue, as `total`
+     and the newest 10 (`sha`, `date`, `subject`). A `total` of null means the check did not
+     run, not that nothing merged; the top-level `merged_commits_note` says why.
+
+   Narrow with `--label` when the human names a batch (e.g. a `spec:<slug>` group, or a
+   milestone label).
+2. **Analyze — the model work.** Read each `body` **and its comments**, not just the excerpt:
+   decisions, approvals and "already done" notes land in comments while the original text stays
+   as filed. Say in the plan `rationale` what the latest comment changed. When `merged_commits`
+   lists any, read those commits and work out what is left **before** picking a lane; leave the
+   issue out of the plan, and tell the human, when nothing is. Then infer:
    - **Dependencies.** Real ones only: task B needs task A's *output* (A defines the schema B
      consumes, A adds the endpoint B calls, A's migration must land before B's query). Signals:
      files/modules touched, feature layering, and explicit "after #N"/"depends on #N"/"blocked

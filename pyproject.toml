@@ -134,6 +134,7 @@ module = [
     "orchestrator.ports",
     "orchestrator.ports.execution",
     "orchestrator.ports.project",
+    "orchestrator.process_tree",
     "orchestrator.project_loader",
     "orchestrator.queue_file",
     "orchestrator.render",

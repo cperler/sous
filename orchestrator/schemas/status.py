@@ -33,6 +33,7 @@ from .enums import (
     StageStatus,
     TaskState,
 )
+from .work import Metered
 
 
 class _StatusModel(BaseModel):
@@ -119,8 +120,9 @@ class StageRecord(_StatusModel):
     # row in apply_result so the renderers (_cost_cell, render_progress' cost-to-date,
     # render_completion_note) can say ``unmetered`` instead. Additive field defaulting to
     # True: pre-#319 task docs load as metered — the same reading they already got — so no
-    # SCHEMA_VERSION bump is needed.
-    metered: bool = True
+    # SCHEMA_VERSION bump is needed. "estimated" (#616) is a floor priced from the stream of a
+    # call that died before its final usage report (see ``schemas.work.Metered``).
+    metered: Metered = True
     input_tokens: int | None = None
     output_tokens: int | None = None
     error: str | None = None
@@ -397,6 +399,10 @@ class Task(_StatusModel):
     file_contention_deferred_on: list[str] = Field(default_factory=list)
     pr_number: int | None = None
     pr_url: str | None = None
+    # What IMPLEMENT wrote for the PR description (#661), which DELIVER puts there. A task field
+    # rather than a context key, because the context ceiling can evict a key and a fix cycle
+    # that says nothing new must not lose the text. Additive: older task docs load with None.
+    pr_notes: str | None = None
     # Engine-owned task context plane: well-known fields folded out of each stage's
     # structured_output (bounded + injective per the 2026-07-01 context-plane design
     # note) and threaded into downstream prompts. Derived only from durable StageResults,

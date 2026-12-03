@@ -37,6 +37,15 @@ def _ref_from_url(url: str) -> str:
     return f"#{m.group(1)}" if m else url
 
 
+# ``gh issue list`` returns at most this many comments per issue, the OLDEST ones.
+_LIST_COMMENT_PAGE = 100
+
+
+def _comments(data: dict) -> list[object]:
+    raw = data.get("comments")
+    return raw if isinstance(raw, list) else []
+
+
 def _followup_marker(idempotency_key: str) -> str:
     """Return a searchable, non-user-visible marker for one follow-up side effect."""
     digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
@@ -136,15 +145,13 @@ class GitHubIssuesSource:
                 f"(pass allow_closed=True to the task source to override)"
             )
         labels = [lbl["name"] for lbl in data.get("labels", [])]
-        raw_comments = data.get("comments", []) or []
-        comments = raw_comments if isinstance(raw_comments, list) else []
         return TaskSpec(
             task_id=task_id,
             title=data.get("title", ""),
             # Discussion is composed into the body rather than adding a TaskSpec field:
             # snapshot persistence, prompt rendering, fingerprinting, and refresh-spec then
             # all see the exact same bounded content without changing the adapter contract.
-            body=append_discussion(data.get("body") or "", comments),
+            body=append_discussion(data.get("body") or "", _comments(data)),
             issue_number=data.get("number"),
             depends_on=[],  # no analysis step yet; add-task --depends-on supplies edges
             labels=labels,
@@ -160,10 +167,12 @@ class GitHubIssuesSource:
         the versioned TaskSource contract. Filters to open issues (a candidate batch is
         actionable work), optionally by ``label``, capped at ``limit``. Each returned
         ``TaskSpec`` pre-populates ``depends_on`` from any ``Depends-on:`` line in the body
-        (the front door's encoding), so edges a spec already recorded aren't re-derived."""
+        (the front door's encoding), so edges a spec already recorded aren't re-derived.
+        ``body`` carries the same bounded discussion ``resolve`` gives the task (#641), so a
+        plan is not written from a body its comments have overtaken."""
         argv = [
             "gh", "issue", "list", "--repo", self.repo, "--state", "open",
-            "--limit", str(limit), "--json", "number,title,body,labels",
+            "--limit", str(limit), "--json", "number,title,body,labels,comments",
         ]
         if label:
             argv += ["--label", label]
@@ -173,11 +182,18 @@ class GitHubIssuesSource:
         for d in data:
             body = d.get("body") or ""
             labels = [lbl["name"] for lbl in d.get("labels", [])]
+            comments = _comments(d)
+            if len(comments) >= _LIST_COMMENT_PAGE:
+                # A longer thread is missing its newest comments here; `issue view` pages all.
+                comments = _comments(json.loads(self._run(
+                    ["gh", "issue", "view", str(d["number"]), "--repo", self.repo,
+                     "--json", "comments"]
+                )))
             out.append(
                 TaskSpec(
                     task_id=f"#{d['number']}",
                     title=d.get("title", ""),
-                    body=body,
+                    body=append_discussion(body, comments),
                     issue_number=d.get("number"),
                     depends_on=_parse_depends_on(body),
                     labels=labels,

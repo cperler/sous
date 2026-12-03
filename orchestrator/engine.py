@@ -35,7 +35,13 @@ from .alerting import (
 )
 from .base_sync import CONFLICT as BASE_SYNC_CONFLICT
 from .base_sync import SYNCED as BASE_SYNC_SYNCED
-from .base_sync import BaseSyncOutcome, base_branch_name, project_base_branch, sync_base
+from .base_sync import (
+    BaseSyncOutcome,
+    base_branch_name,
+    is_ancestor,
+    project_base_branch,
+    sync_base,
+)
 from .benchmark_gate import (
     DEFAULT_BENCHMARK_TOLERANCE,
     compare_benchmarks,
@@ -44,7 +50,7 @@ from .benchmark_gate import (
 )
 from .capacity import DEFAULT_CAPACITY, CapacityPolicy, DispatchBand
 from .commit_attribution import scan_commits
-from .cost_ledger import CostLedger, cost_mismatch
+from .cost_ledger import CostLedger, cost_mismatch, estimated_share
 from .cost_policy import BUDGET_SOFT_FRACTION, DEFAULT_COST_ROUTER, CostRouter
 from .dag import Dag, DagError
 from .decomposition import (
@@ -140,6 +146,7 @@ from .port_registry import (
 )
 from .ports.execution import Registry, default_registry
 from .ports.project import ProjectConfig, TaskSource
+from .pr_notes import find_pr_ask, resolve_ask_pattern
 from .project_loader import normalize_project_ref
 from .render import (
     format_review_issue,
@@ -201,6 +208,7 @@ from .schemas.status import (
 from .schemas.work import (
     LanePolicy,
     LaneUsed,
+    Metered,
     ReviewPlan,
     StageResult,
     TokenUsage,
@@ -211,15 +219,18 @@ from .spec_refresh import diff_summary as spec_diff_summary
 from .spec_refresh import fingerprint as spec_fingerprint
 from .stages import STAGE_SPECS, DiffStat, render_prompt, render_review_plan
 from .state_machine import (
+    CLAIM_CHECKED_STAGES,
     OPTIMIZE_REVERT_KEY,
     apply_result,
     begin_stage,
     deliver_base_mismatch,
     deliver_push_mismatch,
+    empty_range_reason,
     is_done,
     keep_open_violation,
     next_stage,
     no_test_surface,
+    off_branch_reason,
     policy_gate_stage,
     pr_not_opened,
     prompt_context,
@@ -230,6 +241,7 @@ from .state_machine import (
     resolve_learnings,
     resume_point,
     review_proof_gate,
+    stage_claims,
     surviving_mutant_disposition,
     unchecked_named_survivors,
     unjudged_tests_notice,
@@ -574,6 +586,10 @@ _BENCHMARK_TIMEOUT_S = 1800
 # hung or credential-prompting remote reads as "unverified" quickly instead of stalling
 # record(); GIT_TERMINAL_PROMPT=0 makes a prompting remote fail fast rather than hang.
 _DELIVER_LS_REMOTE_TIMEOUT_S = 30
+
+# #590: reported commits checked per stage result. Each costs two local git calls, and a stage
+# makes a handful; past the cap the rest are evented as unchecked.
+_CLAIMED_SHA_CAP = 20
 
 # The veto an OPTIMIZE result gets when the gate decided NOT to keep its commit but could not
 # confirm the commit is off the worktree's HEAD (#520 review). Dropping the checkpoint alone
@@ -2506,6 +2522,7 @@ class Engine:
             open_mutants=task.open_mutants if stage is Stage.REVIEW else None,
             # #624: a REVIEW after a timed-out one continues from what that attempt ran.
             review_progress=task.review_progress if stage is Stage.REVIEW else None,
+            pr_notes=task.pr_notes,  # #661: rendered for IMPLEMENT and DELIVER only
         )
         role = task.agent_role if stage is Stage.IMPLEMENT and task.agent_role else spec.agent_role
         agent = self.project.agent_for(stage, role)
@@ -3692,7 +3709,7 @@ class Engine:
         # on the task doc, the progress comment and the completion note.
         cost_row = self.ledger.record(result, duration_s=duration_s)
         cost = cost_row["cost_usd"]
-        cost_metered = bool(cost_row.get("metered", True))
+        cost_metered: Metered = cost_row.get("metered", True)  # or "estimated" (#616)
 
         # Attributed/clean iff the lane actually used is a sanctioned (registered) cell.
         lane_clean = (
@@ -3819,6 +3836,15 @@ class Engine:
                 effective = effective.model_copy(
                     update={"status": ResultStatus.FAILURE, "error": proof_error}
                 )
+        # #590: what a committing stage says it landed must be on the branch. Before the
+        # benchmark gate, which may itself take OPTIMIZE's commit off HEAD: after it, the
+        # stage would be blamed for the engine's own revert.
+        effective, claim_event = self._stage_claim_gate(
+            run_id, task, effective, prior_checkpoint_sha=prior_checkpoint_sha
+        )
+        if claim_event is not None:
+            events.append(claim_event)
+        false_claim = claim_event is not None and claim_event["type"] == "stage_claim_false"
         # #520: the OPTIMIZE pass, checked by the harness for REGRESSIONS. The engine runs
         # the project adapter's declared benchmark before and after the stage's commit and
         # strips the checkpoint (plus hard-resets the worktree) when the numbers got slower or
@@ -3860,19 +3886,35 @@ class Engine:
                 run_id, task, effective, task.issue_number
             )
             events.append(keep_open_event)
+        # #661: the task text asks the PR to state something and IMPLEMENT wrote nothing for it.
+        # Reported, not failed: the pattern is a guess about prose, and re-running DELIVER could
+        # not supply the text.
+        if effective.stage is Stage.DELIVER and effective.status is ResultStatus.SUCCESS:
+            events.extend(self._pr_notes_events(run_id, task, effective))
         # #682: an IMPLEMENT that says it committed nothing ends the task here when git
         # agrees, instead of failing at DELIVER's empty-PR refusal. Read before the task lock,
-        # since it shells git.
+        # since it shells git. #707: one that says it is BLOCKED is never a no-change claim,
+        # however empty its branch: that ending would release dependents without the work.
         no_change = False
-        if effective.stage is Stage.IMPLEMENT and effective.status is ResultStatus.SUCCESS:
+        implement_blocked_reason = self._implement_blocked(effective)
+        if (
+            effective.stage is Stage.IMPLEMENT
+            and effective.status is ResultStatus.SUCCESS
+            and implement_blocked_reason is None
+        ):
             no_change, no_change_event = self._confirm_no_change(run_id, task, effective)
             if no_change_event is not None:
                 events.append(no_change_event)
         # #688: the same policy gate, run as soon as the code is ready, so a red one is fixed
         # before a model review is paid for. The commands run here, outside the task lock; what
         # they mean is decided inside it, where this result's baseline refresh is folded.
+        # A blocked IMPLEMENT (#707) parks for a human whatever its lint says.
         early_gate: _PolicyGateRun | None = None
-        if effective.status is ResultStatus.SUCCESS and not no_change:
+        if (
+            effective.status is ResultStatus.SUCCESS
+            and not no_change
+            and implement_blocked_reason is None
+        ):
             early_gate, gate_events = self._run_pre_review_gate(task, effective)
             events.extend(gate_events)
         # #227/#414: capture the fixup requests from the canonical review output (including
@@ -4111,17 +4153,20 @@ class Engine:
                         t.session_provider = effective.lane_used.provider
                         t.session_stage = effective.stage
                     # Checkpoint anchor (design pass §3): SUCCESS only — a failed or
-                    # gate-vetoed attempt's commits must never become a reset target.
-                    if effective.checkpoint:
+                    # gate-vetoed attempt's commits must never become a reset target. Nor
+                    # may those of an IMPLEMENT that reported itself blocked (#707).
+                    if effective.checkpoint and implement_blocked_reason is None:
                         t.last_checkpoint = effective.checkpoint
                     # #666: retire what this success settled. Before the review verdict below
                     # appends its own entries, which the NEXT review is the one to settle. A
-                    # checkpoint that did not move means the stage committed nothing.
-                    sha = (effective.checkpoint or {}).get("sha")
-                    moved = sha != (prior_checkpoint_sha or t.context.get("base_sha"))
-                    resolve_learnings(
-                        t, effective.stage, new_sha=str(sha) if sha and moved else None
-                    )
+                    # checkpoint that did not move means the stage committed nothing. A blocked
+                    # IMPLEMENT (#707) settled nothing: its re-run still needs every entry.
+                    if implement_blocked_reason is None:
+                        sha = (effective.checkpoint or {}).get("sha")
+                        moved = sha != (prior_checkpoint_sha or t.context.get("base_sha"))
+                        resolve_learnings(
+                            t, effective.stage, new_sha=str(sha) if sha and moved else None
+                        )
                     # Feasibility gate (issue #45): a completed SCOPE stage that explicitly
                     # reports feasible=false parks the task at the human approval gate rather
                     # than advancing to implement a no-op. apply_result already folded
@@ -4161,6 +4206,8 @@ class Engine:
                     elif scope_blocked_reason is not None:
                         t.state = TaskState.BLOCKED_ON_HUMAN
                         outcome = "scope_not_feasible_held"
+                    elif implement_blocked_reason is not None:
+                        outcome = self._hold_blocked_implement(t, implement_blocked_reason)
                     elif review_verdict is not None and review_verdict["kind"] == "rejected":
                         outcome = self._apply_review_rejection(
                             t, review_verdict, attempt=effective.attempt
@@ -4246,7 +4293,9 @@ class Engine:
                     # Default: clear (design pass §2 fresh-after-failure). Warm retry (#8) keeps
                     # it only when the run opted in AND the failure was mechanical AND the
                     # worktree still matches the session — see _settle_failed_session.
-                    outcome = self._handle_failure(t, effective, run=run)
+                    outcome = self._handle_failure(
+                        t, effective, run=run, false_claim=false_claim
+                    )
             # #546: an outcome that re-runs REVIEW supersedes this review's output, so its
             # `file` requests are carried onto the task doc in this same transaction.
             if outcome in _REVIEW_SUPERSEDING_OUTCOMES and effective.stage is Stage.REVIEW:
@@ -4451,6 +4500,12 @@ class Engine:
                      "task_id": result.task_id, "stage": result.stage.value,
                      "blocked_reason": scope_blocked_reason}
                 )
+            if implement_blocked_reason is not None:
+                events.append(
+                    {"ts": _now(), "type": "implement_blocked", "run_id": run_id,
+                     "task_id": result.task_id, "stage": result.stage.value,
+                     "blocked_reason": implement_blocked_reason}
+                )
             # The generic stage record goes LAST in the batch (#277): its presence in
             # events.jsonl therefore proves the whole batch landed, making it the replay
             # dedupe key below — a crash mid-batch re-appends (duplicating at worst an
@@ -4570,13 +4625,14 @@ class Engine:
             )
         else:
             # Non-failure transitions keep their own emissions + terminal handling. An
-            # AUTONOMOUS park at the human gate (scope-infeasible / review-rejected-held —
-            # NOT the human-initiated hold_for_approval, which the human already knows about)
-            # is exactly the unattended-run event the old monitor alerted on.
+            # AUTONOMOUS park at the human gate (scope-infeasible / implement-blocked /
+            # review-rejected-held — NOT the human-initiated hold_for_approval, which the human
+            # already knows about) is exactly the unattended-run event the old monitor alerted on.
             if task.state is TaskState.BLOCKED_ON_HUMAN:
                 task = self._notify_blocked(
                     run_id, task, stage=result.stage, gate=outcome,
-                    reason=scope_blocked_reason or task.last_error or outcome,
+                    reason=(scope_blocked_reason or implement_blocked_reason
+                            or task.last_error or outcome),
                 )
             # #5: audit the port block intake just allocated (it folded port_base into the
             # context plane via CONTEXT_KEYS[INTAKE]); the engine is the event authority, the
@@ -4911,6 +4967,103 @@ class Engine:
             return pr_not_opened(result.structured_output)
         return None
 
+    def _stage_claim_gate(
+        self, run_id: str, task: Task, result: StageResult, *, prior_checkpoint_sha: str | None
+    ) -> tuple[StageResult, dict | None]:
+        """Fail a SUCCESS committing stage whose reported work is not on the branch (#590, #543);
+        returns the (possibly failed) result and the audit event to commit with it, if any.
+
+        Two checks over what ``stage_claims`` reads, both in the task worktree:
+
+        * every reported commit, and the runner's checkpoint, is an ancestor of HEAD;
+        * a stage that lists ``files_changed`` added at least one commit since the previous
+          checkpoint (``base_sha`` for the first one).
+
+        A confirmed false claim downgrades the result to FAILURE with the reason as ``error``,
+        so the ordinary retry carries it as learnings, and emits warning-grade
+        ``stage_claim_false``. Fail-OPEN when git cannot answer: the result stands and a
+        warning-grade ``stage_claim_unverified`` says what nobody checked. A stage that claims
+        nothing, or whose claims all hold, emits nothing.
+
+        Not false claims: an IMPLEMENT that says it is blocked (#707), and ``committed: false``
+        over a clean worktree, which is a pass with nothing to add. ``_confirm_no_change``
+        decides whether that one ends the task (#682)."""
+        if (
+            result.status is not ResultStatus.SUCCESS
+            or result.stage not in CLAIM_CHECKED_STAGES
+            or self._implement_blocked(result) is not None
+        ):
+            return result, None
+        files, shas, malformed = stage_claims(result)
+        if not (files or shas or malformed):
+            return result, None
+        base = {"ts": _now(), "level": "warning", "run_id": run_id, "task_id": task.task_id,
+                "stage": result.stage.value, "attempt": result.attempt, "files": files[:10],
+                "files_count": len(files)}
+
+        def unverified(*why: str) -> tuple[StageResult, dict]:
+            return result, {**base, "type": "stage_claim_unverified", "detail": "; ".join(why)}
+
+        def rejected(reason: str, detail: str, **facts: str) -> tuple[StageResult, dict]:
+            failed = result.model_copy(update={"status": ResultStatus.FAILURE, "error": detail})
+            return failed, {**base, "type": "stage_claim_false", "reason": reason,
+                            "detail": detail, **facts}
+
+        worktree = str(task.context.get("worktree") or "").strip()
+        if not worktree or not Path(worktree).is_dir():
+            return unverified(f"task worktree {worktree or '(unset)'} is not a directory")
+        unchecked = [f"{text!r} is not a commit SHA" for text in malformed[:_CLAIMED_SHA_CAP]]
+        if len(shas) > _CLAIMED_SHA_CAP:
+            unchecked.append(f"only {_CLAIMED_SHA_CAP} of {len(shas)} reported commits checked")
+        try:
+            at = run_git(worktree, "rev-parse", "--verify", "HEAD")
+            if at.returncode != 0:
+                return unverified(f"could not read HEAD: {(at.stderr or '').strip()[:200]}")
+            head = at.stdout.strip()
+            for sha in shas[:_CLAIMED_SHA_CAP]:
+                # merge-base exits 128 for a commit that does not exist, which is_ancestor
+                # reports as "git could not say". HEAD just read, so a quiet exit 1 here means
+                # there is no such commit, and that is an answer.
+                found = run_git(worktree, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+                on_branch = (
+                    is_ancestor(worktree, found.stdout.strip(), head) if found.returncode == 0
+                    else False if found.returncode == 1 else None
+                )
+                if on_branch is None:
+                    unchecked.append(f"git could not compare {sha} with HEAD")
+                elif not on_branch:
+                    return rejected("sha_not_on_branch", off_branch_reason(result.stage, sha, head),
+                                 sha=sha, head=head)
+            since = str(prior_checkpoint_sha or task.context.get("base_sha") or "").strip()
+            if files and not since:
+                unchecked.append("no earlier checkpoint or base_sha to count commits from")
+            elif files:
+                commit_range = f"{since}..{head}"
+                # The pre-DELIVER base sync (#585) merges trunk in and re-runs TEST, so the
+                # engine's own merge is in TEST's range and must not stand in for its work.
+                own = ("--first-parent", "--no-merges") if result.stage is Stage.TEST else ()
+                counted = run_git(worktree, "rev-list", "--count", *own, commit_range)
+                count = counted.stdout.strip()
+                if counted.returncode != 0 or not count.isdigit():
+                    unchecked.append(f"git could not count {commit_range}: "
+                                     f"{(counted.stderr or '').strip()[:200]}")
+                elif int(count) == 0:
+                    nothing_to_add = False
+                    if (result.structured_output or {}).get("committed") is False:
+                        status = run_git(worktree, "status", "--porcelain")
+                        if status.returncode != 0:
+                            return unverified(*unchecked, "git status failed: "
+                                              f"{(status.stderr or '').strip()[:200]}")
+                        nothing_to_add = not status.stdout.strip()
+                    if not nothing_to_add:
+                        return rejected(
+                            "empty_range", empty_range_reason(result.stage, files, commit_range),
+                            range=commit_range, head=head,
+                        )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return unverified(*unchecked, f"git read raised {type(exc).__name__}: {exc}"[:300])
+        return unverified(*unchecked) if unchecked else (result, None)
+
     def _confirm_no_change(
         self, run_id: str, task: Task, result: StageResult
     ) -> tuple[bool, dict | None]:
@@ -5121,6 +5274,33 @@ class Engine:
         except Exception as exc:  # noqa: BLE001 - a failed read is reported, never fatal
             return None, f"{type(exc).__name__}: {exc}"[:300]
 
+    def _unmet_pr_ask(self, task: Task) -> tuple[str | None, str | None]:
+        """(the line of the task text that asks the PR to state something IMPLEMENT wrote no
+        notes for, or None; why the project's ``pr_notes_pattern`` was rejected, or None) (#661)."""
+        pattern, rejected = resolve_ask_pattern(getattr(self.project, "pr_notes_pattern", None))
+        if task.pr_notes:
+            return None, rejected
+        return find_pr_ask(f"{task.title}\n{task.body}", pattern), rejected
+
+    def _pr_notes_events(self, run_id: str, task: Task, result: StageResult) -> list[dict]:
+        """The audit events for a delivered PR's notes (#661): warning-grade
+        ``pr_notes_missing`` for an unmet ask, and ``pr_notes_pattern_rejected`` for a project
+        pattern the check had to replace with the default."""
+        ask, rejected = self._unmet_pr_ask(task)
+        base = {"ts": _now(), "level": "warning", "run_id": run_id, "task_id": task.task_id,
+                "stage": result.stage.value, "attempt": result.attempt}
+        events: list[dict] = []
+        if rejected is not None:
+            events.append({**base, "type": "pr_notes_pattern_rejected", "reason": rejected})
+        if ask is not None:
+            events.append({
+                **base, "type": "pr_notes_missing", "ask": ask,
+                "pr_url": (result.structured_output or {}).get("pr_url"),
+                "reason": "the task text asks the PR to state something, but IMPLEMENT returned "
+                          "no pr_notes",
+            })
+        return events
+
     def _scope_not_feasible(self, result: StageResult) -> str | None:
         """Feasibility gate over a completed SCOPE stage (issue #45); returns the
         blocked_reason to park on, or None to proceed.
@@ -5142,6 +5322,48 @@ class Engine:
                 return reason
             return "scope reported the task is not feasible (feasible=false)"
         return None
+
+    @staticmethod
+    def _implement_blocked(result: StageResult) -> str | None:
+        """The ``blocked_reason`` a successful IMPLEMENT parks on, or None to proceed (#707).
+
+        The lite and micro lanes have no SCOPE, so IMPLEMENT is the first stage that can find
+        a task infeasible. The reason wins over ``committed`` and over whatever the branch
+        holds, so a fix cycle that cannot be done parks too. Only a non-blank string counts:
+        an absent, null or malformed value leaves the result as it would otherwise be read."""
+        if result.stage is not Stage.IMPLEMENT or result.status is not ResultStatus.SUCCESS:
+            return None
+        reason = (result.structured_output or {}).get("blocked_reason")
+        return (reason.strip() or None) if isinstance(reason, str) else None
+
+    @staticmethod
+    def _hold_blocked_implement(task: Task, reason: str) -> str:
+        """Park a task whose IMPLEMENT reported itself blocked (#707); returns the outcome.
+
+        Unlike an infeasible SCOPE, the stage must run again once a human releases the task:
+        left COMPLETED, ``approve`` would send a branch without the work on to TEST. So the
+        record is re-opened as FAILED (as a held review's is), which also moves the re-run to
+        the next attempt and so to its own ledger key and checkpoint tag. The re-run starts a
+        fresh session, and keeps the worktree as it stands, since the human may have fixed the
+        blocker there."""
+        rec = task.stages[Stage.IMPLEMENT]
+        task.learnings.append(Learning(
+            kind="failed_attempt", stage=Stage.IMPLEMENT, attempt=rec.attempt,
+            text=(
+                f"implement (attempt {rec.attempt}): reported the task BLOCKED: {reason}\n"
+                "A human has since released it. Re-read the task spec and the worktree, which "
+                "was left as it was, before deciding whether the blocker still holds."
+            ),
+        ))
+        rec.status = StageStatus.FAILED
+        rec.error = f"implement blocked: {reason}"[:500]
+        task.last_error = rec.error
+        task.session_ref = None
+        task.session_provider = None
+        task.session_stage = None
+        task.salvage_in_place = True
+        task.state = TaskState.BLOCKED_ON_HUMAN
+        return "implement_blocked_held"
 
     def _collect_policy_findings(
         self, task: Task, stage: Stage
@@ -6473,7 +6695,9 @@ class Engine:
             return True
         return task.salvage_in_place
 
-    def _handle_failure(self, task: Task, result: StageResult, *, run: Run) -> str:
+    def _handle_failure(
+        self, task: Task, result: StageResult, *, run: Run, false_claim: bool = False
+    ) -> str:
         """Decide what a FAILED (or otherwise non-successful) stage result does to the task,
         apply it, and return the outcome name recorded on ``stage_recorded``.
 
@@ -6484,6 +6708,10 @@ class Engine:
         ``failure_kinds == ["infra"]`` counts as infra whatever the project's classifier
         says, and sets ``Task.test_wait_for_quiet`` so its re-run waits until no other
         task is running TEST (#642).
+
+        ``false_claim`` marks a result ``_stage_claim_gate`` failed (#590). The runner's output
+        is then about a stage that went well, so it is never classified: text that looks like an
+        infra error must not buy a free re-run, nor a listed inherited failure a fix cycle.
         """
         # #375: the provider CLI refused to PARSE the command the harness built (a removed or
         # misspelled flag). Terminal on the FIRST attempt, ahead of every other failure path:
@@ -6515,13 +6743,13 @@ class Engine:
         # not stack the breaker's identical-code-failure streak, and (the #14 loop,
         # below) it earns an environment reset + a free re-run of the SAME attempt
         # instead of burning the retry budget on a broken runner.
-        classified = self._classify_failure(result)
+        classified = [] if false_claim else self._classify_failure(result)
         # #642: the ENGINE-lane runner knows when a command timed out or never started, and
         # says so as ``failure_kinds: ["infra"]``. That is authoritative whatever the
         # project's classifier makes of the text: a scaffolded classifier only parses
         # ``FAILED <id>`` lines, so it returned nothing for ``<unit timeout>`` and two
         # timeouts on an overloaded host tripped the breaker on code that was fine.
-        runner_infra = self._runner_reported_infra(result)
+        runner_infra = not false_claim and self._runner_reported_infra(result)
         infra_only = runner_infra or (
             bool(classified) and all(f.kind is FailureKind.INFRA for f in classified)
         )
@@ -6632,7 +6860,9 @@ class Engine:
         # #541: a red ENGINE-lane TEST has nothing to retry with. Nobody edits anything between
         # attempts, so the identical code would go red identically, and no model is there to
         # fix its own regression the way a model TEST could. The implementer does it instead.
-        if self._red_test_implicates_code(task, result, infra_only=infra_only):
+        if not false_claim and self._red_test_implicates_code(
+            task, result, infra_only=infra_only
+        ):
             if not self._reopen_implement(task, cause="test"):
                 self._settle_failed_session(task, result, run=run, infra_only=infra_only,
                                             retrying=False)
@@ -7473,12 +7703,16 @@ class Engine:
         ONCE at ``budget_soft_fraction`` of metered spend, and on hard exhaustion PAUSES
         the run (distinct reason ``budget_exhausted``) and returns True so no new work is
         dispatched. No budget set -> always False. Idempotent: it won't re-pause an
-        already-PAUSED run, so repeated calls across a tick emit at most one pause."""
+        already-PAUSED run, so repeated calls across a tick emit at most one pause.
+        Estimated spend (#616) counts, and each message says how much of it there is."""
         run = self.store.load_run(run_id)
         budget = run.budget_usd
         if budget is None:
             return False
-        spent = self.ledger.metered_spend(rows=self.run_rows(run_id))
+        rows = self.run_rows(run_id)
+        spent = self.ledger.metered_spend(rows=rows)
+        estimated = estimated_share(rows)["estimated_cost_usd"]
+        incl = f" (${estimated:.4f} of it estimated)" if estimated else ""
         if spent >= self.budget_soft_fraction * budget and not run.budget_warning_sent:
             self.store.update_run(
                 run_id, lambda r: setattr(r, "budget_warning_sent", True)
@@ -7489,20 +7723,20 @@ class Engine:
                  "spent_usd": round(spent, 4), "budget_usd": budget,
                  "fraction": round(spent / budget, 4),
                  "summary": f"run {run_id} budget at {spent / budget * 100:.0f}% — "
-                            f"metered spend ${spent:.4f} of ${budget:.4f} "
+                            f"metered spend ${spent:.4f}{incl} of ${budget:.4f} "
                             f"(soft threshold {self.budget_soft_fraction * 100:.0f}%)"},
             )
         if spent >= budget:
             if run.state is not RunState.PAUSED:
                 reason = (
-                    f"budget_exhausted: metered spend ${spent:.4f} >= budget ${budget:.4f}"
+                    f"budget_exhausted: metered spend ${spent:.4f}{incl} >= budget ${budget:.4f}"
                 )
                 self.pause_run(run_id, reason)
                 self.emit_notification(
                     run_id, "run_paused",
                     {"run_id": run_id, "kind": "run_paused", "reason": reason,
                      "summary": f"run {run_id} PAUSED — budget exhausted "
-                                f"(${spent:.4f} of ${budget:.4f} metered); "
+                                f"(${spent:.4f}{incl} of ${budget:.4f} metered); "
                                 f"`orchestrator unpause` (optionally --raise-budget) to resume"},
                 )
             return True
@@ -7510,16 +7744,17 @@ class Engine:
 
     def _budget_status(self, run: Run, rows: list[dict] | None = None) -> dict | None:
         """The budget block for ``status`` output (None when no budget is set): metered
-        spend vs. budget, the remaining fraction, and the routing/warning flags."""
+        spend vs. budget, the remaining fraction, and the routing/warning flags.
+        ``estimated_usd`` is the part of ``spent_usd`` that is an estimate (#616)."""
         if run.budget_usd is None:
             return None
         budget = run.budget_usd
-        spent = self.ledger.metered_spend(
-            rows=self.run_rows(run.run_id) if rows is None else rows
-        )
+        rows = self.run_rows(run.run_id) if rows is None else rows
+        spent = self.ledger.metered_spend(rows=rows)
         return {
             "budget_usd": budget,
             "spent_usd": round(spent, 4),
+            "estimated_usd": round(estimated_share(rows)["estimated_cost_usd"], 4),
             "remaining_usd": round(budget - spent, 4),
             "fraction": round(spent / budget, 4) if budget else None,
             "soft_threshold": self.budget_soft_fraction,
@@ -9195,6 +9430,9 @@ class Engine:
         # #667: the branch the deterministic DELIVER runner opens, or retargets, the PR against.
         if stage is Stage.DELIVER and (pr_base := self._expected_pr_base(task)):
             ctx["pr_base"] = pr_base
+        # #661: the text the deterministic DELIVER runner puts in the PR description.
+        if stage is Stage.DELIVER and task.pr_notes:
+            ctx["pr_notes"] = task.pr_notes
         # #216: at INTAKE, compose the tree of every COMPLETED DAG dependency into the
         # dependent's worktree. The edge only ORDERS execution; without this the dependent
         # is branched off the run base and its per-PR gate never sees a sibling's shared
@@ -9416,6 +9654,7 @@ class Engine:
             note_md = render_completion_note(
                 task, followups, improvement_ref, optimize_refs, cost_total,
                 carried_improvements=carried_improvements,
+                unmet_pr_ask=self._unmet_pr_ask(task)[0] if task.pr_url else None,
             )
             self._publish_completion_note(run_id, task, ts, note_md, followups)
         except Exception as exc:  # noqa: BLE001 - evidence-out must never crash finalize

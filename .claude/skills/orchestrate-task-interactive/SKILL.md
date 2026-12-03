@@ -124,6 +124,7 @@ A completed task's evidence-out seam files its review's `non_blocking` findings 
 args include **`--triage-followups`** (or the human asks to triage), then after the task
 is terminal and the audit is clean, invoke the **`triage-followups`** skill on this `RUN`:
 it walks the issues this run filed one at a time — explaining each from its source review
-finding and the code it points at — and takes the human's keep / close / promote / edit
-call. Read-only on the run, re-runnable, so triage can also be done later instead of
-inline. Without the flag, the run finalizes and its auto-filed issues stay untriaged.
+finding and the code it points at — and takes the human's
+keep / close / already-resolved / promote / fix-now / edit call. Read-only on the run,
+re-runnable, so triage can also be done later instead of inline. Without the flag, the run
+finalizes and its auto-filed issues stay untriaged.

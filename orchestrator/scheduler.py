@@ -354,7 +354,7 @@ class Scheduler:
 
         FOREGROUND: this call owns the run for its whole duration — it dispatches
         synchronously and, on the headless lane, the provider processes are its children.
-        Killing it (Ctrl-C) kills them. Monitor from a SEPARATE terminal (``orchestrator
+        Ending it with Ctrl-C or ``kill <pid>`` ends them too (#601). Monitor from a SEPARATE terminal (``orchestrator
         watch``).
 
         With a ``sleeper`` (e.g. ``time.sleep``), capacity stalls and rate-limit
@@ -435,7 +435,8 @@ class Scheduler:
         # runs. Entered through an ExitStack rather than a `with` block so the trap's
         # lifetime is bound to the same try/finally that already owns the pool.
         traps = ExitStack()
-        traps.enter_context(log.trap_signals())
+        # `begin_stop` is optional: a list-shaped runner has no dispatch threads to tell.
+        traps.enter_context(log.trap_signals(before_kill=getattr(pool, "begin_stop", None)))
         try:
             for tick in range(1, max_ticks + 1):
                 run_state = self.engine.store.load_run(run_id).state.value

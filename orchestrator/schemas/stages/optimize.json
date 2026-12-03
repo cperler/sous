@@ -11,6 +11,11 @@
       "description": "how close the change sits to a latency-sensitive path: `hot_path` (it changes one), `local` (near one, or code where speed still matters), `none` (offline tools, docs, tests only — the pass commits nothing and stops). Optional so outputs recorded before it existed still parse; an absent value reads as unclassified, never as `none`."
     },
     "files_changed": {"type": "array", "items": {"type": "string"}},
+    "commits": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "#590: SHAs (full or abbreviated, nothing else in the string) of the commits THIS stage made; empty or omitted when it made none. The engine fails the stage when one is not on the branch."
+    },
     "summary": {"type": "string"},
     "committed": {"type": "boolean"},
     "changes": {
