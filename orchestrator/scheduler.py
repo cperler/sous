@@ -50,7 +50,7 @@ from .driver_log import (
     DriverLog,
 )
 from .engine import Engine
-from .errors import CapacityExhausted, ContractError
+from .errors import CapacityExhausted, ContractError, StaleResultError
 from .schemas.enums import TERMINAL_TASK_STATES, RunState
 from .schemas.work import StageResult, WorkItem
 
@@ -140,6 +140,11 @@ EXIT_BREAKER = "circuit_breaker"  # this loop tripped the batch breaker and paus
 EXIT_CAPACITY = "capacity_stalled"  # dispatch limit 0 and no sleeper to wait it out
 EXIT_MAX_TICKS = "max_ticks"  # the loop bound was hit — a real run should never see this
 
+# The harvest outcome of a late result the engine refused (#594). It is an outcome, not an
+# omission, because the pass did make progress: a concurrency slot came free, so the loop
+# must not read it as a capacity stall.
+OUTCOME_RESULT_REJECTED = "result_rejected"
+
 
 class Scheduler:
     def __init__(
@@ -187,7 +192,8 @@ class Scheduler:
             outcomes: list[str] = []
             while outstanding:
                 outcomes += self._harvest(run_id, pool, outstanding)
-            return {"dispatched": step["dispatched"], "recorded": len(outcomes),
+            recorded = sum(o != OUTCOME_RESULT_REJECTED for o in outcomes)
+            return {"dispatched": step["dispatched"], "recorded": recorded,
                     "ready": step["ready"], "limit": step["limit"], "outcomes": outcomes}
         finally:
             pool.close()
@@ -252,6 +258,10 @@ class Scheduler:
         Recording per result — not per batch — is the whole point of #318: it releases that
         task's lease immediately, so it can advance and its slot can refill while its
         siblings are still running.
+
+        A result whose dispatch was released while it ran (``orchestrator abandon`` does not
+        stop the provider process) is refused and evented by the engine, and reported here as
+        ``OUTCOME_RESULT_REJECTED`` so the other in-flight tasks keep going (#594).
         """
         outcomes: list[str] = []
         for result in pool.harvest(block=True):
@@ -262,7 +272,10 @@ class Scheduler:
                     "runner returned a StageResult for an unknown or already-recorded "
                     f"work item: {result.work_item_id}"
                 )
-            outcomes.append(self.engine.record(run_id, result)["outcome"])
+            try:
+                outcomes.append(self.engine.record(run_id, result)["outcome"])
+            except StaleResultError:
+                outcomes.append(OUTCOME_RESULT_REJECTED)
         # The runner contract is one StageResult per dispatched WorkItem. A missing
         # result would leave the task RUNNING with an outstanding dispatch and re-
         # dispatch forever — fail fast instead of silently looping. Under as-completed

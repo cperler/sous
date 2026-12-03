@@ -74,3 +74,13 @@ class NoRunnerError(OrchestratorError):
 
 class ContractError(OrchestratorError):
     """A StageResult did not match the WorkItem it claims to answer."""
+
+
+class StaleResultError(ContractError):
+    """A StageResult answers a dispatch the task no longer holds (#594): the lease was
+    released (``abandon``, ``retire``, a reclaim, an earlier record) or replaced by a newer
+    dispatch. The engine has already evented ``result_rejected`` and changed nothing.
+
+    Separate from its parent so the scheduler can drop a late result and keep driving the
+    other tasks, while a result that garbles a dispatch still outstanding stays fatal: that
+    lease would never be answered."""

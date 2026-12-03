@@ -353,3 +353,14 @@ def test_cli_abandon_releases_lease_and_finalizes(tmp_path, capsys) -> None:
     status = run(*base, "status")
     assert status["tasks"]["#42"]["state"] == "failed"
     assert status["run_state"] == "failed"
+
+
+def test_cli_abandon_help_says_the_provider_process_keeps_running(capsys) -> None:
+    # #594: abandoning releases the lease only; the operator has to stop the process.
+    from orchestrator.cli import main
+
+    with pytest.raises(SystemExit):
+        main(["abandon", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "Does NOT stop the provider process" in text
+    assert "you must stop it separately" in text

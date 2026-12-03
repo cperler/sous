@@ -537,7 +537,10 @@ never satisfy.
   `rejected` → `closed_infeasible` with the rejection artifact), then runs the same
   cascade/release-ports/harvest/finalize effects `reject` does. A liveness guard (the `#66`
   stream probe) refuses while the dispatch's provider stream grew within `--min-idle-s`; `--force`
-  overrides when the operator knows the process is dead.
+  overrides when the operator knows the process is dead. Abandoning does not stop the provider
+  process; the operator does that separately. If it reports later, `record` refuses the result
+  (`result_rejected` event, `StaleResultError`) and the scheduler keeps driving the other tasks
+  (#594). A result that garbles a lease still held stays fatal to the driver.
 - **Retire path for a superseded run.** `Engine.retire()` (`orchestrator retire`) finalizes a
   whole run the human deliberately SUPERSEDED — the issue was amended and the batch rebuilt
   as a successor run. It is run-level, needs NO lease (the common case is a cleanly-recorded

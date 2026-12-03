@@ -641,9 +641,12 @@ def main(argv: list[str] | None = None) -> int:
     rj.add_argument("--task", required=True)
     rj.add_argument("--by", required=True, help="who is rejecting")
     rj.add_argument("--reason", required=True, help="why the task is infeasible")
-    ab = sub.add_parser("abandon", help="finalize a task whose run was killed mid-dispatch "
-                                        "(#82): release the outstanding lease and drive the "
-                                        "task terminal without a hand-crafted synthetic result")
+    ab_help = ("finalize a task whose run was killed mid-dispatch (#82): release the "
+               "outstanding lease and drive the task terminal without a hand-crafted "
+               "synthetic result. Does NOT stop the provider process: if it is still "
+               "running it keeps running, and you must stop it separately")
+    # Both: `help` is the line in the command list, `description` is `abandon --help`.
+    ab = sub.add_parser("abandon", help=ab_help, description=ab_help)
     ab.add_argument("--task", required=True)
     ab.add_argument("--reason", required=True, help="why the dispatch is being abandoned")
     ab.add_argument("--disposition", choices=["failed", "rejected"], default="failed",
@@ -654,7 +657,8 @@ def main(argv: list[str] | None = None) -> int:
                          "seconds (it may still be alive); default "
                          f"{DEFAULT_ABANDON_MIN_IDLE_S}")
     ab.add_argument("--force", action="store_true",
-                    help="override the liveness guard (the process is known dead)")
+                    help="override the liveness guard (the process is known dead, or you "
+                         "will stop it yourself)")
     rt = sub.add_parser("retire", help="retire a run the human superseded (#257): drive every "
                                        "non-terminal task to SUPERSEDED and finalize the run, "
                                        "with NO note published to any issue")

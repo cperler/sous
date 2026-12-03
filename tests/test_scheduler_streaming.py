@@ -22,7 +22,7 @@ from adapters.execution.transport import RawResult
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.engine import Engine
 from orchestrator.errors import ContractError
-from orchestrator.scheduler import ListRunnerPool, Scheduler, as_streaming
+from orchestrator.scheduler import EXIT_DONE, ListRunnerPool, Scheduler, as_streaming
 from orchestrator.schemas.enums import ExecutionLane, ExecutionMode, Provider, Stage
 from orchestrator.schemas.work import LanePolicy, StageResult, TokenUsage, WorkItem
 from orchestrator.status_store import StatusStore
@@ -231,6 +231,139 @@ def test_result_for_an_unrecognized_work_item_is_refused(tmp_path) -> None:
     with pytest.raises(ContractError) as exc:
         Scheduler(eng, max_concurrent=1).tick("r1", stray)
     assert "wi-bogus" in str(exc.value)
+
+
+# --- a late result for a released dispatch (#594) ---------------------------------
+def _rejections(eng: Engine) -> list[dict]:
+    return [e for e in eng.store.read_events("r1") if e["type"] == "result_rejected"]
+
+
+def _once_for(task_id: str, stage: Stage, action):
+    """An ``on_deliver`` hook running ``action`` the first time that stage reports."""
+    fired: list[str] = []
+
+    def hook(work: WorkItem) -> None:
+        if work.task_id == task_id and work.stage is stage and not fired:
+            fired.append(work.id)
+            action(work)
+
+    return hook, fired
+
+
+def test_late_result_of_an_abandoned_dispatch_does_not_stop_the_driver(tmp_path) -> None:
+    """`abandon --force` on a live dispatch, then its process reports: the result is refused
+    with a warning event and the sibling tasks still run to completion."""
+    eng = _engine(tmp_path)
+    _three_task_run(eng)
+    hook, late = _once_for(
+        "B", Stage.IMPLEMENT,
+        lambda w: eng.abandon("r1", "B", reason="wedged", force=True),
+    )
+    status = Scheduler(eng, max_concurrent=3).run("r1", ScriptedPool([], on_deliver=hook))
+
+    assert status["scheduler"]["exit_reason"] == EXIT_DONE
+    assert {t: status["tasks"][t]["state"] for t in ("A", "B", "C")} == {
+        "A": "completed", "B": "failed", "C": "completed",
+    }
+    (rejected,) = _rejections(eng)
+    assert rejected["level"] == "warning"
+    assert rejected["reason"] == "no_dispatch_outstanding"
+    assert (rejected["task_id"], rejected["work_item_id"]) == ("B", late[0])
+
+
+def test_late_result_of_a_reclaimed_dispatch_leaves_the_new_lease_alone(tmp_path) -> None:
+    """The lease was released and the stage re-dispatched elsewhere: the old process' result
+    is refused, and the newer dispatch still holds the task."""
+    eng = _engine(tmp_path)
+    _three_task_run(eng)
+    newer: list[str] = []
+
+    def reclaim_and_redispatch(_work: WorkItem) -> None:
+        def _release(t) -> None:
+            t.pending_work_item_id = None
+            t.pending_content_hash = None
+
+        eng.store.update_task("r1", "B", _release)
+        redispatched = eng.next_work("r1", "B")
+        assert redispatched is not None
+        newer.append(redispatched.id)
+
+    hook, _ = _once_for("B", Stage.IMPLEMENT, reclaim_and_redispatch)
+    status = Scheduler(eng, max_concurrent=3).run("r1", ScriptedPool([], on_deliver=hook))
+
+    assert status["tasks"]["A"]["state"] == status["tasks"]["C"]["state"] == "completed"
+    assert [e["reason"] for e in _rejections(eng)] == ["work_item_id_mismatch"]
+    assert eng.store.load_task("r1", "B").pending_work_item_id == newer[0]
+
+
+def test_a_pass_that_only_refuses_a_late_result_is_not_a_capacity_stall(tmp_path) -> None:
+    """Pass 1 dispatches A and B and records A. Pass 2 may dispatch nothing (utilization
+    100) and its one harvest is B's refused result. The loop must go on to finish A."""
+    eng = _engine(tmp_path)
+    eng.create_run("r1", ExecutionLane.FULL)
+    eng.add_task("r1", "A")
+    eng.add_task("r1", "B")
+    hook, late = _once_for(
+        "B", Stage.INTAKE,
+        lambda w: eng.abandon("r1", "B", reason="wedged", force=True),
+    )
+    utils = iter([0.0, 100.0])
+    status = Scheduler(eng, max_concurrent=2).run(
+        "r1", ScriptedPool([], on_deliver=hook), util_provider=lambda: next(utils, 0.0)
+    )
+    assert late and len(_rejections(eng)) == 1
+    assert status["scheduler"]["exit_reason"] == EXIT_DONE
+    assert status["tasks"]["A"]["state"] == "completed"
+
+
+def test_abandon_landing_while_the_result_is_being_recorded_is_tolerated(
+    tmp_path, monkeypatch
+) -> None:
+    """The lease passes record's early check and is gone at the locked one."""
+    eng = _engine(tmp_path)
+    _three_task_run(eng)
+    ledger_record = eng.ledger.record
+    raced: list[str] = []
+
+    def abandon_first(result, **kw):
+        if result.task_id == "B" and result.stage is Stage.IMPLEMENT and not raced:
+            raced.append(result.work_item_id)  # set first: abandon writes a ledger row too
+            eng.abandon("r1", "B", reason="wedged", force=True)
+        return ledger_record(result, **kw)
+
+    monkeypatch.setattr(eng.ledger, "record", abandon_first)
+    status = Scheduler(eng, max_concurrent=3).run("r1", ScriptedPool([]))
+
+    assert [e["work_item_id"] for e in _rejections(eng)] == raced
+    assert {t: status["tasks"][t]["state"] for t in ("A", "B", "C")} == {
+        "A": "completed", "B": "failed", "C": "completed",
+    }
+
+
+def test_tick_does_not_count_a_refused_result_as_recorded(tmp_path) -> None:
+    eng = _engine(tmp_path)
+    _three_task_run(eng)
+    hook, _ = _once_for(
+        "B", Stage.INTAKE,
+        lambda w: eng.abandon("r1", "B", reason="wedged", force=True),
+    )
+    tick = Scheduler(eng, max_concurrent=3).tick("r1", ScriptedPool([], on_deliver=hook))
+    assert (tick["dispatched"], tick["recorded"]) == (3, 2)
+    assert tick["outcomes"].count("result_rejected") == 1
+
+
+def test_a_garbled_answer_to_a_live_dispatch_still_stops_the_driver(tmp_path) -> None:
+    """Only a RELEASED dispatch is tolerated. Here the lease is still held, so dropping the
+    result would strand the task with nothing left to answer it."""
+    eng = _engine(tmp_path)
+    _three_task_run(eng)
+
+    def garbled(work: list[WorkItem]) -> list[StageResult]:
+        return [make_result(w).model_copy(update={"content_hash": "nope"}) for w in work]
+
+    with pytest.raises(ContractError, match="content_hash"):
+        Scheduler(eng, max_concurrent=1).run("r1", garbled)
+    assert [e["reason"] for e in _rejections(eng)] == ["content_hash_mismatch"]
 
 
 # --- the narrow (list) runner form is untouched -----------------------------------
