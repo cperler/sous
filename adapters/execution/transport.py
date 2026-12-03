@@ -338,16 +338,23 @@ _SESSION_LOST_MARKERS = (
 )
 
 
-# Appended to every headless `claude -p` call that carries a schema. `--json-schema` is
-# best-effort (the CLI only guarantees session_id/stop_reason/envelope, not
-# structured_output); this makes the JSON object the required final output so an agentic
-# stage doesn't finish in prose. Composes with _json_object_from_text + _validate_shape.
-_JSON_ONLY_POSTAMBLE = (
-    "When your work for this stage is complete, your FINAL message must be ONLY a single "
-    "JSON object that satisfies the required JSON schema — using the exact required "
-    "property names, with no prose, no explanation, and no markdown code fences before or "
-    "after it. Do the stage's actual work first (tools, edits, commands as needed), then "
-    "emit that JSON object as the last thing you output."
+# The tool `claude -p` adds to the session whenever `--json-schema` is passed, and the only way
+# it accepts the result: a turn that ends in text instead, valid JSON included, is answered with
+# "You MUST call the StructuredOutput tool" and costs another turn (#625).
+_CLAUDE_RESULT_TOOL = "StructuredOutput"
+
+# Appended to every headless `claude -p` call that carries a schema, so the tool above is always
+# there to name. `--json-schema` is best-effort (the CLI only guarantees session_id/stop_reason/
+# envelope, not structured_output); this tells an agentic stage how to finish. Composes with
+# _json_object_from_text + _validate_shape, which still recover a result printed as text.
+# Earlier calls are ruled out because a resumed session holds the previous stage's.
+_RESULT_TOOL_POSTAMBLE = (
+    f"When your work for this stage is complete, return its result by calling the "
+    f"`{_CLAUDE_RESULT_TOOL}` tool, using the exact required property names of its schema. Do "
+    "NOT write the result as a message, whether as JSON text or prose: only the tool call is "
+    "accepted, and a call made for an earlier stage of this conversation does not count. Do the "
+    "stage's actual work first (tools, edits, commands as needed), then make that call as the "
+    "last thing you do."
 )
 
 
@@ -415,7 +422,7 @@ def _validate_shape(obj: dict, schema_json: str) -> dict | None:
 # A headless model call that comes back exit-0 but with a wrong-shape structured output used
 # to burn a whole stage attempt (full re-run at full cost). Instead we retry the SAME call a
 # bounded number of times with a corrective follow-up that tells the model exactly what was
-# wrong — cheap and targeted. The band-aid `--append-system-prompt` (`_JSON_ONLY_POSTAMBLE`)
+# wrong — cheap and targeted. The band-aid `--append-system-prompt` (`_RESULT_TOOL_POSTAMBLE`)
 # stays: it's a first-call preventive nudge that keeps most calls valid so this loop rarely
 # engages; the loop is the guarantee layered behind it.
 
@@ -443,12 +450,16 @@ def _schema_errors(obj: dict | None, schema_json: str) -> list[str]:
 
 
 def _corrective_prompt(
-    errors: list[str], schema_json: str, prev_invalid: dict | None, *, continued: bool
+    errors: list[str], schema_json: str, prev_invalid: dict | None, *, continued: bool,
+    result_tool: str | None = None,
 ) -> str:
     """The follow-up prompt for one schema retry: the specific validation errors, the schema
     (bounded excerpt), and an instruction to return ONLY corrected structured output. When we
     could NOT resume the model's session (``continued`` False) we also embed its own prior
-    invalid output, since a fresh call has no memory of what it just returned."""
+    invalid output, since a fresh call has no memory of what it just returned.
+
+    ``result_tool`` names the tool the provider takes the result through (claude, #625). None
+    (codex, whose ``--output-schema`` shapes the final message) asks for plain JSON text."""
     lines = [
         "Your previous response did not satisfy the required JSON schema for this stage.",
         "",
@@ -466,12 +477,19 @@ def _corrective_prompt(
             "Your previous (invalid) output was:",
             blob[:_PREV_INVALID_CHARS] + ("…(truncated)" if len(blob) > _PREV_INVALID_CHARS else ""),
         ]
-    lines += [
-        "",
-        "Return ONLY a single corrected JSON object that satisfies the schema exactly — using "
-        "the exact required property names, with no prose, no explanation, and no markdown code "
-        "fences before or after it.",
-    ]
+    if result_tool:
+        closing = (
+            f"Call the `{result_tool}` tool again with a corrected result that satisfies the "
+            "schema exactly, using the exact required property names. Do NOT write the result as "
+            "a message: only the tool call is accepted."
+        )
+    else:
+        closing = (
+            "Return ONLY a single corrected JSON object that satisfies the schema exactly — using "
+            "the exact required property names, with no prose, no explanation, and no markdown "
+            "code fences before or after it."
+        )
+    lines += ["", closing]
     return "\n".join(lines)
 
 
@@ -496,8 +514,9 @@ def _schema_retry_loop(
     call: Callable[[WorkItem, str | None, int], RawResult],
     *,
     additive_usage: bool = False,
+    result_tool: str | None = None,
 ) -> RawResult:
-    """The provider-agnostic schema-validate-and-retry loop (#32). Shared verbatim by the
+    """The provider-agnostic schema-validate-and-retry loop (#32). Shared by the
     claude and codex transports so the corrective-prompt shape, retry budget, and
     ``schema_retries`` accounting are identical on both lanes (#9/#21 codex parity).
 
@@ -520,7 +539,9 @@ def _schema_retry_loop(
     cumulative usage, which the ledger de-cumulates, so it keeps the replacing default.
 
     A corrective call killed before its own report (#616) carries only an estimate of itself,
-    so the last per-model report the dispatch did get is kept beside it."""
+    so the last per-model report the dispatch did get is kept beside it.
+
+    ``result_tool`` is passed to ``_corrective_prompt``: how the model must hand back the fix."""
     retries = 0
     chain: list[dict] = []  # superseded sub-calls' stream-file pairs, oldest first (#70)
     while True:
@@ -541,7 +562,8 @@ def _schema_retry_loop(
         retries += 1
         resume_ref = raw.session_ref
         corrective = _corrective_prompt(
-            errors, schema_json, raw.structured_output, continued=bool(resume_ref)
+            errors, schema_json, raw.structured_output, continued=bool(resume_ref),
+            result_tool=result_tool,
         )
         earlier_notices = raw.execution_notices
         earlier = raw
@@ -1774,7 +1796,7 @@ def claude_cli_transport(
         # is tailable live; otherwise the single-shot `json` path. `retry` (>=1, #70) names a
         # schema-retry sub-call's own `.retry<K>` stream so it doesn't clobber the first call's.
         # `--json-schema` +
-        # `_JSON_ONLY_POSTAMBLE` are BEST-EFFORT on `claude -p` (after multi-turn agentic work
+        # `_RESULT_TOOL_POSTAMBLE` are BEST-EFFORT on `claude -p` (after multi-turn agentic work
         # the model often ends in PROSE with no `structured_output` — the headless #25 failure),
         # so both paths recover the object from `result` text and the schema-retry loop below
         # is the real shape guarantee.
@@ -1799,7 +1821,7 @@ def claude_cli_transport(
         if work.agent:
             argv += ["--agent", work.agent]
         if schema_json_for and (schema := schema_json_for(work.schema_ref)):
-            argv += ["--json-schema", schema, "--append-system-prompt", _JSON_ONLY_POSTAMBLE]
+            argv += ["--json-schema", schema, "--append-system-prompt", _RESULT_TOOL_POSTAMBLE]
         if session_ref:
             argv += ["--resume", session_ref]
         invocation = (f"claude -p --model {work.model}"
@@ -1911,7 +1933,7 @@ def claude_cli_transport(
         if not schema_json:
             return raw
         return _schema_retry_loop(raw, work, schema_json, max_schema_retries, _call,
-                                  additive_usage=True)
+                                  additive_usage=True, result_tool=_CLAUDE_RESULT_TOOL)
 
     return run
 
@@ -2252,7 +2274,7 @@ def codex_cli_transport(
         call: Callable[[WorkItem, str | None, int], RawResult] = _call
         # The schema nudge must never be the reason a call fails: if codex's strict validator
         # rejects even the transformed schema (a future strictness rule we don't cover), drop
-        # the `--output-schema` flag for this dispatch — postamble + retry loop remain the
+        # the `--output-schema` flag for this dispatch — the retry loop remains the
         # guarantee — instead of burning attempts on a 400 that no retry can fix.
         if schema_json and _codex_schema_rejected(raw):
             def call(w: WorkItem, s: str | None, retry: int = 0) -> RawResult:  # noqa: E306
