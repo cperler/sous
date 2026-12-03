@@ -358,6 +358,12 @@ def test_index_renders_a_failed_task_with_its_stage() -> None:
     assert '"failed at " + String(it.stage).toUpperCase()' in INDEX_HTML
 
 
+def test_index_renders_a_contention_wait_in_both_task_views() -> None:
+    # #538: running-now and progress both print the snapshot's "waiting on X for Y" line.
+    assert 'if (a.state === "waiting") return h("span", "muted", a.line);' in INDEX_HTML
+    assert 'h("span", "warn", "  " + t.activity.line)' in INDEX_HTML
+
+
 def test_unknown_path_is_404(tmp_path) -> None:
     status, _, body = _route("/nope", root=tmp_path)
     assert status == 404

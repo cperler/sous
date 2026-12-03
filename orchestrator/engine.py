@@ -8253,8 +8253,11 @@ class Engine:
             # what the model is doing + when its stream last grew. Default-off so existing
             # callers and the cheap cost-poll path are byte-for-byte unchanged; the tail (raw
             # lines) is deliberately NOT attached here to keep the status JSON small.
+            # Only while a dispatch is leased (#538): between stages ``current_stage`` still
+            # names the stage that FINISHED, so its old stream would read as a stalled one.
             if (
                 include_activity
+                and task.pending_work_item_id is not None
                 and task.current_stage is not None
                 and task.state not in TERMINAL_TASK_STATES
             ):

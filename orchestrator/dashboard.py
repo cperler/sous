@@ -42,7 +42,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias, TypedDict, Unpack
 
-from .alerting import _driver_down_reason, _fmt_activity, release_commands
+from .alerting import (
+    _driver_down_reason,
+    _fmt_activity,
+    contention_blockers,
+    release_commands,
+)
 from .driver_log import (
     STATE_DISPATCHING,
     STATE_PLANNING,
@@ -74,6 +79,9 @@ _TERMINAL_TASK = {s.value for s in TERMINAL_TASK_STATES}
 #: A live provider stream that has not grown for this long reads as STALLED rather than
 #: active (#525). The same default ``watch --activity`` uses (``alerting.activity_lines``).
 DEFAULT_STALL_AFTER_S = 300
+
+#: How many shared files a "waiting on <task> for <files>" line names before "+N more" (#538).
+_WAIT_FILES_SHOWN = 3
 
 #: How many of a run's newest events a row carries as readable sentences (#525).
 DEFAULT_RECENT_EVENTS = 10
@@ -620,13 +628,44 @@ def _iso_epoch(ts: str | None) -> float | None:
         return None
 
 
-def _stream_activity(ts: dict, *, stall_after_s: int) -> dict:
+def _deferred_files(events: list[dict]) -> dict[str, list[str]]:
+    """``{task_id: files}`` from each task's latest same-file deferral event (#538). Only the
+    event has the files actually SHARED with the blocker; the status block lists every file
+    the waiting task declared."""
+    out: dict[str, list[str]] = {}
+    for ev in events:
+        if ev.get("type") == "dispatch_deferred_file_contention":
+            files = ev.get("files")
+            out[str(ev.get("task_id"))] = (
+                [str(f) for f in files] if isinstance(files, list) else []
+            )
+    return out
+
+
+def _stream_activity(
+    ts: dict, *, stall_after_s: int, blockers: list[str], shared_files: list[str]
+) -> dict:
     """The live-stream verdict for one task: ``active`` (grew within ``stall_after_s``),
-    ``stalled`` (a stream exists but has not grown for that long), or ``none`` (no provider
-    stream — an interactive/ENGINE-lane stage, or a task not in flight). Reuses the
-    ``activity`` block ``status(include_activity=True)`` already computes. A stream with no
-    readable timestamp counts as active: a stall alarm must rest on evidence."""
+    ``stalled`` (a stream exists but has not grown for that long), ``waiting`` (#538: no
+    stage is running because ``blockers`` hold files this task also needs; ``line`` says so),
+    or ``none`` (no provider stream — an interactive/ENGINE-lane stage, or a task not in
+    flight). Reuses the ``activity`` block ``status(include_activity=True)`` already computes,
+    which exists only while a dispatch is leased. A stream with no readable timestamp counts
+    as active: a stall alarm must rest on evidence."""
     act = ts.get("activity")
+    if not act and blockers:
+        line = "waiting on " + ", ".join(blockers)
+        if shared_files:
+            line += " for " + ", ".join(shared_files[:_WAIT_FILES_SHOWN])
+            if (more := len(shared_files) - _WAIT_FILES_SHOWN) > 0:
+                line += f" +{more} more"
+        return {
+            "state": "waiting",
+            "seconds_since_event": None,
+            "line": line,
+            "blocked_by": blockers,
+            "files": shared_files,
+        }
     if not act:
         return {"state": "none", "seconds_since_event": None, "line": None}
     since = act.get("seconds_since_event")
@@ -698,6 +737,7 @@ def _task_details(
     graph: dict[str, list[str]],
     task_costs: dict[tuple[str, str], dict],
     blocked_reasons: dict[str, str | None],
+    deferred_files: dict[str, list[str]],
     stall_after_s: int,
     now_epoch: float,
 ) -> list[dict]:
@@ -747,7 +787,12 @@ def _task_details(
                 "stages": stages,
                 "depends_on": deps,
                 "waiting_on": waiting_on,
-                "activity": _stream_activity(ts, stall_after_s=stall_after_s),
+                "activity": _stream_activity(
+                    ts,
+                    stall_after_s=stall_after_s,
+                    blockers=contention_blockers(tasks, tid),
+                    shared_files=deferred_files.get(tid, []),
+                ),
             }
         )
     return out
@@ -1037,6 +1082,7 @@ def _run_row(
         graph=graph,
         task_costs=task_costs,
         blocked_reasons=blocked_reasons,
+        deferred_files=_deferred_files(events),
         stall_after_s=stall_after_s,
         now_epoch=now_epoch,
     )
@@ -1117,7 +1163,8 @@ def _run_row(
 #   driver line               runs[].driver.{state, summary, reason, heartbeat_age_s}
 #   task line                 runs[].tasks[].{task_id, title, issue_url, pr_url, state,
 #                             current_stage, stage_age_s, model, activity.{state,
-#                             seconds_since_event, line}, depends_on, waiting_on}
+#                             seconds_since_event, line, and when waiting blocked_by,
+#                             files}, depends_on, waiting_on}
 #   stage strip               runs[].tasks[].stages[].{stage, status, attempt, cost_usd,
 #                             metered, unmetered_calls, duration_s, error}
 #   cost band                 runs[].cost_breakdown.{cost_usd, calls, unmetered_calls,

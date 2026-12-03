@@ -769,6 +769,7 @@ INDEX_HTML = """<!doctype html>
     if (a.state === "stalled")
       return h("span", "warn", "stream stalled, no output for "
         + fmtAge(a.seconds_since_event) + (a.line ? " (last: " + a.line + ")" : ""));
+    if (a.state === "waiting") return h("span", "muted", a.line);
     return h("span", "muted", "no live stream");
   }
 
@@ -776,10 +777,13 @@ INDEX_HTML = """<!doctype html>
     el.className = "rt";
     var t = item.task;
     var key = el.dataset.key;
+    // #538: parked at the same-file gate. current_stage is the one that already finished, so
+    // there is no time in stage to show and no live stream to offer.
+    var parked = (t.activity || {}).state === "waiting";
     fill(part(el, "rt-info"),
-      taskTitle(t), "  ",
+      taskTitle(t), "  ", parked ? "finished " : null,
       h("span", "stage-name", String(t.current_stage || "?").toUpperCase()),
-      " for " + fmtAge(t.stage_age_s),
+      parked ? null : " for " + fmtAge(t.stage_age_s),
       t.model ? " on " + t.model : null);
     fill(part(el, "rt-act"), activityLine(t));
     var ctl = part(el, "rt-ctl");
@@ -789,7 +793,11 @@ INDEX_HTML = """<!doctype html>
     // (#137). On the interactive×claude / ENGINE lanes stages run in-session with nothing
     // teeing provider stdout to disk, so the toggle would only ever open an empty panel —
     // show an honest lane note instead of advertising a stream that can't populate.
-    if (inf && inf.stream_available) {
+    if (parked) {
+      fill(ctl);
+      stopStream(key);
+      drill.hidden = true;
+    } else if (inf && inf.stream_available) {
       var btn = h("a", "tabbtn", streams[key] ? "hide live stream" : "show live stream");
       btn.addEventListener("click", function () {
         if (streams[key]) {
@@ -973,6 +981,7 @@ INDEX_HTML = """<!doctype html>
     fill(part(el, "task-sum", "summary"),
       taskTitle(t), "  ", h("span", stCls, taskState(t.state)), stageStrip(t.stages),
       (t.waiting_on || []).length ? h("span", "warn", "  waiting on " + t.waiting_on.join(", "))
+        : (t.activity || {}).state === "waiting" ? h("span", "warn", "  " + t.activity.line)
         : null,
       t.pr_url ? h("span", null, "  ") : null, t.pr_url ? link(t.pr_url, "PR") : null);
     var body = part(el, "task-body");
