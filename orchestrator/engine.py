@@ -8583,10 +8583,12 @@ class Engine:
     def _dep_branches(self, run: Run, task: Task) -> list[str]:
         """Branch names of this task's COMPLETED DAG dependencies (#216), in graph order,
         for the deterministic INTAKE runner to git-merge into the dependent's worktree.
-        Sourced from each completed dep's intake-folded ``branch`` context key. Skips a
+        Sourced from each completed dep's intake-folded ``branch`` context key. A decomposed
+        dep contributes its leaf children's branches instead, recursively (#670). Skips a
         dep that is unloadable, not yet COMPLETED, or has no resolvable branch — so a
         task whose deps aren't all composable yet degrades to today's base-only behavior
-        rather than failing. Returns ``[]`` (a clean no-op) when the task has no deps."""
+        rather than failing. Each branch is listed once. Returns ``[]`` (a clean no-op) when
+        the task has no deps."""
         deps = run.dependency_graph.get(task.task_id) or []
         branches: list[str] = []
         for dep_id in deps:
@@ -8596,10 +8598,16 @@ class Engine:
                 continue
             if dep.state is not TaskState.COMPLETED:
                 continue
+            # An umbrella's own branch, if its INTAKE cut one before SCOPE split it, never
+            # gets a commit. Its graph entry is its leaf children, and each leaf's branch
+            # already contains the siblings it was built on.
+            if dep.decomposition_children:
+                branches.extend(self._dep_branches(run, dep))
+                continue
             branch = (dep.context or {}).get("branch")
             if isinstance(branch, str) and branch:
                 branches.append(branch)
-        return branches
+        return list(dict.fromkeys(branches))
 
     def _port_env_for_task(self, task: Task) -> dict[str, str] | None:
         """The per-task port env (#5) to export into this task's stage subprocess, or None.

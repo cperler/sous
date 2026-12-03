@@ -190,6 +190,38 @@ def test_decomposition_children_compose_the_parents_dependencies(tmp_path, proje
     assert work.context["dep_branches"] == ["task/upstream"]
 
 
+def test_dependent_of_a_decomposed_parent_composes_the_leaf_branches(tmp_path, project) -> None:
+    """#670: an umbrella's code lives on its children's branches, so a dependent must get
+    those — and not the empty branch the umbrella's own INTAKE cut before SCOPE split it."""
+    source = CreatingSource()
+    project._task_source = source
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1", ExecutionLane.FULL)
+    eng.add_task("r1", "parent", pipeline=[Stage.INTAKE, Stage.SCOPE, Stage.IMPLEMENT])
+    eng.add_task("r1", "dependent", depends_on=["parent"])
+
+    def finish_with_branch(task_id: str) -> None:
+        while (work := eng.next_work("r1", task_id)) is not None:
+            output = {"branch": f"task/{task_id}"} if work.stage is Stage.INTAKE else None
+            eng.record("r1", make_result(work, structured_output=output))
+
+    intake = eng.next_work("r1", "parent")
+    eng.record("r1", make_result(intake, structured_output={"branch": "task/parent"}))
+    scope = eng.next_work("r1", "parent")
+    eng.record("r1", make_result(scope, structured_output=_scope_output()))
+    assert "dependent" not in eng.dispatchable("r1")
+    for child in ("child-1", "child-2", "child-3"):
+        finish_with_branch(child)
+    parent = eng.store.load_task("r1", "parent")
+    assert parent.state is TaskState.COMPLETED
+    assert parent.context["branch"] == "task/parent"
+
+    work = eng.next_work("r1", "dependent")
+    assert work is not None and work.stage is Stage.INTAKE
+    # child-1 is not a leaf: child-3 was built on it and carries its commits.
+    assert work.context["dep_branches"] == ["task/child-2", "task/child-3"]
+
+
 def test_failed_child_cascades_only_its_dependents(tmp_path, project) -> None:
     eng, _source = _decompose(tmp_path, project)
     eng.record("r1", make_result(eng.next_work("r1", "child-1")))  # intake

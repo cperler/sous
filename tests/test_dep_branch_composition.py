@@ -51,6 +51,33 @@ def test_intake_composes_deps_in_graph_order(tmp_path, project) -> None:
     assert w is not None and w.context["dep_branches"] == ["task/A", "task/B"]
 
 
+def test_nested_umbrella_expands_to_its_leaves_once(tmp_path, project) -> None:
+    """#670: a decomposed dep expands recursively, in graph order, and a leaf reachable both
+    directly and through an umbrella is composed once."""
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1", ExecutionLane.FULL)
+    for leaf in ("A1", "A2", "A3"):
+        eng.add_task("r1", leaf)
+        _complete_with_branch(eng, "r1", leaf, f"task/{leaf}")
+    eng.add_task("r1", "inner", depends_on=["A1", "A2"])
+    eng.add_task("r1", "outer", depends_on=["inner", "A3"])
+    eng.add_task("r1", "B", depends_on=["outer", "A2"])
+
+    def _umbrella(children: list[str]):
+        def _mut(t) -> None:
+            t.state = TaskState.COMPLETED
+            t.decomposition_children = children
+
+        return _mut
+
+    eng.store.update_task("r1", "inner", _umbrella(["A1", "A2"]))
+    eng.store.update_task("r1", "outer", _umbrella(["inner", "A3"]))
+
+    w = eng.next_work("r1", "B")
+
+    assert w is not None and w.context["dep_branches"] == ["task/A1", "task/A2", "task/A3"]
+
+
 def test_no_deps_omits_dep_branches(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1", ExecutionLane.FULL)

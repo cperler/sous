@@ -414,7 +414,8 @@ so its cost and failures are visible without restoring the old opaque quality lo
   existing run DAG. The original task becomes an umbrella that depends on the child leaves:
   independent children can complete even if another branch fails, dependency failures use
   the existing transitive cascade, and the umbrella auto-completes only after every leaf
-  succeeds. An unsupported or failed source parks the parent for approval instead of
+  succeeds. The umbrella has no code of its own, so a task depending on it has the leaf
+  children's branches composed at INTAKE (#670). An unsupported or failed source parks the parent for approval instead of
   silently falling through to monolithic implementation. Filing is a saga around an
   external side effect, so it gets two distinct guards: a per-parent decomposition lock in
   the store (`with_decomposition_lock`) serializes the whole saga across processes and
