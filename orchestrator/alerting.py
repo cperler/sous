@@ -22,7 +22,7 @@ import shlex
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .schemas.enums import TERMINAL_RUN_STATES, RunState
+from .schemas.enums import TERMINAL_RUN_STATES, TERMINAL_TASK_STATES, RunState, TaskState
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an engine<-alerting import cycle
     from .engine import Engine
@@ -174,10 +174,29 @@ def _driver_down_reason(driver: dict) -> str:
     return "it is no longer reporting alive"
 
 
+def contention_blockers(tasks: dict[str, dict], task_id: str) -> list[str]:
+    """The tasks ``task_id`` is parked behind at the same-file gate (#377), read off
+    ``status()``'s per-task block; empty when it is not waiting on one (#538).
+
+    The recorded deferral is only refreshed when something asks what is dispatchable, so it
+    can outlive the wait on a run nobody is driving. A stage that is running, a human gate,
+    or a blocker that has since finished (which releases its claim) all overrule it."""
+    ts = tasks[task_id]
+    running = (ts.get("stages") or {}).get(ts.get("current_stage")) == "running"
+    if running or ts.get("state") == TaskState.BLOCKED_ON_HUMAN.value:
+        return []
+    return [
+        blocker
+        for blocker in (ts.get("file_contention") or {}).get("blocked_by") or []
+        if (tasks.get(blocker) or {}).get("state") not in TERMINAL_TASK_STATES
+    ]
+
+
 def activity_lines(status: dict, *, stall_after_s: int = 300) -> list[str]:
     """Human activity lines for a status snapshot taken with ``include_activity=True`` (#66):
     one line per RUNNING task that has a live provider stream, describing what the model is
-    doing + how long since the stream last grew. A stream that hasn't grown for
+    doing + how long since the stream last grew. A task parked at the same-file gate has no
+    stream, so its line names the tasks it waits for instead (#538). A stream that hasn't grown for
     ``stall_after_s`` while the stage is RUNNING gets a DISTINCT ``STREAM STALLED`` note — an
     earlier signal than task-level staleness (which only fires on the whole task not moving).
 
@@ -206,6 +225,11 @@ def activity_lines(status: dict, *, stall_after_s: int = 300) -> list[str]:
         ts = tasks[tid]
         act = ts.get("activity")
         if not act:
+            if blockers := contention_blockers(tasks, tid):
+                lines.append(
+                    f"[{tid}] waiting on {', '.join(blockers)} to release shared files "
+                    f"(no stage running)"
+                )
             continue
         stage = ts.get("current_stage")
         since = act.get("seconds_since_event")

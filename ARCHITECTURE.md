@@ -792,7 +792,8 @@ than overwriting the earlier pass's.
   across roots. A run whose adapter will not resolve degrades to one marked row, and every
   degraded row keeps the exception that caused it (#498). Since #525 `dashboard_snapshot` is
   the single structure both views read: each row carries per-task detail (title, issue and PR
-  links, current stage and time in it, model, stream active/stalled/none, a per-stage list with
+  links, current stage and time in it, model, stream active/stalled/none (or waiting, naming the
+  tasks and shared files, when parked at the same-file gate; #538), a per-stage list with
   status and cost, dependencies and what the task waits on), a plain-words driver summary, a
   cost breakdown by task and stage with unmetered counts, and recent events as sentences;
   attention items (blocked, parked, paused, failed task, budget, unreadable, stale) carry the

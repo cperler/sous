@@ -18,6 +18,7 @@ import json
 import os
 import time
 
+from orchestrator.alerting import activity_lines
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.dashboard import (
     AdapterUnresolved,
@@ -27,7 +28,7 @@ from orchestrator.dashboard import (
     render_dashboard,
 )
 from orchestrator.engine import Engine
-from orchestrator.schemas.enums import Stage
+from orchestrator.schemas.enums import ExecutionLane, Stage
 from orchestrator.status_store import StatusStore
 from orchestrator.stream_probe import stages_dir
 from tests.conftest import FakeProject, make_result
@@ -184,6 +185,76 @@ def test_stalled_stream_is_classified_stalled(tmp_path) -> None:
     t1 = _tasks(_snapshot(tmp_path, stall_after_s=300)["runs"][0])["t1"]
     assert t1["activity"]["state"] == "stalled"
     assert t1["activity"]["seconds_since_event"] >= 300
+
+
+def _contended_run(tmp_path, files=("schema.py",)):
+    """t2 finished SCOPE long ago and is parked behind t1, which is running IMPLEMENT on
+    the files both declared (#377)."""
+    rr = tmp_path / "held"
+    eng = _engine(rr)
+    eng.create_run("held", ExecutionLane.FULL)
+    for tid, declared in (("t1", [*files]), ("t2", [*files, "only_t2.py"])):
+        _intake(eng, "held", tid)
+        eng.record("held", make_result(eng.next_work("held", tid), structured_output={
+            "feasible": True, "plan": ["do it"], "files": declared}))
+        _write_stream(rr, tid, "scope", age_s=1000)
+    assert eng.dispatchable("held") == ["t1"]
+    assert eng.next_work("held", "t1").stage is Stage.IMPLEMENT
+    return eng
+
+
+def test_task_parked_on_file_contention_is_waiting_not_stalled(tmp_path) -> None:
+    # #538: t2 is still `running` with an old SCOPE stream, but no stage is running for it.
+    _contended_run(tmp_path)
+    snap = _snapshot(tmp_path, stall_after_s=300)
+    t2 = _tasks(snap["runs"][0])["t2"]
+    assert (t2["state"], t2["current_stage"]) == ("running", "scope")
+    assert t2["activity"] == {
+        "state": "waiting",
+        "seconds_since_event": None,
+        "line": "waiting on t1 for schema.py",  # the shared file, not all t2 declared
+        "blocked_by": ["t1"],
+        "files": ["schema.py"],
+    }
+    board = render_dashboard(snap, width=120)
+    assert "Fake t2 — waiting on t1 for schema.py" in board
+    assert "stalled" not in board
+
+
+def test_contention_wait_caps_the_files_it_names(tmp_path) -> None:
+    _contended_run(tmp_path, files=("a.py", "b.py", "c.py", "d.py", "e.py"))
+    activity = _tasks(_snapshot(tmp_path)["runs"][0])["t2"]["activity"]
+    assert activity["line"] == "waiting on t1 for a.py, b.py, c.py +2 more"
+    assert activity["files"] == ["a.py", "b.py", "c.py", "d.py", "e.py"]
+
+
+def test_contention_wait_ends_with_its_blocker(tmp_path) -> None:
+    # The deferral on t2's doc is only refreshed by the next dispatch pass; a blocker that
+    # has finished already released its files, so the board must not keep naming it.
+    eng = _contended_run(tmp_path)
+    eng.abandon("held", "t1", reason="dead dispatch")
+    assert eng.store.load_task("held", "t2").file_contention_deferred_on == ["t1"]
+    t2 = _tasks(_snapshot(tmp_path)["runs"][0])["t2"]
+    assert t2["activity"]["state"] == "none"
+
+
+def test_task_between_stages_has_no_stalled_stream(tmp_path) -> None:
+    # Same stale stream, no deferral: nothing is leased, so there is nothing to stall.
+    rr = tmp_path / "gap"
+    eng = _engine(rr)
+    eng.create_run("gap")
+    _intake(eng, "gap", "t1")
+    eng.record("gap", make_result(eng.next_work("gap", "t1")))
+    _write_stream(rr, "t1", "scope", age_s=1000)
+    t1 = _tasks(_snapshot(tmp_path, stall_after_s=300)["runs"][0])["t1"]
+    assert (t1["state"], t1["current_stage"]) == ("running", "scope")
+    assert t1["activity"]["state"] == "none"
+
+
+def test_watch_activity_names_the_blocker_of_a_parked_task(tmp_path) -> None:
+    eng = _contended_run(tmp_path)
+    lines = activity_lines(eng.status("held", include_activity=True), stall_after_s=300)
+    assert lines == ["[t2] waiting on t1 to release shared files (no stage running)"]
 
 
 def test_mid_run_driver_and_events(tmp_path) -> None:

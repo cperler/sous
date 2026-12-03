@@ -339,6 +339,9 @@ def _waiting(task: dict, row: dict) -> str | None:
     """What a task is waiting on, in words, or None when it is not waiting."""
     if task.get("waiting_on"):
         return "waiting on " + ", ".join(task["waiting_on"])
+    activity = task.get("activity") or {}
+    if activity.get("state") == "waiting":  # parked at the same-file gate (#538)
+        return activity["line"]
     state = task["state"]
     if state == "blocked_on_human":
         return "waiting on your decision"
