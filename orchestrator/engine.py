@@ -34,7 +34,7 @@ from .alerting import (
 )
 from .base_sync import CONFLICT as BASE_SYNC_CONFLICT
 from .base_sync import SYNCED as BASE_SYNC_SYNCED
-from .base_sync import BaseSyncOutcome, project_base_branch, sync_base
+from .base_sync import BaseSyncOutcome, base_branch_name, project_base_branch, sync_base
 from .benchmark_gate import (
     DEFAULT_BENCHMARK_TOLERANCE,
     compare_benchmarks,
@@ -193,6 +193,7 @@ from .state_machine import (
     OPTIMIZE_REVERT_KEY,
     apply_result,
     begin_stage,
+    deliver_base_mismatch,
     deliver_push_mismatch,
     is_done,
     keep_open_violation,
@@ -2417,6 +2418,9 @@ class Engine:
             keep_open_issue=(
                 task.issue_number if stage is Stage.DELIVER and task.keep_issue_open else None
             ),
+            # #667: a dependent task's worktree is cut from its dependency's branch, so a model
+            # left to pick the base picks that one.
+            pr_base=self._expected_pr_base(task) if stage is Stage.DELIVER else None,
             # #614: a re-review after a survivor-driven fix cycle re-applies the named ones.
             open_mutants=task.open_mutants if stage is Stage.REVIEW else None,
             # #624: a REVIEW after a timed-out one continues from what that attempt ran.
@@ -3732,6 +3736,12 @@ class Engine:
         if effective.stage is Stage.DELIVER and effective.status is ResultStatus.SUCCESS:
             effective, push_event = self._deliver_push_gate(run_id, task, effective)
             events.append(push_event)
+        # #667: the PR must target the project's base branch. Before the keep-open check,
+        # because GitHub reports no closing references for a PR against any other branch, so
+        # that check would pass on a wrongly based PR without having checked anything.
+        if effective.stage is Stage.DELIVER and effective.status is ResultStatus.SUCCESS:
+            effective, base_event = self._deliver_base_gate(run_id, task, effective)
+            events.append(base_event)
         # #613: a task that keeps its issue open must not hand a human a PR whose merge closes
         # it. Prose did not hold (three PRs said `Closes` with the keep-open instruction in
         # their own context), so the engine reads GitHub's answer back. Same veto shape as the
@@ -4796,6 +4806,55 @@ class Engine:
         failed = result.model_copy(update={"status": ResultStatus.FAILURE, "error": veto})
         return failed, {**base, "type": "deliver_push_mismatch", "level": "warning",
                         "remote_sha": remote_sha, "error": veto}
+
+    def _expected_pr_base(self, task: Task) -> str | None:
+        """The branch this task's PR must target, or None when it cannot be resolved (#667)."""
+        worktree = str(task.context.get("worktree") or "").strip()
+        return base_branch_name(worktree, project_base_branch(self.project))
+
+    def _deliver_base_gate(
+        self, run_id: str, task: Task, result: StageResult
+    ) -> tuple[StageResult, dict]:
+        """Fail a SUCCESS DELIVER whose PR targets any branch but the project's base; returns
+        the (possibly vetoed) result and the one audit event to commit with it (#667).
+
+        The base is the one the engine merged into the task branch before this stage. The
+        PR's own base comes from the task source's ``describe_pr`` hook. A mismatch downgrades
+        the result to FAILURE with the reason as ``error``, so the ordinary retry re-dispatches
+        DELIVER with it as learnings (warning-grade ``deliver_base_mismatch``). A match emits
+        ``deliver_base_verified``. Fail-OPEN when the check cannot run: the result stands and
+        a warning-grade ``deliver_base_unverified`` says nobody checked.
+        ``_record_completion_pr_evidence`` checks again for a PR retargeted after this stage.
+        """
+        pr_url = str((result.structured_output or {}).get("pr_url") or "").strip()
+        expected = self._expected_pr_base(task)
+        base = {"ts": _now(), "run_id": run_id, "task_id": task.task_id,
+                "stage": result.stage.value, "attempt": result.attempt,
+                "pr_url": pr_url or None, "expected_base_ref": expected}
+
+        def unverified(problem: str) -> tuple[StageResult, dict]:
+            return result, {**base, "type": "deliver_base_unverified", "level": "warning",
+                            "error": problem}
+
+        if expected is None:
+            return unverified("no base branch could be resolved in the task worktree")
+        if not pr_url:
+            return unverified("the stage reported no pr_url to check")
+        describe_pr = getattr(self.project.task_source, "describe_pr", None)
+        if not callable(describe_pr):
+            return unverified("task source has no describe_pr hook")
+        try:
+            actual = str((describe_pr(pr_url) or {}).get("base_ref") or "").strip()
+        except Exception as exc:  # noqa: BLE001 - a failed read is reported, never fatal
+            return unverified(f"{type(exc).__name__}: {exc}"[:300])
+        if not actual:
+            return unverified("the task source reported no base branch for the PR")
+        veto = deliver_base_mismatch(expected, actual, pr_url)
+        if veto is None:
+            return result, {**base, "type": "deliver_base_verified", "base_ref": actual}
+        failed = result.model_copy(update={"status": ResultStatus.FAILURE, "error": veto})
+        return failed, {**base, "type": "deliver_base_mismatch", "level": "warning",
+                        "base_ref": actual, "error": veto}
 
     def _deliver_keep_open_gate(
         self, run_id: str, task: Task, result: StageResult, issue: int
@@ -8724,6 +8783,9 @@ class Engine:
         # when set, so every other task's context stays byte-identical.
         if task.keep_issue_open:
             ctx["keep_issue_open"] = True
+        # #667: the branch the deterministic DELIVER runner opens, or retargets, the PR against.
+        if stage is Stage.DELIVER and (pr_base := self._expected_pr_base(task)):
+            ctx["pr_base"] = pr_base
         # #216: at INTAKE, compose the tree of every COMPLETED DAG dependency into the
         # dependent's worktree. The edge only ORDERS execution; without this the dependent
         # is branched off the run base and its per-PR gate never sees a sibling's shared
@@ -9053,6 +9115,13 @@ class Engine:
             )
         if state == "MERGED" and not expected_sha:
             reasons.append("MERGED PR cannot be tied to this run without a DELIVER checkpoint")
+        # #667: a PR merged into any other branch delivered nothing, whatever its state says.
+        base_ref = str(info.get("base_ref") or "")
+        expected_base = self._expected_pr_base(task)
+        if expected_base and base_ref and (
+            wrong_base := deliver_base_mismatch(expected_base, base_ref, task.pr_url)
+        ):
+            reasons.append(wrong_base)
         # #613: the DELIVER gate saw the PR body as it stood then; anything that rewrote it
         # later (a review-stage edit) could bring the keyword back. Report-only, as all of
         # this check is: the task has already completed.
@@ -9079,6 +9148,8 @@ class Engine:
             "head_sha": head_sha or None,
             "expected_head_ref": expected_ref or None,
             "expected_head_sha": expected_sha or None,
+            "base_ref": base_ref or None,
+            "expected_base_ref": expected_base,
         }
         if reasons:
             payload.update({"level": "warning", "error": "; ".join(reasons)})

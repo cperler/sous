@@ -74,7 +74,9 @@ class TaskSource(Protocol):
     #                              "base_ref"}
     #       Validate completion delivery evidence (#378). ``state`` is OPEN/CLOSED/MERGED;
     #       ``head_sha`` lets a MERGED PR prove that it contains this run's delivered head,
-    #       rather than merely sharing a stale recorded URL. The GitHub source implements
+    #       rather than merely sharing a stale recorded URL. ``base_ref`` is also read right
+    #       after DELIVER (#667): a PR against any branch but the project's base fails the
+    #       stage, and a missing hook reads as unverified. The GitHub source implements
     #       it; sources without PR lifecycle semantics may omit it.
     #   closing_issue_numbers(pr_url) -> list[int]
     #       The issue numbers, in this source's own tracker, that the PR closes on merge as

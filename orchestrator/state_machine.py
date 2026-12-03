@@ -600,6 +600,26 @@ def keep_open_violation(issue: int, closing_issues: Collection[int]) -> str | No
     )
 
 
+def deliver_base_mismatch(expected: str, actual: str, pr_url: str) -> str | None:
+    """Reason a PR's base branch is wrong, or ``None`` when it is ``expected`` (#667).
+
+    On ``pred-1780-1785`` a dependent task's DELIVER opened its PR against the dependency's
+    task branch, which its worktree was cut from. Merging that PR updated only the task
+    branch and closed no issue, while the PR read MERGED. Dependency order is handled when
+    the PRs are merged, so a stacked PR is never wanted. Pure: the engine call sites turn it
+    into the veto or the completion finding, and the event.
+    """
+    if actual == expected:
+        return None
+    return (
+        f"PR base check: {pr_url} targets `{actual}`, not `{expected}`. Merging it would "
+        f"update only `{actual}`, and its issue would not close. If the PR is open, run "
+        f"`gh pr edit {pr_url} --base {expected}`; if it is already merged or closed, open a "
+        f"new PR for the task branch with `gh pr create --base {expected}`. Do this even when "
+        "the task was built on another task's branch."
+    )
+
+
 def deliver_push_mismatch(checkpoint_sha: str, remote_sha: str | None, branch: str) -> str | None:
     """Veto reason when DELIVER's checkpoint is not what the remote branch holds — else
     ``None`` (#500).
