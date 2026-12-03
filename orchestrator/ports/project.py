@@ -61,7 +61,9 @@ class TaskSource(Protocol):
     #       model's input for auto-analysis over an already-filed batch. Should pre-populate
     #       each TaskSpec's ``depends_on`` from whatever edge encoding the source carries
     #       (GitHubIssuesSource reads ``Depends-on: #N`` lines the spec front door wrote), so
-    #       edges already recorded aren't re-derived. The shared GitHubIssuesSource implements it.
+    #       edges already recorded aren't re-derived. ``body`` should be the text ``resolve``
+    #       would give the task, comments included (#641), so the planner and the task read the
+    #       same thing. The shared GitHubIssuesSource implements it.
     #   describe_issue(ref) -> {"ref", "state", "body", "pr"}
     #       Look up a filed issue's state (open/closed) and any discoverable PR url for the
     #       spec-conformance gate (#18 bullet 2 — ``spec_conformance.conformance_report``).

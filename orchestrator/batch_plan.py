@@ -10,7 +10,10 @@ module is the deterministic half around it: it loads and schema-validates the mo
 proposed plan, validates the dependency DAG (dups, unknown refs, self-edges, cycles),
 topologically orders it, and applies it to a run by calling ``Engine.add_task`` per entry.
 
-Pure and project-agnostic: it calls no model. The DAG checks REUSE ``spec_intake`` (cycle
+It also gives the planner part of its input: ``merged_commits`` lists the commits already on
+the default branch that name a candidate (#677).
+
+Project-agnostic, and it calls no model. The DAG checks REUSE ``spec_intake`` (cycle
 detection, topological order) rather than forking a second graph validator. The new rules
 are about where an edge may point (``resolve_edges``, #678):
 
@@ -24,6 +27,8 @@ from __future__ import annotations
 
 import functools
 import json
+import re
+import subprocess
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,7 +37,9 @@ from typing import Any, NamedTuple
 from jsonschema import Draft202012Validator
 
 from . import spec_intake
+from .base_sync import fetch_base, project_base_branch
 from .errors import OrchestratorError, StatusNotFoundError
+from .gitcmd import run_git
 from .model_table import provider_for_model, resolve_model_alias
 from .schemas.enums import (
     DEPENDENCY_SATISFIED_STATES,
@@ -48,8 +55,74 @@ from .spec_conformance import _describe as describe_issue_state
 _SCHEMA_PATH = Path(__file__).parent / "schemas" / "batch_plan.json"
 
 
+# Newest commits listed per candidate; the total is reported beside them.
+_MERGED_COMMITS_CAP = 10
+
+
 class BatchPlanError(OrchestratorError):
     """A batch plan failed schema validation or DAG validation."""
+
+
+class MergedCommits(NamedTuple):
+    """Default-branch commits that name each candidate (#677).
+
+    ``by_task`` maps a task id to ``{"total", "commits": [{sha, date, subject}]}``, newest
+    first. ``ref`` is the ref that was read, and None when none could be: every ``total`` is
+    then None, so "not checked" never reads as "nothing merged". ``note`` says what went
+    wrong, or that the answer may be old."""
+
+    by_task: dict[str, dict]
+    ref: str | None
+    note: str | None
+
+
+def merged_commits(
+    project: object, task_ids: Iterable[str], repo: str | None = None
+) -> MergedCommits:
+    """Find the commits already merged under each candidate, by the ids in their messages.
+
+    Reads the base a new task would start from: the fetched remote default branch, or the
+    checkout's ``HEAD`` when there is none. ``#14`` does not match ``#1483``, nor another
+    repository's ``owner/other#14``; ``repo`` is the slug whose qualified refs do count.
+    Best-effort: a missing checkout or a git error comes back as a ``note``, never raised."""
+    ids = list(task_ids)
+    cwd = str(getattr(project, "repo_root", None) or ".")
+
+    def unread(why: str) -> MergedCommits:
+        return MergedCommits(
+            {tid: {"total": None, "commits": []} for tid in ids}, None,
+            f"merged commits not checked in {cwd}: {why}",
+        )
+
+    try:
+        top = run_git(cwd, "rev-parse", "--show-toplevel")
+        if top.returncode != 0:
+            return unread(top.stderr.strip())
+        base = fetch_base(cwd, project_base_branch(project))
+        ref = base.ref or "HEAD"
+        log = run_git(cwd, "log", "-z", "--format=%h%x1f%cs%x1f%s%x1f%B", ref, "--")
+    # ValueError: a commit message git could not hand back as valid text.
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return unread(str(exc))
+    if log.returncode != 0:
+        return unread(log.stderr.strip())
+
+    notes = [base.problem] if base.problem else []
+    if base.ref is None:
+        notes.append("no remote default branch, so the checkout's HEAD was read")
+    elif base.problem:
+        notes.append(f"{ref} is as last fetched and may be old")
+    commits = [record.split("\x1f", 3) for record in log.stdout.split("\0") if record]
+    qualified = f"(?:{re.escape(repo)})?" if repo else ""
+    by_task: dict[str, dict] = {}
+    for tid in ids:
+        names_task = re.compile(rf"(?<!\w){qualified}{re.escape(tid)}(?!\w)")
+        found = [
+            {"sha": sha, "date": date, "subject": subject}
+            for sha, date, subject, message in commits if names_task.search(message)
+        ]
+        by_task[tid] = {"total": len(found), "commits": found[:_MERGED_COMMITS_CAP]}
+    return MergedCommits(by_task, ref, "; ".join(notes) or None)
 
 
 @functools.cache

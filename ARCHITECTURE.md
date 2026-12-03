@@ -499,7 +499,9 @@ conversation:
   order, translating local `depends_on` ids into real `Depends-on: #N` refs.
 - **batch-plan** (`orchestrator/batch_plan.py`, `schemas/batch_plan.json`) — a pile of
   *already-filed*, independently-authored issues → a validated dependency-ordered plan
-  applied to a run via `Engine.add_task`. Reuses spec-intake's DAG validation, over the plan
+  applied to a run via `Engine.add_task`. `candidates` gives the planner each issue's body with
+  the same bounded comments the task will get (#641), and the default-branch commits that
+  already name the issue (#677). Reuses spec-intake's DAG validation, over the plan
   and the run's existing graph together. An edge to a task already in the run is kept, one to a
   closed issue outside it is reported and needs no scheduling, and any other fails unless
   `--drop-external-deps` is passed (#678). `Engine.add_dependency` (`add-dependency`) adds an
