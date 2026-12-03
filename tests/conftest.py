@@ -49,6 +49,9 @@ class FakeTaskSource:
         self.comments: list[dict] = []  # comment_on_ref calls (#406)
         self.progress: list[dict] = []  # publish_progress calls (mid-run, #64)
         self.candidates: list[TaskSpec] = []  # list_tasks output (batch-plan #57)
+        # ref -> "open"/"closed"/"unknown" as describe_issue reports it (#678).
+        self.issue_states: dict[str, str] = {}
+        self.described: list[str] = []  # describe_issue calls
         # task_id -> field overrides applied to what resolve() returns (#271): how a test
         # expresses "the upstream issue was edited after the snapshot was taken".
         self.spec_overrides: dict[str, dict] = {}
@@ -69,6 +72,10 @@ class FakeTaskSource:
         if label is not None:
             pool = [t for t in pool if label in t.labels]
         return pool[:limit]
+
+    def describe_issue(self, ref: str) -> dict:
+        self.described.append(ref)
+        return {"ref": ref, "state": self.issue_states.get(ref, "open"), "body": "", "pr": None}
 
     def resolve(self, task_id: str) -> TaskSpec:
         if self.resolve_error is not None:

@@ -62,18 +62,22 @@ def test_no_deps_omits_dep_branches(tmp_path, project) -> None:
     assert (w.context or {}).get("dep_branches") is None
 
 
-def test_incomplete_dep_is_not_composed(tmp_path, project) -> None:
-    """A dep that is not yet COMPLETED (or has no resolvable branch) is skipped — the
-    dependent degrades to base-only rather than merging half-built dep code."""
+def test_incomplete_dep_holds_the_dependent(tmp_path, project) -> None:
+    """A direct ``next_work`` waits for an unfinished dep just as ``dispatchable`` does (#678),
+    and the context helper never offers a half-built dep's branch."""
     eng = _engine(tmp_path, project)
     eng.create_run("r1", ExecutionLane.FULL)
     eng.add_task("r1", "A")
     eng.add_task("r1", "B", depends_on=["A"])
-    # A is left non-terminal (no branch on its context plane yet).
+    eng.store.update_task("r1", "A", lambda t: t.context.update(branch="task/A"))
 
-    w = eng.next_work("r1", "B")
+    assert eng.next_work("r1", "B") is None
+    assert eng.store.load_task("r1", "B").pending_work_item_id is None
 
-    assert w is not None and (w.context or {}).get("dep_branches") is None
+    ctx = eng._deterministic_context(
+        eng.store.load_task("r1", "B"), stage=Stage.INTAKE, run=eng.store.load_run("r1")
+    )
+    assert "dep_branches" not in ctx
 
 
 def test_dep_branches_only_at_intake_not_later_stages(tmp_path, project) -> None:

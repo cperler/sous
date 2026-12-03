@@ -308,6 +308,16 @@ existing `Depends-on:` lines. You analyze; `validate` checks schema, cycles, dup
 self-edges, and model/provider pins; you present the plan and **stop**; `apply` adds every
 task in topological order and emits a `batch_planned` event.
 
+You can apply a plan to a run that is already going. An edge to a task in that run is kept, so
+the new task waits for it. An edge to a closed issue outside the run needs no waiting and is
+reported under `terminal_external_deps`. An edge to anything else fails, naming the id, unless
+you pass `--drop-external-deps`. `validate` with the global `--run RUN` makes the same checks and
+writes nothing.
+
+To add an edge between two tasks already in the run, use
+`orchestrator ... add-dependency --task "#B" --on "#A"`. It is refused once `#B` has been
+dispatched, because its branch base is fixed by then.
+
 Never hand-write `add-task --model` — a plan field keeps `apply`'s topological ordering.
 
 ### Choosing lanes

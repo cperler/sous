@@ -45,7 +45,7 @@ from .capacity import DEFAULT_CAPACITY, CapacityPolicy, DispatchBand
 from .commit_attribution import scan_commits
 from .cost_ledger import CostLedger, cost_mismatch
 from .cost_policy import BUDGET_SOFT_FRACTION, DEFAULT_COST_ROUTER, CostRouter
-from .dag import Dag
+from .dag import Dag, DagError
 from .decomposition import (
     ChildTaskPlan,
     DecompositionError,
@@ -679,6 +679,16 @@ def _ref_safe(s: str) -> str:
     anything outside [word . -] becomes '-', which also rules out the refname-forbidden
     sequences ('..', '@{', '~', '^', ':', '?', '*', '[', space)."""
     return re.sub(r"[^\w.\-]", "-", s) or "x"
+
+
+def _has_started(task: Task) -> bool:
+    """Whether any stage of ``task`` was ever dispatched. Its first dispatch (INTAKE) fixes
+    the branch base, so a dependency edge can only take effect before this is true (#678).
+    SKIPPED does not count: ``next_stage`` marks every stage outside the pipeline that way."""
+    return any(
+        rec.status not in (StageStatus.PENDING, StageStatus.SKIPPED) or rec.attempt > 0
+        for rec in task.stages.values()
+    )
 
 
 def _tests_in_flight(tasks: Iterable[Task]) -> list[str]:
@@ -1355,6 +1365,117 @@ class Engine:
                 self.store.append_event(run_id, event)
         return task
 
+    def add_dependency(
+        self, run_id: str, task_id: str, depends_on_id: str
+    ) -> tuple[Task, bool]:
+        """Make a registered, not-yet-started task wait for another task of the run (#678).
+
+        Returns the task and whether anything changed. The edge is written to
+        ``Run.dependency_graph``, which dispatch and INTAKE read, and then to
+        ``Task.depends_on``, with one ``dependency_added`` event. It goes last in the list
+        because INTAKE composes dependency branches in graph order. A repeat call changes
+        nothing, and a half-written edge (a crash between the two writes, or a hand edit) is
+        completed.
+
+        Raises ``ContractError`` when either task is not in the run, the edge would be a
+        self-edge or a cycle, the dependency already failed or is being cascaded over (the
+        task could never start), or the task has started: its branch base is fixed by then.
+
+        The dispatch lock is held throughout, so the task cannot start while its edge is
+        being written; ``next_work`` re-checks dependencies under the same lock.
+        """
+        if task_id == depends_on_id:
+            raise ContractError(f"task {task_id} cannot depend on itself")
+
+        def _add_edge(run: Run) -> None:
+            deps = run.dependency_graph.setdefault(task_id, [])
+            if depends_on_id not in deps:
+                deps.append(depends_on_id)
+            try:
+                dag = Dag(run.dependency_graph)
+            except DagError as exc:
+                raise ContractError(
+                    f"cannot make {task_id} depend on {depends_on_id}: {exc}"
+                ) from exc
+            # Decided under the run lock, where a failing task's ref state is written before
+            # its cascade reads the graph: either the failure is visible here, or the cascade
+            # sees this edge. Walking the whole graph also covers a cascade still in progress.
+            states = {ref.task_id: ref.state for ref in run.task_refs}
+            for dead, state in states.items():
+                if (
+                    state in TERMINAL_TASK_STATES
+                    and state is not TaskState.COMPLETED
+                    and dead in run.dependency_graph
+                    and task_id in dag.transitive_cascade(dead, states)
+                ):
+                    raise ContractError(
+                        f"cannot make {task_id} depend on {depends_on_id}: {dead} already "
+                        f"ended {state.value}, so {task_id} could never start"
+                    )
+
+        with self.store.with_dispatch_lock(run_id), self.store.with_task_lock(run_id, task_id):
+            run = self.store.load_run(run_id)
+            registered = {ref.task_id for ref in run.task_refs}
+            for tid in (task_id, depends_on_id):
+                if tid not in registered or self._partial_registration_reason(run_id, tid):
+                    raise ContractError(f"task {tid} is not registered in run {run_id}")
+            task = self.store.load_task(run_id, task_id)
+            if task.is_terminal:
+                raise ContractError(f"task {task_id} already ended {task.state.value}")
+            if task.pending_work_item_id is not None or _has_started(task):
+                raise ContractError(
+                    f"task {task_id} has already started, so its branch base is fixed and a "
+                    "new dependency would have no effect"
+                )
+            if (
+                depends_on_id in run.dependency_graph.get(task_id, [])
+                and depends_on_id in task.depends_on
+            ):
+                return task, False
+            # The event is appended before the run doc, so an interrupted earlier call may
+            # have left it already. Edges are never removed, so the pair identifies it.
+            evented = any(
+                e.get("type") == "dependency_added"
+                and e.get("task_id") == task_id
+                and e.get("depends_on") == depends_on_id
+                for e in self.store.read_events(run_id)
+            )
+            self.store.commit_run_events(
+                run_id, _add_edge,
+                [] if evented else [
+                    {"ts": _now(), "type": "dependency_added", "run_id": run_id,
+                     "task_id": task_id, "depends_on": depends_on_id},
+                ],
+            )
+            if depends_on_id not in task.depends_on:
+                task.depends_on.append(depends_on_id)
+            # A ready task may hold its file claim (#377) before it is dispatched. Waiting on
+            # it here could deadlock: the dependency may need the same file.
+            task.file_claim_acquired_at = None
+            task.file_contention_deferred_on = []
+            task.updated_at = _now()
+            self.store.write_task_locked(task)
+            return task, True
+
+    def _awaits_dependency(self, run: Run, task: Task) -> bool:
+        """Whether an unstarted ``task`` still has a dependency that is not COMPLETED.
+
+        The run's ref states answer this without a read; a ref is a cache written after the
+        task doc, so only a dependency the ref does not show as completed costs a doc load."""
+        if _has_started(task):
+            return False
+        states = {ref.task_id: ref.state for ref in run.task_refs}
+        for dep_id in run.dependency_graph.get(task.task_id, []):
+            if states.get(dep_id) is TaskState.COMPLETED:
+                continue
+            try:
+                dep = self.store.load_task(run.run_id, dep_id)
+            except StatusNotFoundError:
+                return True
+            if dep.state is not TaskState.COMPLETED:
+                return True
+        return False
+
     def _parallel_safe_globs(self) -> ParallelSafeGlobs:
         """The project's ``parallel_safe_paths`` globs (#628), or none when it declares none.
 
@@ -1609,8 +1730,8 @@ class Engine:
         the audit trail.
 
         The claim is stamped on the admitted task (``file_claim_acquired_at``) so two
-        processes cannot both acquire the same path, and it is never cleared: a review fix
-        cycle wipes the post-SCOPE stage records, so any
+        processes cannot both acquire the same path, and it is never cleared once the task
+        has started (``add_dependency`` releases an unstarted one's): a review fix cycle wipes the post-SCOPE stage records, so any
         DERIVED "already implementing" signal would hand the claim back mid-task. Release
         is by reaching a terminal state — including FAILED, so a waiter is never starved
         behind a task that will never finish.
@@ -1688,10 +1809,13 @@ class Engine:
         and ``task`` is carried by IDENTITY, refreshed from its fresh read, so an admission
         stamps the claim onto the caller's own doc and the dispatch that follows sees it.
 
-        A terminal task is left out — that omission IS the release (#377).
+        A terminal task is left out — that omission IS the release (#377). So is an unstarted
+        task waiting on a dependency, exactly as in ``dispatchable``: it may have claimed a
+        file before ``add_dependency`` gave it the edge, and the dependency may need that file.
         """
         live: list[Task] = []
-        for ref in self.store.load_run(run_id).task_refs:
+        run = self.store.load_run(run_id)
+        for ref in run.task_refs:
             if ref.task_id != task.task_id and ref.state in TERMINAL_TASK_STATES:
                 continue
             doc = self.store.load_task(run_id, ref.task_id)
@@ -1701,7 +1825,7 @@ class Engine:
                 task.file_claim_acquired_at = doc.file_claim_acquired_at
                 task.file_contention_deferred_on = list(doc.file_contention_deferred_on)
                 live.append(task)
-            elif doc.file_claim_acquired_at is not None:
+            elif doc.file_claim_acquired_at is not None and not self._awaits_dependency(run, doc):
                 live.append(doc)
         return live
 
@@ -1794,8 +1918,8 @@ class Engine:
     ) -> WorkItem | None:
         """Emit the task's next dispatchable WorkItem, or None when there is nothing to
         dispatch (terminal/parked task, decomposition umbrella, budget pause, pipeline
-        exhausted, a declared-file claim held by another live task, or a TEST retry
-        waiting for a quiet host, #642). A fresh DELIVER first syncs the task's moved base
+        exhausted, an unstarted task with an unfinished dependency, a declared-file claim
+        held by another live task, or a TEST retry waiting for a quiet host, #642). A fresh DELIVER first syncs the task's moved base
         into its worktree (#585): a clean merge re-opens TEST, a conflict re-opens IMPLEMENT,
         and repeated conflicts park the task, so this can return None or a different stage
         than DELIVER. Before selecting
@@ -1905,6 +2029,12 @@ class Engine:
             )
         stage = next_stage(task)
         if stage is None:
+            return None
+        # #678: `dispatchable` already filters a task with an unfinished dependency; like the
+        # guards above, a direct per-task caller needs the same answer. Before the hold and
+        # contention gates, so a waiting task neither parks nor takes a file claim its own
+        # dependency may need. Re-checked under the dispatch lock below.
+        if not resume and self._awaits_dependency(run, task):
             return None
         if task.hold_before is stage:
             gate = f"before:{stage.value}"
@@ -2587,6 +2717,19 @@ class Engine:
             # lease can commit after PARKED becomes durable.
             locked_run = self.store.load_run(run_id)
             if not resume and locked_run.state in (RunState.PAUSED, RunState.PARKED):
+                return False
+
+            # #678: `add_dependency` may have added an edge since this work item was built.
+            # Refuse a first dispatch that should now wait, or whose INTAKE context names a
+            # different set of dependency branches than the graph does; the next pass rebuilds.
+            if not resume and not _has_started(task) and (
+                self._awaits_dependency(locked_run, task)
+                or (
+                    stage is Stage.INTAKE
+                    and self._dep_branches(locked_run, task)
+                    != ((work.context or {}).get("dep_branches") or [])
+                )
+            ):
                 return False
 
             # Interactive supervisor context gate (#259). The exact engine-rendered prompt

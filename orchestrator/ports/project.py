@@ -67,7 +67,9 @@ class TaskSource(Protocol):
     #       spec-conformance gate (#18 bullet 2 — ``spec_conformance.conformance_report``).
     #       Unlike ``resolve`` it does NOT refuse a closed issue (conformance is about the
     #       closed ones). Best-effort: PR discovery from the issue thread. Both the shared
-    #       GitHubIssuesSource and LocalFileTaskSource implement it.
+    #       GitHubIssuesSource and LocalFileTaskSource implement it. Batch planning also reads
+    #       ``state`` (#678): an edge to an issue outside the plan and the run is only free
+    #       when that issue is closed, so a source without the hook cannot vouch for one.
     #   describe_pr(pr_url) -> {"number", "url", "state", "head_ref", "head_sha",
     #                              "base_ref"}
     #       Validate completion delivery evidence (#378). ``state`` is OPEN/CLOSED/MERGED;

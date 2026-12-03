@@ -209,6 +209,8 @@ def test_shared_root_silent_on_batch_plan_apply(tmp_path) -> None:
 
     assert _consumes_shared_root(Namespace(cmd="batch-plan", batch_cmd="apply"))
     assert not _consumes_shared_root(Namespace(cmd="batch-plan", batch_cmd="validate"))
+    # With --run it checks the plan against that run's store (#678).
+    assert _consumes_shared_root(Namespace(cmd="batch-plan", batch_cmd="validate", run="r1"))
     assert not _consumes_shared_root(Namespace(cmd="batch-plan", batch_cmd="candidates"))
     assert not _consumes_shared_root(Namespace(cmd="dashboard"))
     assert _consumes_shared_root(Namespace(cmd="init-run"))

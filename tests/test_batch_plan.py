@@ -25,7 +25,7 @@ from orchestrator.cli import main
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.engine import Engine
 from orchestrator.model_table import resolve_model_alias
-from orchestrator.schemas.enums import Effort, ExecutionLane, Stage
+from orchestrator.schemas.enums import Effort, ExecutionLane, Stage, TaskState
 from orchestrator.status_store import StatusStore
 
 
@@ -154,7 +154,7 @@ def test_topological_order_ignores_external_edges() -> None:
 def test_apply_adds_tasks_in_topo_order_with_all_fields(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1", ExecutionLane.FULL)
-    result = apply_plan(eng, "r1", _plan(), known_ids=["#1", "#2", "#3"])
+    result = apply_plan(eng, "r1", _plan())
 
     assert result["order"] == ["#1", "#2", "#3"]
     assert [e["task_id"] for e in result["added"]] == ["#1", "#2", "#3"]
@@ -184,7 +184,7 @@ def test_plan_can_pin_model_and_effort(tmp_path, project) -> None:
     eng.create_run("r1")
     plan = {"tasks": [{"task_id": "#1", "model": "fable", "effort": "high",
                        "rationale": "protocol design — Mythos tier"}]}
-    result = apply_plan(eng, "r1", plan, known_ids=["#1"])
+    result = apply_plan(eng, "r1", plan)
 
     task = eng.store.load_task("r1", "#1")
     assert task.model_pin == resolve_model_alias("fable")
@@ -197,14 +197,14 @@ def test_plan_can_pin_a_codex_model_on_a_codex_task(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1")
     plan = {"tasks": [{"task_id": "#1", "provider_tag": "codex", "model": "gpt-5.5"}]}
-    apply_plan(eng, "r1", plan, known_ids=["#1"])
+    apply_plan(eng, "r1", plan)
     assert eng.store.load_task("r1", "#1").model_pin == resolve_model_alias("gpt-5.5")
 
 
 def test_omitting_the_pins_keeps_role_defaults(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1")
-    apply_plan(eng, "r1", _plan(), known_ids=["#1", "#2", "#3"])
+    apply_plan(eng, "r1", _plan())
     for tid in ("#1", "#2", "#3"):
         task = eng.store.load_task("r1", tid)
         assert task.model_pin is None
@@ -240,29 +240,115 @@ def test_bad_pin_fails_before_anything_is_added(tmp_path, project) -> None:
     eng.create_run("r1")
     plan = {"tasks": [{"task_id": "#1"}, {"task_id": "#2", "model": "nope"}]}
     with pytest.raises(BatchPlanError, match="unknown model"):
-        apply_plan(eng, "r1", plan, known_ids=["#1", "#2"])
+        apply_plan(eng, "r1", plan)
     assert eng.store.load_run("r1").task_refs == []
 
 
-def test_apply_drops_external_deps_from_the_scheduling_graph(tmp_path, project) -> None:
+# --- edges that leave the plan (#678) ----------------------------------------------
+
+def _finish(eng: Engine, task_id: str, state: TaskState = TaskState.COMPLETED) -> None:
+    eng.store.update_task("r1", task_id, lambda t: setattr(t, "state", state))
+    eng._set_ref_state("r1", task_id, state)
+
+
+def test_apply_keeps_an_edge_to_a_task_already_in_the_run(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1")
-    plan = {"tasks": [{"task_id": "#5", "depends_on": ["#99"], "rationale": "after #99"}]}
-    result = apply_plan(eng, "r1", plan, known_ids=["#5", "#99"])
+    eng.add_task("r1", "#2037")
+    plan = {"tasks": [{"task_id": "#2041", "depends_on": ["#2037"]}]}
 
-    # The external already-terminal edge is recorded but NOT handed to add_task (the
-    # engine's Dag would reject an edge to a non-task).
+    result = apply_plan(eng, "r1", plan)
+
+    assert result["added"][0]["depends_on"] == ["#2037"]
+    assert result["dropped_external_deps"] == {}
+    assert eng.store.load_task("r1", "#2041").depends_on == ["#2037"]
+    assert eng.store.load_run("r1").dependency_graph["#2041"] == ["#2037"]
+    assert project.task_source.described == []  # nothing outside the run to ask about
+    assert eng.dispatchable("r1") == ["#2037"]
+    _finish(eng, "#2037")
+    assert eng.dispatchable("r1") == ["#2041"]
+
+
+@pytest.mark.parametrize("state, why", [
+    ("open", "is still open"), ("unknown", "could not be confirmed closed"),
+])
+def test_apply_refuses_an_edge_it_cannot_honor(tmp_path, project, state, why) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+    project.task_source.issue_states = {"#99": state}
+    plan = {"tasks": [{"task_id": "#4"}, {"task_id": "#5", "depends_on": ["#99"]}]}
+
+    with pytest.raises(BatchPlanError, match=f"'#5' depends on '#99'.*{why}"):
+        apply_plan(eng, "r1", plan)
+    assert eng.store.load_run("r1").task_refs == []  # checked before the first add
+
+    result = apply_plan(eng, "r1", plan, drop_external_deps=True)
     assert result["dropped_external_deps"] == {"#5": ["#99"]}
-    task = eng.store.load_task("r1", "#5")
-    assert task.depends_on == []
-    run = eng.store.load_run("r1")
-    assert run.dependency_graph["#5"] == []
+    assert result["terminal_external_deps"] == {}
+    assert eng.store.load_run("r1").dependency_graph["#5"] == []
+
+
+def test_apply_refuses_when_the_source_cannot_look_an_issue_up(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+
+    def boom(ref: str) -> dict:
+        raise RuntimeError("gh is down")
+
+    project.task_source.describe_issue = boom
+    with pytest.raises(BatchPlanError, match="could not be confirmed closed"):
+        apply_plan(eng, "r1", {"tasks": [{"task_id": "#5", "depends_on": ["#99"]}]})
+
+
+def test_apply_reports_a_closed_issue_as_terminal_not_dropped(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+    project.task_source.issue_states = {"#99": "closed"}
+
+    result = apply_plan(eng, "r1", {"tasks": [{"task_id": "#5", "depends_on": ["#99"]}]})
+
+    assert result["terminal_external_deps"] == {"#5": ["#99"]}
+    assert result["dropped_external_deps"] == {}
+    # Not handed to add_task: the engine's Dag rejects an edge to a non-task.
+    assert eng.store.load_run("r1").dependency_graph["#5"] == []
+    [event] = [e for e in eng.store.read_events("r1") if e["type"] == "batch_planned"]
+    assert event["terminal_external_deps"] == {"#5": ["#99"]}
+
+
+def test_apply_refuses_an_edge_to_a_task_that_failed_in_the_run(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+    eng.add_task("r1", "#1")
+    eng.add_task("r1", "#2")
+    _finish(eng, "#1", TaskState.FAILED)
+    plan = {"tasks": [{"task_id": "#5", "depends_on": ["#1"]}]}
+    # Dropping is only for issues outside the run.
+    with pytest.raises(BatchPlanError, match="'#1', which already ended failed"):
+        apply_plan(eng, "r1", plan, drop_external_deps=True)
+
+
+def test_apply_catches_a_cycle_that_runs_through_the_run(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+    eng.add_task("r1", "#1", depends_on=["#5"])  # registered before its dependency
+    plan = {"tasks": [{"task_id": "#5", "depends_on": ["#1"]}]}
+    with pytest.raises(BatchPlanError, match="cycle"):
+        apply_plan(eng, "r1", plan)
+
+
+def test_apply_refuses_a_task_already_in_the_run_before_adding_any(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+    eng.add_task("r1", "#2")
+    with pytest.raises(BatchPlanError, match="already in run 'r1': #2"):
+        apply_plan(eng, "r1", {"tasks": [{"task_id": "#1"}, {"task_id": "#2"}]})
+    assert [r.task_id for r in eng.store.load_run("r1").task_refs] == ["#2"]
 
 
 def test_dry_run_adds_nothing_and_emits_no_event(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1")
-    result = apply_plan(eng, "r1", _plan(), known_ids=["#1", "#2", "#3"], dry_run=True)
+    result = apply_plan(eng, "r1", _plan(), dry_run=True)
 
     assert result["dry_run"] is True
     assert result["order"] == ["#1", "#2", "#3"]
@@ -274,7 +360,7 @@ def test_dry_run_adds_nothing_and_emits_no_event(tmp_path, project) -> None:
 def test_apply_emits_a_batch_planned_event(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1")
-    apply_plan(eng, "r1", _plan(), known_ids=["#1", "#2", "#3"])
+    apply_plan(eng, "r1", _plan())
     events = [e for e in eng.store.read_events("r1") if e["type"] == "batch_planned"]
     assert len(events) == 1
     assert events[0]["count"] == 3
@@ -383,6 +469,56 @@ def test_cli_apply_dry_run_adds_nothing(tmp_path, capsys) -> None:
     assert store.load_run("run1").task_refs == []
 
 
+def test_cli_validate_with_run_matches_apply_and_writes_nothing(tmp_path, capsys) -> None:
+    root = tmp_path / "store"
+    base = ["--root", str(root), "--run", "run1", "--project", "tests.fakeproject"]
+    assert main([*base, "init-run"]) == 0
+    assert main([*base, "add-task", "--task", "#1"]) == 0
+    path = _write_plan(tmp_path, {"tasks": [{"task_id": "#5", "depends_on": ["#1", "#99"]}]})
+    capsys.readouterr()
+
+    def docs() -> dict[str, str]:
+        return {p.name: p.read_text() for p in root.glob("*.json*")}
+
+    before = docs()
+    errors = []
+    for cmd in ("validate", "apply"):
+        assert main([*base, "batch-plan", cmd, path]) == 1
+        errors.append(json.loads(capsys.readouterr().out)["error"])
+    assert errors[0] == errors[1]
+    assert "'#99'" in errors[0] and "'#1'" not in errors[0]
+
+    assert main([*base, "batch-plan", "validate", path, "--drop-external-deps"]) == 0
+    assert json.loads(capsys.readouterr().out)["dropped_external_deps"] == {"#5": ["#99"]}
+    assert docs() == before
+
+    assert main([*base, "batch-plan", "apply", path, "--drop-external-deps"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["dropped_external_deps"] == {"#5": ["#99"]}
+    assert StatusStore(root).load_run("run1").dependency_graph["#5"] == ["#1"]
+
+
+def test_cli_validate_names_a_run_that_does_not_exist(tmp_path, capsys) -> None:
+    path = _write_plan(tmp_path, _plan())
+    rc = main(["--root", str(tmp_path), "--run", "nope", "--project", "tests.fakeproject",
+               "batch-plan", "validate", path])
+    assert rc == 1
+    assert "run 'nope' does not exist" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_cli_validate_without_a_run_accepts_a_closed_issue(tmp_path, capsys, monkeypatch) -> None:
+    from tests.conftest import FakeProject
+
+    project = FakeProject()
+    monkeypatch.setattr("orchestrator.cli.load_project", lambda _arg: project)
+    path = _write_plan(tmp_path, {"tasks": [{"task_id": "#5", "depends_on": ["#99"]}]})
+    argv = ["--project", "ignored", "batch-plan", "validate", path]
+    assert main(argv) == 1
+    assert main([*argv, "--drop-external-deps"]) == 0
+    project.task_source.issue_states = {"#99": "closed"}
+    assert main(argv) == 0
+
+
 def test_cli_candidates_smoke(tmp_path, capsys, monkeypatch) -> None:
     from adapters.project.base import TaskSpec
     from tests.conftest import FakeProject
@@ -422,7 +558,7 @@ def test_an_empty_deterministic_stages_is_an_explicit_model_choice(tmp_path, pro
     plan["tasks"][1].pop("deterministic_stages", None)
     # The preview the human confirms and the batch_planned event must not show a default task
     # as an explicit model choice, because here [] means the opposite of what would run.
-    preview = apply_plan(eng, "r1", plan, known_ids=["#1", "#2", "#3"], dry_run=True)
+    preview = apply_plan(eng, "r1", plan, dry_run=True)
     by_id = {e["task_id"]: e["deterministic_stages"] for e in preview["added"]}
     assert by_id[plan["tasks"][0]["task_id"]] == []
     assert by_id[plan["tasks"][1]["task_id"]] is None

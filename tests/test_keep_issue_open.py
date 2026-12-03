@@ -211,7 +211,7 @@ def _plan(**task) -> dict:
 def test_batch_plan_carries_the_field_to_the_task(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1", ExecutionLane.FULL)
-    apply_plan(eng, "r1", _plan(keep_issue_open=True), known_ids=["#1"])
+    apply_plan(eng, "r1", _plan(keep_issue_open=True))
     assert eng.store.load_task("r1", "#1").keep_issue_open is True
     (planned,) = _events(eng, "batch_planned")
     assert planned["tasks"][0]["keep_issue_open"] is True
@@ -220,7 +220,7 @@ def test_batch_plan_carries_the_field_to_the_task(tmp_path, project) -> None:
 def test_batch_plan_false_overrides_a_label(tmp_path, project) -> None:
     eng = _engine(tmp_path, _labelled(project, ["experiment"], task="#1"))
     eng.create_run("r1", ExecutionLane.FULL)
-    apply_plan(eng, "r1", _plan(keep_issue_open=False), known_ids=["#1"])
+    apply_plan(eng, "r1", _plan(keep_issue_open=False))
     assert eng.store.load_task("r1", "#1").keep_issue_open is False
 
 
@@ -229,7 +229,7 @@ def test_a_default_task_previews_as_default_not_as_an_explicit_no(tmp_path, proj
     would show the human the opposite of what will run."""
     eng = _engine(tmp_path, project)
     eng.create_run("r1", ExecutionLane.FULL)
-    report = apply_plan(eng, "r1", _plan(), known_ids=["#1"], dry_run=True)
+    report = apply_plan(eng, "r1", _plan(), dry_run=True)
     assert report["added"][0]["keep_issue_open"] is None
 
 
