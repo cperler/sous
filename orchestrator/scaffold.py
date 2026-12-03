@@ -129,7 +129,8 @@ class Profile:
     worktree: dict[str, list[str]] = field(default_factory=dict)
     # TEST-stage settings (#642), kept out of ``[commands]`` because that table holds only
     # argv lists. ``timeout_s`` becomes the generated adapter's ``test_timeout_s``; absent
-    # means the engine default (900 s).
+    # means the engine default (900 s). ``max_concurrent_suites`` (#593) becomes
+    # ``max_concurrent_test_suites``; absent means one suite at a time on the machine.
     test: dict[str, int] = field(default_factory=dict)
     # Benchmark settings (#634). ``paths`` lists the repo paths the ``bench`` command imports
     # (directories, files or globs) and becomes the generated adapter's ``bench_paths``: the
@@ -858,6 +859,19 @@ def _test_timeout_attr(profile: Profile) -> str:
     )
 
 
+def _suite_limit_attr(profile: Profile) -> str:
+    """The generated ``max_concurrent_test_suites`` class attribute (#593), or "" when
+    profile.toml's ``[test]`` table declares no ``max_concurrent_suites``. Baked as written,
+    like the timeout: the engine checks it."""
+    if "max_concurrent_suites" not in profile.test:
+        return ""
+    return (
+        "\n    # Full test suites that may run at once on one machine, across all runs\n"
+        "    # (profile.toml [test] max_concurrent_suites, #593).\n"
+        f"    max_concurrent_test_suites = {profile.test['max_concurrent_suites']!r}\n"
+    )
+
+
 def _bench_paths_attr(profile: Profile) -> str:
     """The generated ``bench_paths`` class attribute (#634), or "" when profile.toml's
     ``[bench]`` table declares no ``paths`` (the REVIEW benchmark leg then always runs)."""
@@ -878,7 +892,7 @@ def render_config(name: str, profile: Profile) -> str:
         _command_method(m, k, f, profile, name) for m, k, f in _COMMAND_METHODS
     )
     worktree_helpers, worktree_methods = _worktree_methods(profile)
-    test_timeout = _test_timeout_attr(profile)
+    test_settings = _test_timeout_attr(profile) + _suite_limit_attr(profile)
     bench_paths = _bench_paths_attr(profile)
     return f'''"""{name} project-config adapter (GENERATED from profile.toml — do not hand-edit).
 
@@ -936,7 +950,7 @@ class {cls}:
     # intake falls back to the DRIVER's process CWD — the engine checkout, i.e. the wrong
     # repo (#368). The adapter always lives at <repo>/.orchestration, so self-locate.
     repo_root = str(Path(__file__).resolve().parent.parent)
-{test_timeout}{bench_paths}
+{test_settings}{bench_paths}
     def __init__(self, tasks_path: str = "tasks.json") -> None:
         self._classifier = {cls}Classifier()
         self._task_source = LocalTaskSource(tasks_path)

@@ -364,6 +364,11 @@ def test_index_renders_a_contention_wait_in_both_task_views() -> None:
     assert 'h("span", "warn", "  " + t.activity.line)' in INDEX_HTML
 
 
+def test_index_does_not_call_a_stage_waiting_for_a_test_slot_finished() -> None:
+    # #593: that stage is still running, unlike one parked at the same-file gate.
+    assert '(t.activity || {}).state === "waiting" && !t.activity.test_slot' in INDEX_HTML
+
+
 def test_unknown_path_is_404(tmp_path) -> None:
     status, _, body = _route("/nope", root=tmp_path)
     assert status == 404

@@ -48,6 +48,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orchestrator.base_sync import fetch_base, project_base_branch
+from orchestrator.host_slots import (
+    EventSink,
+    SlotUser,
+    SuiteSlotCancelled,
+    resolve_suite_limit,
+    suite_slot,
+)
 from orchestrator.policy_gate import fingerprints
 from orchestrator.port_registry import (
     port_env_for,
@@ -274,6 +281,7 @@ class DeterministicSetupRunner:
         *,
         base_ref: str | None = None,
         baseline_cache_dir: str | Path | None = None,
+        on_event: EventSink | None = None,
     ) -> None:
         self._project = project  # ProjectConfig (install_cmd; optional setup_task override)
         # None => the remote's base branch, fetched at each intake (#592).
@@ -281,6 +289,8 @@ class DeterministicSetupRunner:
         # #553: the run dir whose ``baseline-cache/`` lets same-tree tasks share one baseline
         # run. None => every intake captures its own (the pre-#553 behavior).
         self._baseline_cache_dir = baseline_cache_dir
+        # #593: receives the test-slot wait events of INTAKE's baseline and of TEST.
+        self._on_event = on_event
 
     def capabilities(self) -> list[CapabilityDescriptor]:
         return [
@@ -301,7 +311,7 @@ class DeterministicSetupRunner:
         if work.stage is Stage.TEST:
             from .deterministic_test import DeterministicTestRunner
 
-            return DeterministicTestRunner(self._project).dispatch(work)
+            return DeterministicTestRunner(self._project, on_event=self._on_event).dispatch(work)
         if work.stage is Stage.DELIVER:
             from .deterministic_deliver import DeterministicDeliverRunner
 
@@ -335,7 +345,7 @@ class DeterministicSetupRunner:
                     raise
                 notices = inherited_notices + notices
                 port_env = port_env_for(self._project, *ports) if ports else None
-                baseline = self._capture_baseline(worktree, port_env, task_id=work.task_id)
+                baseline = self._capture_baseline(worktree, port_env, work=work)
                 lint_fields, lint_notices = self._capture_lint_baseline(
                     worktree, inherited, task_id=work.task_id
                 )
@@ -474,7 +484,7 @@ class DeterministicSetupRunner:
             # base_sha..worktree diff isolates the dependent's OWN change, not the composed
             # dependency code. Nothing else is on the branch, so the worktree IS the base.
             head = _git(str(worktree), "rev-parse", "HEAD")
-            baseline = self._capture_baseline(worktree, port_env, task_id=work.task_id)
+            baseline = self._capture_baseline(worktree, port_env, work=work)
             lint_fields, lint_notices = self._capture_lint_baseline(
                 worktree, inherited, task_id=work.task_id
             )
@@ -656,10 +666,12 @@ class DeterministicSetupRunner:
                 )
                 if install_note.startswith(("rc=", "error")):
                     raise _SetupError(f"install failed ({install_note})")
-                baseline = self._capture_baseline(scratch, port_env, task_id=work.task_id)
+                baseline = self._capture_baseline(scratch, port_env, work=work)
                 lint_fields, lint_notices = self._capture_lint_baseline(
                     scratch, inherited, task_id=work.task_id
                 )
+            except SuiteSlotCancelled:
+                raise  # the driver stopped: end the stage, do not record a missing baseline
             except Exception as exc:  # noqa: BLE001 - a missing baseline must not fail setup
                 reason = f"scratch checkout of the base unusable: {exc}"
                 missed = self._unmeasured(
@@ -786,7 +798,7 @@ class DeterministicSetupRunner:
         worktree: Path,
         port_env: dict[str, str] | None = None,
         *,
-        task_id: str = "",
+        work: WorkItem,
     ) -> dict:
         """Run ``test_unit_cmd`` at base and classify the failures (via the project's
         classifier when present). Never fatal: a missing/no-op command, a timeout, or an
@@ -812,11 +824,11 @@ class DeterministicSetupRunner:
             else None
         )
         if keyed is None or self._baseline_cache_dir is None:
-            return self._run_baseline(worktree, argv, port_env)
+            return self._run_baseline(worktree, argv, port_env, SlotUser.of(work))
         key, tree = keyed
         result, provenance = baseline_cache.cached_or_run(
-            self._baseline_cache_dir, key, tree=tree, task_id=task_id,
-            run_fn=lambda: self._run_baseline(worktree, argv, port_env),
+            self._baseline_cache_dir, key, tree=tree, task_id=work.task_id,
+            run_fn=lambda: self._run_baseline(worktree, argv, port_env, SlotUser.of(work)),
         )
         if provenance is None:
             return result
@@ -832,12 +844,18 @@ class DeterministicSetupRunner:
         }
 
     def _run_baseline(
-        self, worktree: Path, argv: list[str], port_env: dict[str, str] | None
+        self,
+        worktree: Path,
+        argv: list[str],
+        port_env: dict[str, str] | None,
+        user: SlotUser = SlotUser(),  # noqa: B008 - frozen, so a shared default is safe
     ) -> dict:
         """Actually run the suite and classify the outcome (the uncached capture).
 
         The run is capped at the project's ``test_timeout_s`` (default 900 s, #642), the
         same cap the TEST stage uses; a timeout yields ``captured: False`` naming the cap.
+        It holds a machine test slot (#593), and the cap starts once it does. The cache's key
+        lock is taken first, so a task that reuses a baseline never waits for a slot.
 
         #607: a red base with at most ``_MAX_BASELINE_RERUN`` parsed failures re-runs just
         those tests once (``_rerun_baseline``). Ones that pass move to ``flaky``, and
@@ -849,10 +867,13 @@ class DeterministicSetupRunner:
         from .deterministic_test import resolve_test_timeout
 
         timeout_s, _ = resolve_test_timeout(self._project)
+        limit, _ = resolve_suite_limit(self._project)  # TEST reports an unusable declaration
         try:
-            proc = subprocess.run(  # noqa: S603
-                argv, cwd=worktree, capture_output=True, text=True, timeout=timeout_s, env=env
-            )
+            with suite_slot(limit, user, command="baseline", on_event=self._on_event):
+                proc = subprocess.run(  # noqa: S603
+                    argv, cwd=worktree, capture_output=True, text=True, timeout=timeout_s,
+                    env=env,
+                )
         except subprocess.TimeoutExpired:
             return {"captured": False, "failures": [], "flaky": [],
                     "note": f"baseline run timed out ({timeout_s}s)"}

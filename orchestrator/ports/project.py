@@ -281,6 +281,12 @@ class ProjectConfig(Protocol):
     # int) also means 900 and is evented as a ``test_timeout_invalid`` notice. A scaffolded
     # adapter sets it from profile.toml's ``[test] timeout_s``. A command that times out is
     # reported as an ``infra`` failure, which the engine re-runs without spending an attempt.
+    # Optional test-suite limit (#593; duck-typed via ``getattr``, NOT part of the versioned
+    # contract): ``max_concurrent_test_suites`` is a positive int attribute or zero-arg callable
+    # giving how many full test suites may run at once on one MACHINE, counting every run and
+    # driver on it. Absent means 1. An unusable value also means 1 and is evented as a
+    # ``test_suite_limit_invalid`` notice. A scaffolded adapter sets it from profile.toml's
+    # ``[test] max_concurrent_suites``. See ``orchestrator/host_slots.py``.
     # Optional parallel-safe paths (#628; duck-typed via ``getattr``, NOT part of the versioned
     # contract, no CONTRACT_VERSION bump — same pattern as ``types_cmd``):
     #   parallel_safe_paths() -> list[str]

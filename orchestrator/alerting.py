@@ -22,6 +22,7 @@ import shlex
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from .host_slots import describe_wait
 from .schemas.enums import TERMINAL_RUN_STATES, TERMINAL_TASK_STATES, RunState, TaskState
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an engine<-alerting import cycle
@@ -196,7 +197,8 @@ def activity_lines(status: dict, *, stall_after_s: int = 300) -> list[str]:
     """Human activity lines for a status snapshot taken with ``include_activity=True`` (#66):
     one line per RUNNING task that has a live provider stream, describing what the model is
     doing + how long since the stream last grew. A task parked at the same-file gate has no
-    stream, so its line names the tasks it waits for instead (#538). A stream that hasn't grown for
+    stream, so its line names the tasks it waits for instead (#538), and one waiting for a
+    machine test slot names the holder (#593). A stream that hasn't grown for
     ``stall_after_s`` while the stage is RUNNING gets a DISTINCT ``STREAM STALLED`` note — an
     earlier signal than task-level staleness (which only fires on the whole task not moving).
 
@@ -223,6 +225,18 @@ def activity_lines(status: dict, *, stall_after_s: int = 300) -> list[str]:
     lines: list[str] = []
     for tid in sorted(tasks):
         ts = tasks[tid]
+        # #593: ahead of the stream, because a model TEST's stream has ended by the time its
+        # suite waits for a slot and would otherwise read as stalled.
+        if wait := ts.get("test_slot_wait"):
+            line = f"{ts.get('current_stage')}: {describe_wait(wait.get('holder'))}"
+            if wait.get("waiter_gone"):
+                line = (
+                    f"NO LIVE DRIVER — the process waiting for this machine's test slot is no "
+                    f"longer driving this run (stage {ts.get('current_stage')}). Re-invoke the "
+                    f"driver to resume."
+                )
+            lines.append(f"[{tid}] {line}")
+            continue
         act = ts.get("activity")
         if not act:
             if blockers := contention_blockers(tasks, tid):

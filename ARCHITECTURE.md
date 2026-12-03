@@ -329,6 +329,17 @@ so its cost and failures are visible without restoring the old opaque quality lo
   classifies failures; `deterministic_deliver.py`
   pushes and opens/reuses the PR. Mechanical work is scripts, not model calls (an LLM asked
   to run `git worktree add` answers in prose and fails schema validation).
+- **Full test suites are limited per machine (#593).** `host_slots.suite_slot` is held around every
+  full-suite command: TEST's (and the engine's re-run of a model TEST), INTAKE's baseline, and both
+  merge gates' test commands. Impacted-only runs and re-runs narrowed to the failed tests take no
+  slot. The slots are `flock`ed files in `~/.cache/orchestrator/test-slots`
+  (`ORCHESTRATOR_TEST_SLOT_DIR` overrides it), so every driver on the machine shares them and the
+  kernel frees one when its holder dies. The default is one slot; an adapter raises it with
+  `max_concurrent_test_suites`. A command's timeout starts once it holds the slot. A wait is evented
+  live as `test_slot_wait_started` (naming the holder) and `test_slot_acquired` (`waited_s`);
+  `status` reads them back as `test_slot_wait` and does not call the task stale while its waiter is
+  alive. If slots cannot be used the suite runs anyway, with a `test_slot_unavailable` warning.
+  `RegistryPool.close` ends its threads' waits, so a stopped driver does not linger.
 - **TEST is mechanical; REVIEW judges the tests (#541).** TEST runs on the ENGINE lane by default
   on every lane, FULL included: `LANE_DETERMINISTIC_STAGES` is resolved onto `Task` at `add_task`,
   decomposition children inherit the parent's set, and a task (`--deterministic-stages none`) or a

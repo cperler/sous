@@ -11,10 +11,12 @@ dispatches in-process cells (headless/codex) — exactly the headless/codex mode
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
+from orchestrator.host_slots import bind_stop, run_event_sink
 from orchestrator.ports.execution import SUPPORTED, CapabilityDescriptor, Registry
 from orchestrator.ports.project import ProjectConfig
 from orchestrator.schemas.enums import ExecutionMode, Provider
@@ -93,9 +95,11 @@ def build_registry(
     the auto-built provider transports, so each headless/codex call's full raw stdout/stderr
     is retained under ``stages/<task>/`` for post-mortems. It is ignored for an explicitly
     injected transport (tests wrap their own) and when None (no run dir — no teeing). It
-    also holds the intake runner's shared baseline cache (#553); None => no sharing.
+    also holds the intake runner's shared baseline cache (#553); None => no sharing. And its
+    events.jsonl receives every lane's test-slot waits (#593); None => limited, not evented.
     """
     reg = Registry()
+    on_event = run_event_sink(run_log_root)
     if include_interactive:
         reg.register_external(
             CapabilityDescriptor(
@@ -133,7 +137,9 @@ def build_registry(
         if run_log_root is not None:
             inner = stream_teeing_transport(inner, run_log_root)
         headless_transport = checkpointing_transport(inner)
-    reg.register_runner(HeadlessClaudeRunner(headless_transport, review_project=setup_project))
+    reg.register_runner(HeadlessClaudeRunner(
+        headless_transport, review_project=setup_project, on_event=on_event
+    ))
     if codex_transport is None and (codex_schema_provider is not None or run_log_root is not None):
         # Mirror the headless×claude wiring: thread the project's stage schema into the codex
         # transport so it enforces `--output-schema` AND runs the schema-validate-and-retry loop
@@ -148,14 +154,16 @@ def build_registry(
             inner = stream_teeing_transport(inner, run_log_root)
         codex_transport = checkpointing_transport(inner)
     reg.register_runner(CodexRunner(
-        codex_transport, codex_schema_provider, review_project=setup_project
+        codex_transport, codex_schema_provider, review_project=setup_project, on_event=on_event
     ))
     if setup_project is not None:
         from .deterministic_setup import DeterministicSetupRunner
 
         # #553: the run dir persists the shared intake baseline cache across subcommands.
         reg.register_runner(
-            DeterministicSetupRunner(setup_project, baseline_cache_dir=run_log_root)
+            DeterministicSetupRunner(
+                setup_project, baseline_cache_dir=run_log_root, on_event=on_event
+            )
         )
     else:
         reg.register_external(
@@ -197,6 +205,7 @@ class RegistryPool:
         self._max_workers = max_workers or self.DEFAULT_WORKERS
         self._ex: ThreadPoolExecutor | None = None
         self._futures: list[Future[StageResult]] = []
+        self._stop = threading.Event()  # one per executor; ends its threads' slot waits
 
     def submit(self, work: list[WorkItem]) -> None:
         if not work:
@@ -205,8 +214,10 @@ class RegistryPool:
         # it) raises before any work starts.
         pairs = [(w, self._registry.resolve(w.lane_policy)) for w in work]
         if self._ex is None:
+            self._stop = threading.Event()
             self._ex = ThreadPoolExecutor(
-                max_workers=self._max_workers, thread_name_prefix="dispatch"
+                max_workers=self._max_workers, thread_name_prefix="dispatch",
+                initializer=bind_stop, initargs=(self._stop,),
             )
         self._futures.extend(self._ex.submit(runner.dispatch, w) for (w, runner) in pairs)
 
@@ -231,7 +242,9 @@ class RegistryPool:
         """Release the worker threads. Idempotent, and the pool is reusable afterwards (the
         executor is rebuilt lazily on the next submit) — the scheduler closes the pool it was
         handed on every exit path, including ones a caller may follow with another run.
-        Never waits: an abandoned dispatch must not hang the driver on its way out."""
+        Never waits: an abandoned dispatch must not hang the driver on its way out. One still
+        waiting for a machine test slot is ended without running its suite (#593)."""
+        self._stop.set()
         ex, self._ex = self._ex, None
         self._futures = []
         if ex is not None:

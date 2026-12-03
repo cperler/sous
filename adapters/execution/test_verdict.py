@@ -28,6 +28,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 
+from orchestrator.host_slots import EventSink
 from orchestrator.ports.project import ProjectConfig
 from orchestrator.schemas.enums import ResultStatus, Stage
 from orchestrator.schemas.work import WorkItem
@@ -41,19 +42,22 @@ _VERIFIED_PREFIX = "Engine re-ran the project's declared test commands: "
 
 def verify_test_verdict(
     work: WorkItem, raw: RawResult, status: ResultStatus, project: ProjectConfig | None,
+    *, on_event: EventSink | None = None,
 ) -> tuple[RawResult, ResultStatus]:
     """Return ``(raw, status)`` with the TEST verdict taken from the declared commands.
 
     A no-op for a non-TEST stage, a missing project, a worktree that is unset or absent on
-    disk, and any status other than SUCCESS / TIMEOUT."""
+    disk, and any status other than SUCCESS / TIMEOUT. ``on_event`` receives the run's
+    test-slot wait events (#593)."""
     if work.stage is not Stage.TEST or project is None or not work.cwd:
         return raw, status
     if not Path(work.cwd).is_dir():  # no worktree on disk: nothing to run the commands in
         return raw, status
+    runner = DeterministicTestRunner(project, on_event=on_event)
     if status is ResultStatus.SUCCESS and isinstance(raw.structured_output, dict):
-        return _check_success(work, raw, DeterministicTestRunner(project).evaluate(work))
+        return _check_success(work, raw, runner.evaluate(work))
     if status is ResultStatus.TIMEOUT and _worktree_clean(work.cwd):
-        return _settle_timeout(work, raw, DeterministicTestRunner(project).evaluate(work))
+        return _settle_timeout(work, raw, runner.evaluate(work))
     return raw, status
 
 

@@ -233,6 +233,8 @@ def _stream_label(activity: dict | None, *, compact: bool) -> str:
     if state == "active":
         line = activity.get("line")
         return f"stream active: {line}" if line and not compact else "stream active"
+    if state == "waiting":
+        return str(activity.get("line"))
     if state == "stalled":
         return f"stream stalled {_fmt_age(activity.get('seconds_since_event'))}"
     return "no stream"
@@ -340,7 +342,7 @@ def _waiting(task: dict, row: dict) -> str | None:
     if task.get("waiting_on"):
         return "waiting on " + ", ".join(task["waiting_on"])
     activity = task.get("activity") or {}
-    if activity.get("state") == "waiting":  # parked at the same-file gate (#538)
+    if activity.get("state") == "waiting":  # same-file gate (#538) or test slot (#593)
         return activity["line"]
     state = task["state"]
     if state == "blocked_on_human":
