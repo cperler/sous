@@ -456,7 +456,7 @@ owns the run for its whole duration.
 
 **(c) Detached** — fork + `os.setsid()`, escaping the reaper with `PPID 1`. Right for long
 unattended batches. Trade: no exit notification, so liveness must be polled and killing is
-manual.
+manual: `kill <pid>` from the `driver.jsonl` start record, which also ends the stages it started.
 
 > **Hard checkpoint.** A live run against a repo other than this one writes to that repo and
 > opens PRs there. **The human picks the specific issues and approves before any write or

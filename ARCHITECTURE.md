@@ -892,7 +892,8 @@ than overwriting the earlier pass's.
   `--heartbeat-interval` seconds while stages run (from a background thread, naming them in
   `running`; state `running_engine_stage` when one is on the ENGINE lane, #600) and while
   sleeping (naming the wait reason and the utilization that gated it), so a driver that is
-  busy or waiting out a capacity stall is distinguishable from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped for a last-gasp exit record and
+  busy or waiting out a capacity stall is distinguishable from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped to end the driver's child
+  processes (`orchestrator/process_tree.py`, #601) and write a last-gasp exit record, and are
   then re-raised unchanged. `status`'s `driver` block merges the #313 pid claim with the
   log's last heartbeat (`alive`, `heartbeat_age_s`, `last_state`), so a dead driver does
   not present identically to a working one. "Same host" for that claim, and for a queue

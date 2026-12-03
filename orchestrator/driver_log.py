@@ -21,9 +21,10 @@ uses for ``events.jsonl``:
   and one per sleep slice while waiting, carrying tick number, state, utilization, the
   computed dispatch limit, and the dispatchable/in-flight counts;
 * ``driver_exit`` — every catchable termination: an ordinary exit reason, an exception, or
-  a trapped signal. SIGKILL cannot be caught, which is exactly why heartbeats carry
-  ``next_heartbeat_within_s``: a stale heartbeat bounds the time of death and names the
-  state the driver was last in.
+  a trapped signal, which first ends the driver's child processes (#601) and says how many
+  in ``children_terminated``/``children_killed``. SIGKILL cannot be caught, which is exactly
+  why heartbeats carry ``next_heartbeat_within_s``: a stale heartbeat bounds the time of
+  death and names the state the driver was last in.
 
 Reading is deliberately tolerant of a torn trailing line: a driver killed mid-append (or
 an ENOSPC) must not make its own log unreadable to the ``status`` surface that diagnoses
@@ -46,6 +47,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
+from .process_tree import TERM_GRACE_S, terminate_children
 from .status_store import file_lock
 
 DRIVER_LOG_NAME = "driver.jsonl"
@@ -125,6 +127,8 @@ class DriverLog:
         self.state: str | None = None
         self._exit_written = False
         self._previous_handlers: dict[int, Any] = {}
+        self._before_kill: Callable[[], None] | None = None
+        self._stopping = False
 
     # ---- writing ---------------------------------------------------------
 
@@ -241,12 +245,18 @@ class DriverLog:
     # ---- signal trap -----------------------------------------------------
 
     @contextmanager
-    def trap_signals(self) -> Iterator[None]:
-        """Record an exit for SIGTERM/SIGINT/SIGHUP, then let the ORIGINAL handler run.
+    def trap_signals(
+        self, *, before_kill: Callable[[], None] | None = None
+    ) -> Iterator[None]:
+        """End this process's children and record an exit for SIGTERM/SIGINT/SIGHUP, then let
+        the ORIGINAL handler run. ``before_kill`` is called first, so the caller's threads can
+        learn that their commands are about to be killed (#601). It runs inside the handler, so
+        it must not take a lock the interrupted code may hold.
 
         Termination behavior is deliberately unchanged: the previous handler is restored
         and the signal re-sent to this process, so SIGINT still raises KeyboardInterrupt
-        and SIGTERM still kills the process the way the default disposition does. Off the
+        and SIGTERM still kills the process the way the default disposition does. A signal
+        this process was started to ignore (``nohup`` and SIGHUP) is left ignored. Off the
         main thread (and on a platform missing a signal) installing is impossible — the
         trap is then a no-op rather than an error, since a driver embedded in a thread is
         somebody else's process to terminate.
@@ -257,11 +267,14 @@ class DriverLog:
                 sig = getattr(signal, name, None)
                 if sig is None:  # pragma: no cover - platform dependent
                     continue
+                if signal.getsignal(sig) == signal.SIG_IGN:
+                    continue  # it would not end the driver, so it must not end its stages
                 try:
                     installed[int(sig)] = signal.signal(sig, self._on_signal)
                 except (ValueError, OSError, RuntimeError):  # pragma: no cover - defensive
                     continue
         self._previous_handlers = installed
+        self._before_kill = before_kill
         try:
             yield
         finally:
@@ -269,15 +282,36 @@ class DriverLog:
                 with contextlib.suppress(ValueError, OSError, RuntimeError):
                     signal.signal(signum, previous)
             self._previous_handlers = {}
+            self._before_kill = None
+
+    def _stop_children(self) -> dict[str, object]:
+        """End everything this process started, and return what to put in the exit record.
+        Never raises: a failure here must cost neither the record nor the re-sent signal. A
+        second signal while the first is still waiting skips the wait and kills at once."""
+        again, self._stopping = self._stopping, True
+        hook_error: dict[str, object] = {}
+        if self._before_kill is not None and not again:
+            try:
+                self._before_kill()
+            except Exception as exc:  # noqa: BLE001 - the children must still be ended
+                hook_error = {"before_kill_error": f"{type(exc).__name__}: {exc}"[:300]}
+        try:
+            report = terminate_children(term_grace_s=0.0 if again else TERM_GRACE_S)
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            report = {"children_error": f"{type(exc).__name__}: {exc}"[:300]}
+        return {**hook_error, **report}
 
     def _on_signal(self, signum: int, frame: FrameType | None) -> None:
         try:
             name = signal.Signals(signum).name
         except ValueError:  # pragma: no cover - defensive
             name = str(signum)
+        # Before the record and the re-sent signal: once this process is gone nobody else can
+        # find its children (#601).
+        children = self._stop_children()
         # lock=False: see `_append` — taking the file lock from a handler that may have
         # interrupted an append already holding it would deadlock the process.
-        self.exit(f"signal:{name}", lock=False, signal=name, signum=signum)
+        self.exit(f"signal:{name}", lock=False, signal=name, signum=signum, **children)
         # Hand the signal back to whatever was handling it BEFORE us and re-send it, so
         # this process dies exactly as it would have untrapped: SIGINT still reaches
         # Python's default handler and raises KeyboardInterrupt (unwinding the loop's

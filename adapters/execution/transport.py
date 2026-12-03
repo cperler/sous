@@ -28,6 +28,7 @@ from jsonschema import Draft202012Validator
 from jsonschema import ValidationError as _JSONSchemaError
 
 from orchestrator.gitcmd import run_git
+from orchestrator.process_tree import TERM_GRACE_S, descendant_pids
 from orchestrator.schemas.enums import (
     ExecutionMode,
     PermissionPosture,
@@ -641,48 +642,11 @@ def stream_teeing_transport(inner: Transport, run_log_root: str | Path | None) -
 # process is terminated (#556). Generous next to the CLI's normal sub-second exit; small next
 # to the 15-30 min stage timeouts it used to burn.
 POST_RESULT_GRACE_S = 30.0
-# SIGTERM -> SIGKILL escalation window. SIGTERM first so the CLI can stop its own background
-# tasks the way it does on an ordinary session end.
-_TERM_GRACE_S = 5.0
+# SIGTERM -> SIGKILL escalation window.
+_TERM_GRACE_S = TERM_GRACE_S
 # How long to keep reading stdout after the process has exited before giving up on EOF (an
 # orphaned grandchild may still hold the pipe).
 _EOF_DRAIN_S = 5.0
-
-
-def _descendant_pids(root_pid: int) -> list[int]:
-    """Every live descendant of ``root_pid`` (children, grandchildren, ...), from one ``ps``
-    snapshot. Taken BEFORE the root is signalled, because once it dies its children are
-    re-parented and no longer reachable from it. Never includes this process (the harness is
-    the root's parent, not its descendant — the guard is belt and braces). Best-effort: a
-    failed snapshot returns ``[]`` and the caller still terminates the root."""
-    try:
-        out = subprocess.run(  # noqa: S603
-            ["ps", "-A", "-o", "pid=,ppid="],  # noqa: S607
-            capture_output=True, text=True, timeout=5,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    children: dict[int, list[int]] = {}
-    for row in out.splitlines():
-        cols = row.split()
-        if len(cols) != 2:
-            continue
-        try:
-            pid, ppid = int(cols[0]), int(cols[1])
-        except ValueError:
-            continue
-        children.setdefault(ppid, []).append(pid)
-    me = os.getpid()
-    found: list[int] = []
-    seen = {root_pid, me}
-    stack = [root_pid]
-    while stack:
-        for child in children.get(stack.pop(), []):
-            if child not in seen:
-                seen.add(child)
-                found.append(child)
-                stack.append(child)
-    return found
 
 
 def _terminate_tree(proc: subprocess.Popen[str], *, term_grace_s: float | None = None) -> int:
@@ -693,7 +657,7 @@ def _terminate_tree(proc: subprocess.Popen[str], *, term_grace_s: float | None =
     snapshot found, for the caller's notice."""
     if term_grace_s is None:
         term_grace_s = _TERM_GRACE_S
-    descendants = _descendant_pids(proc.pid)
+    descendants = descendant_pids(proc.pid)
     for pid in descendants:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGTERM)

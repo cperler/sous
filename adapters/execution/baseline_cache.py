@@ -23,7 +23,9 @@ engine memory, because every CLI subcommand rebuilds the Engine from defaults. O
 per key (``fcntl.flock``): the first task to need a key runs the suite while holding it;
 same-key tasks block on the lock (no polling) and then read the stored result. Different keys
 use different locks, so unrelated baselines still run in parallel. Only a CAPTURED result is
-stored — a timeout or run error is never shared, so the next sharer retries honestly.
+stored — a timeout or run error is never shared, so the next sharer retries honestly. Nor is
+one that ended while the driver was shutting down (#601): the shutdown kills running suites, and
+a killed suite looks like a red base.
 
 Anything going wrong here (an unwritable dir, a corrupt entry) falls through to running the
 suite: the cache can make INTAKE faster, never fail it, and never fabricates a baseline.
@@ -52,6 +54,8 @@ import tempfile
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+
+from orchestrator.host_slots import driver_stopping
 
 from . import install_cache
 from .transport import _git
@@ -117,7 +121,7 @@ def cached_or_run(
                     "source_task": entry["source_task"], "tree": entry["tree"],
                 }
             result = run_fn()
-            if result.get("captured"):
+            if result.get("captured") and not driver_stopping():
                 _save(entry_path, {
                     "key": key, "tree": tree, "source_task": task_id,
                     "at": datetime.now(UTC).isoformat(), "result": result,
