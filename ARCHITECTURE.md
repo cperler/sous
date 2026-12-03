@@ -142,6 +142,11 @@ written.
   REVIEW call is already contained by #301's disposable workspace. A lane
   that must never hold blanket permission (shared/production checkout) now declares that on its
   descriptor instead of editing the transport.
+- **Headless claude stages run Bash under bash** (#627). The CLI's Bash tool uses `$SHELL`, so
+  `transport.py` sets `SHELL=/bin/bash` on every `claude -p` call; under zsh an unquoted variable
+  does not word-split, and stage checks silently ran nothing. A host without `/bin/bash` keeps
+  its own `SHELL`. macOS's `/bin/bash` is 3.2 (no associative arrays, no `mapfile`). codex is
+  unchanged: it ignores `$SHELL` and runs the account's login shell.
 - **Where a lane can't enforce, the degradation is explicit** (#302 — decided, not deferred
   again). interactive×claude keeps `CapabilityDescriptor.enforces_tool_policy = False`, because
   `run_targets/workflow_shim.js` calls `agent()` with model/effort/agentType/schema and no tool

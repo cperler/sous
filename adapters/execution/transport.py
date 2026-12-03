@@ -1408,6 +1408,25 @@ def subprocess_env(work: WorkItem) -> dict[str, str] | None:
     return {**os.environ, **extra}
 
 
+#: The shell a claude stage's Bash tool runs under (#627). macOS ships bash 3.2 here.
+_CLAUDE_STAGE_SHELL = "/bin/bash"
+
+
+def _claude_subprocess_env(work: WorkItem) -> dict[str, str] | None:
+    """``subprocess_env`` for ``claude -p``, with ``SHELL`` pointed at bash (#627).
+
+    The CLI's Bash tool runs under ``$SHELL``. Under zsh an unquoted variable does not
+    word-split and ``echo ====`` aborts, so a stage's checks could silently run nothing. A
+    host without ``/bin/bash`` keeps its own ``SHELL``, and a ``SHELL`` in the WorkItem's own
+    env wins. Claude only: codex ignores ``$SHELL`` and runs the account's login shell
+    (checked on codex-cli 0.163.0), so setting it there would change nothing useful.
+    """
+    env = subprocess_env(work)
+    if not os.access(_CLAUDE_STAGE_SHELL, os.X_OK):
+        return env
+    return {**os.environ, "SHELL": _CLAUDE_STAGE_SHELL, **(work.env or {})}
+
+
 def _reset_worktree(cwd: str | None, ref: str) -> str | None:
     """Hard-reset a task worktree to a checkpoint ref before dispatch (design pass §3).
     Returns an error string (fails the dispatch) or None. DESTRUCTIVE — guarded:
@@ -1742,7 +1761,7 @@ def claude_cli_transport(
 
         # #5: per-task port block injected into the CLI subprocess (the model runs the
         # project's tests, which boot dev/test servers), so parallel worktrees don't collide.
-        proc_env = subprocess_env(work)
+        proc_env = _claude_subprocess_env(work)
         stream_files: dict | None = None
         try:
             if root is not None:  # == streaming; narrows root for the _stream_dir calls below
