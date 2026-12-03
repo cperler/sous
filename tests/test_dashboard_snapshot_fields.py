@@ -458,6 +458,10 @@ def test_driver_summary_plain_words() -> None:
     assert waiting["state"] == "capacity_wait"
     assert waiting["summary"] == "alive, sleeping out a capacity stall"
 
+    busy = _driver_summary(
+        {"state": "live", "alive": True, "last_state": "running_engine_stage"}, terminal=False
+    )
+    assert busy["state"] == "alive" and busy["summary"] == "alive, running stages"
     gone = _driver_summary({"state": "dead", "alive": False, "pid": 42}, terminal=False)
     assert gone["state"] == "dead" and gone["reason"] == "its process (pid 42) is gone"
 

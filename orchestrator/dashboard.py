@@ -51,6 +51,7 @@ from .alerting import (
 from .driver_log import (
     STATE_DISPATCHING,
     STATE_PLANNING,
+    STATE_RUNNING_ENGINE_STAGE,
     STATE_WAITING_CAPACITY,
     STATE_WAITING_COOLDOWN,
 )
@@ -558,7 +559,7 @@ def _driver_summary(driver: dict | None, *, terminal: bool) -> dict:
             out.update(state="capacity_wait", summary="alive, sleeping out a capacity stall")
         elif last == STATE_WAITING_COOLDOWN:
             out.update(state="cooldown_wait", summary="alive, waiting out a rate-limit cooldown")
-        elif last == STATE_DISPATCHING:
+        elif last in (STATE_DISPATCHING, STATE_RUNNING_ENGINE_STAGE):
             out.update(state="alive", summary="alive, running stages")
         elif last == STATE_PLANNING:
             out.update(state="alive", summary="alive, nothing ready to dispatch this pass")
