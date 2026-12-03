@@ -93,6 +93,7 @@ from orchestrator.alerting import NOTIFY_RUN_FINALIZED as _KIND_RUN_FINALIZED
 from orchestrator.alerting import NOTIFY_TASK_BLOCKED as _KIND_TASK_BLOCKED
 from orchestrator.alerting import NOTIFY_TASK_COMPLETED as _KIND_TASK_COMPLETED
 from orchestrator.alerting import NOTIFY_TASK_FAILED as _KIND_TASK_FAILED
+from orchestrator.schemas.enums import TaskState
 
 # Envelope/format constants.
 _DEFAULT_TIMEOUT_S = 10.0
@@ -369,11 +370,23 @@ def _trim_note(note: str) -> str:
 # --- sections ---------------------------------------------------------------------
 
 
+def _is_no_change(p: Mapping[str, object]) -> bool:
+    """A ``task_completed`` payload for a task that needed no change (#682)."""
+    return p.get("task_state") == TaskState.NO_CHANGE_NEEDED.value
+
+
 def _next_blocks(kind: str, p: Mapping[str, object]) -> list[Block | None]:
     """The decision-relevant lines that open a task mail: what, if anything, to do."""
     pr = _dict(p.get("pr"))
     url = _url(pr.get("url")) or _url(p.get("pr_url"))
     if kind == _KIND_TASK_COMPLETED:
+        if _is_no_change(p):
+            return [
+                _para("Next: check the finding below, then close the issue. The implementer "
+                      "reported the work is already done; no code was changed, no PR was "
+                      "opened, and no review confirmed it."),
+                _field("Finding", p.get("no_change_summary") or "(none given; see the run trail)"),
+            ]
         if not url:
             return [_para("Next: nothing to merge; this task opened no PR.")]
         state = str(pr.get("state") or "").upper()
@@ -583,7 +596,8 @@ def _task_sections(kind: str, p: Mapping[str, object]) -> list[Section | None]:
         _pr_section(kind, p),
     ]
     note = p.get("note_md")
-    if isinstance(note, str) and note.strip():
+    # A no-change note only repeats the finding the "Next" lines already carry (#682).
+    if isinstance(note, str) and note.strip() and not _is_no_change(p):
         # The completion note already published to the PR is the single source for the
         # review verdict, stage table, total, and findings — embedded, not re-rendered.
         sections.append(_sec("Review, stages and cost", Markdown(_trim_note(note))))
@@ -708,7 +722,8 @@ def render_subject(kind: str, payload: Mapping[str, object]) -> str:
     task = str(task_id or "task")
     tail = f" — {title}" if title else ""
     if kind == _KIND_TASK_COMPLETED:
-        subject = f"[orchestrator] COMPLETED {task}{tail}"
+        verb = "NO CHANGE NEEDED" if _is_no_change(payload) else "COMPLETED"
+        subject = f"[orchestrator] {verb} {task}{tail}"
     elif kind == _KIND_TASK_FAILED:
         stage = payload.get("stage")
         subject = f"[orchestrator] FAILED {task}{f' at {stage}' if stage else ''}{tail}"

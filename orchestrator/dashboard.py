@@ -55,7 +55,12 @@ from .driver_log import (
     STATE_WAITING_COOLDOWN,
 )
 from .runs_layout import iter_run_dirs
-from .schemas.enums import TERMINAL_RUN_STATES, TERMINAL_TASK_STATES, Stage
+from .schemas.enums import (
+    DEPENDENCY_SATISFIED_STATES,
+    TERMINAL_RUN_STATES,
+    TERMINAL_TASK_STATES,
+    Stage,
+)
 from .stream_probe import find_current_stream
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -75,6 +80,7 @@ EngineFactory = Callable[[Path, "str | None"], "Engine"]
 # Terminal run states as bare strings (this module works off the JSON snapshot, not enums).
 _TERMINAL = {s.value for s in TERMINAL_RUN_STATES}
 _TERMINAL_TASK = {s.value for s in TERMINAL_TASK_STATES}
+_DEP_SATISFIED = {s.value for s in DEPENDENCY_SATISFIED_STATES}
 
 #: A live provider stream that has not grown for this long reads as STALLED rather than
 #: active (#525). The same default ``watch --activity`` uses (``alerting.activity_lines``).
@@ -765,7 +771,7 @@ def _task_details(
         )
         deps = list(graph.get(tid) or (task.depends_on if task else []))
         waiting_on = (
-            [d for d in deps if (tasks.get(d) or {}).get("state") != "completed"]
+            [d for d in deps if (tasks.get(d) or {}).get("state") not in _DEP_SATISFIED]
             if state not in _TERMINAL_TASK
             else []
         )
@@ -848,6 +854,8 @@ def event_sentence(ev: dict) -> str:
     if etype == "task_completed":
         pr = f", PR {ev['pr_url']}" if ev.get("pr_url") else ""
         return f"{who}completed{pr}"
+    if etype == "task_no_change_needed":
+        return f"{who}no change needed, already done on the base (issue left open)"
     if etype == "run_paused":
         return "run paused" + (f": {ev['reason']}" if ev.get("reason") else "")
     if etype == "run_unpaused":
@@ -1379,12 +1387,13 @@ def _project_groups(rows: list[dict]) -> list[dict]:
 def _progress_str(progress: dict) -> str:
     total = progress.get("total", 0)
     # "done" = every terminal, non-pending-on-a-human outcome: shipped, deliberately
-    # closed (#67), or retired as superseded (#257). A terminal task left out here reads
+    # closed (#67), retired as superseded (#257), or already done on the base (#682). A terminal task left out here reads
     # as still-outstanding work on the board it will never leave.
     done = (
         progress.get("completed", 0)
         + progress.get("closed_infeasible", 0)
         + progress.get("superseded", 0)
+        + progress.get("no_change_needed", 0)
     )
     return f"{done}/{total}"
 

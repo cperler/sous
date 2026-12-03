@@ -57,3 +57,13 @@ def test_direct_dependents_helper() -> None:
     dag = Dag({"a": [], "b": ["a"], "c": ["a"], "d": ["b"]})
     assert sorted(dag.dependents_of("a")) == ["b", "c"]
     assert dag.dependents_of("d") == []
+
+
+def test_a_no_change_dependency_is_satisfied() -> None:
+    """#682: the work is already on the base, so a dependent has nothing left to wait for."""
+    dag = Dag({"a": [], "b": ["a"]})
+    states = {"a": TaskState.NO_CHANGE_NEEDED, "b": TaskState.BLOCKED}
+    assert dag.unmet_deps("b", states) == []
+    assert dag.ready_tasks(states) == ["b"]
+    states["a"] = TaskState.CLOSED_INFEASIBLE  # any other non-completed ending still blocks
+    assert dag.unmet_deps("b", states) == ["a"]

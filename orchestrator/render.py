@@ -9,7 +9,7 @@ so they are trivially testable and the engine just writes their output.
 from __future__ import annotations
 
 from .benchmark_gate import format_metric_rows
-from .schemas.enums import STAGE_ORDER, ExecutionMode, StageStatus
+from .schemas.enums import STAGE_ORDER, ExecutionMode, Stage, StageStatus
 from .schemas.status import CarriedReviewFiling, ReviewFixup, StageRecord, Task
 from .stream_probe import looks_like_event_stream, readable_text_from_stream
 
@@ -321,7 +321,8 @@ def render_retrospective(retro: dict) -> str:
         f"{t.get('completed', 0)} completed · {t.get('failed', 0)} failed · "
         f"{t.get('cascade_blocked', 0)} cascade-blocked · "
         f"{t.get('closed_infeasible', 0)} closed-infeasible · "
-        f"{t.get('superseded', 0)} superseded of {t.get('total', 0)} tasks.",
+        f"{t.get('superseded', 0)} superseded · "
+        f"{t.get('no_change_needed', 0)} no change needed of {t.get('total', 0)} tasks.",
     ]
 
     failed = retro.get("failed_tasks", [])
@@ -359,6 +360,16 @@ def render_retrospective(retro: dict) -> str:
         for r in rejected:
             reason = r.get("reason") or "(no reason recorded)"
             lines.append(f"- `{r['task_id']}` — {r.get('title') or '(no title)'}: _{reason}_")
+        lines.append("")
+
+    # #682: successes that shipped nothing. Listed because each leaves an issue open that a
+    # human still has to check and close.
+    no_change = retro.get("no_change_tasks", [])
+    if no_change:
+        lines += ["", "## No change needed (work already on the base; issues left open)", ""]
+        for n in no_change:
+            summary = " ".join(str(n.get("summary") or "(no summary recorded)").split())
+            lines.append(f"- `{n['task_id']}` — {n.get('title') or '(no title)'}: {summary}")
         lines.append("")
 
     patterns = retro.get("patterns", [])
@@ -970,8 +981,6 @@ def render_completion_note(
       finding (#414) — is called applied only from ``task.review_fixups`` after its
       subsequent IMPLEMENT→…→REVIEW pass approved; disposition text alone is never treated
       as evidence that code changed."""
-    from .schemas.enums import Stage  # local: avoid widening the module import surface
-
     review = (task.stages[Stage.REVIEW].output or {}) if Stage.REVIEW in task.stages else {}
     approved = review.get("approved")
     verdict = "✅ approved" if approved else ("❌ changes requested" if approved is False else "—")
@@ -1276,6 +1285,44 @@ def _elapsed_min(created_at: str, now: str | None) -> float | None:
         return max(0.0, (end - start).total_seconds()) / 60.0
     except ValueError:
         return None
+
+
+# Cap on IMPLEMENT's summary where a no-change finding is published (#682): the issue
+# comment, the alert payload and the retrospective all carry it.
+_NO_CHANGE_SUMMARY_CAP = 4000
+
+
+def no_change_summary(task: Task) -> str | None:
+    """IMPLEMENT's own account of why no change was needed (#682), bounded with the cut
+    stated, or None when it gave none."""
+    rec = task.stages.get(Stage.IMPLEMENT)
+    summary = str(((rec.output if rec else None) or {}).get("summary") or "").strip()
+    if len(summary) > _NO_CHANGE_SUMMARY_CAP:
+        cut = summary[:_NO_CHANGE_SUMMARY_CAP].rstrip()
+        return f"{cut} … [truncated at {_NO_CHANGE_SUMMARY_CAP} chars; full text in the run log]"
+    return summary or None
+
+
+def render_no_change_note(task: Task) -> str:
+    """Render the issue comment for a task IMPLEMENT ended with no change (#682).
+
+    It states that nothing checked the claim: no REVIEW runs for such a task, so the human
+    reading the issue is the only check before it is closed."""
+    return "\n".join([
+        f"## Orchestration run: no change needed — {task.task_id}",
+        "",
+        f"- **Task:** {task.title or '(no title)'}",
+        "- **Outcome:** the implementer reported that this work is already done on the base "
+        "branch. No code was changed and no PR was opened.",
+        "",
+        "### What the implementer found",
+        "",
+        no_change_summary(task) or "(the implementer gave no summary; see the run log)",
+        "",
+        "_No review confirmed this finding. The issue stays open: check it, then close the "
+        "issue or re-run it with more detail._",
+        "",
+    ])
 
 
 def render_rejection_note(

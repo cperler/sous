@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .enums import (
+    DEPENDENCY_SATISFIED_STATES,
     LANE_DETERMINISTIC_STAGES,
     LANE_STAGES,
     MIGRATABLE_STATUS_VERSIONS,
@@ -52,6 +53,7 @@ __all__ = [
     "LANE_STAGES",
     "LANE_DETERMINISTIC_STAGES",
     "TERMINAL_TASK_STATES",
+    "DEPENDENCY_SATISFIED_STATES",
     "Stage",
     "ExecutionMode",
     "ExecutionLane",

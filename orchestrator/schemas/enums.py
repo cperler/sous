@@ -224,6 +224,10 @@ class TaskState(StrEnum):
     # "closed infeasible" note reject() publishes would be actively wrong. Like
     # CLOSED_INFEASIBLE it is not a failure, so the batch circuit breaker never counts it.
     SUPERSEDED = "superseded"
+    # IMPLEMENT found the work already done on the base and committed nothing (#682): a
+    # TERMINAL success that shipped no code. Distinct from COMPLETED because there is no PR
+    # and nothing verified the claim, so the source issue stays open for a human to close.
+    NO_CHANGE_NEEDED = "no_change_needed"
 
 
 # Terminal task states — the DAG/state machine treats these as "done".
@@ -241,7 +245,15 @@ TERMINAL_TASK_STATES: frozenset[TaskState] = frozenset(
         TaskState.CASCADE_BLOCKED,
         TaskState.CLOSED_INFEASIBLE,
         TaskState.SUPERSEDED,
+        TaskState.NO_CHANGE_NEEDED,
     }
+)
+
+# Terminal states that satisfy a dependent: the work it waited for is available to it, either
+# on the dependency's branch or (#682) already on the base. Every "is this dependency done?"
+# check reads this set, so the scheduler, the edge validation and INTAKE cannot disagree.
+DEPENDENCY_SATISFIED_STATES: frozenset[TaskState] = frozenset(
+    {TaskState.COMPLETED, TaskState.NO_CHANGE_NEEDED}
 )
 
 

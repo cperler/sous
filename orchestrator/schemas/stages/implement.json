@@ -10,7 +10,10 @@
       "items": {"type": "string"}
     },
     "summary": {"type": "string"},
-    "committed": {"type": "boolean"}
+    "committed": {
+      "type": "boolean",
+      "description": "true when the change was committed. false ONLY when the work is already done on the base and no commit was needed (#682): the engine then ends the task as no_change_needed and posts `summary` on the source issue. Never false for unfinished or blocked work."
+    }
   },
   "additionalProperties": true
 }

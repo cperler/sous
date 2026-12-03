@@ -629,7 +629,8 @@ INDEX_HTML = """<!doctype html>
     pending: "not started", running: "running", retrying: "retrying",
     blocked: "blocked", cascade_blocked: "blocked by a failed dependency",
     blocked_on_human: "waiting for your decision", completed: "done", failed: "failed",
-    closed_infeasible: "closed as infeasible", superseded: "superseded"
+    closed_infeasible: "closed as infeasible", superseded: "superseded",
+    no_change_needed: "no change needed"
   };
   function taskState(s) { return TASK_STATE[s] || words(s); }
 
@@ -977,7 +978,7 @@ INDEX_HTML = """<!doctype html>
     }
     el.dataset.item = JSON.stringify(item);
     var stCls = t.state === "failed" || t.state === "blocked_on_human" ? "err"
-      : t.state === "completed" ? "good" : "muted";
+      : t.state === "completed" || t.state === "no_change_needed" ? "good" : "muted";
     fill(part(el, "task-sum", "summary"),
       taskTitle(t), "  ", h("span", stCls, taskState(t.state)), stageStrip(t.stages),
       (t.waiting_on || []).length ? h("span", "warn", "  waiting on " + t.waiting_on.join(", "))
@@ -996,7 +997,8 @@ INDEX_HTML = """<!doctype html>
   function buildProgressRun(el, row) {
     el.className = "card";
     var prog = row.progress || {};
-    var done = (prog.completed || 0) + (prog.closed_infeasible || 0) + (prog.superseded || 0);
+    var done = (prog.completed || 0) + (prog.closed_infeasible || 0) + (prog.superseded || 0)
+      + (prog.no_change_needed || 0);
     var head = fill(part(el, "run-head"),
       h("span", "run-id", row.run_id),
       h("span", "state " + rowState(row), words(rowState(row))),

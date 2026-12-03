@@ -71,6 +71,8 @@ with `orchestrator supervisor-context` (unavailable/stale fails closed).
 3. **persist + record**: write each returned `StageResult` to a temp file and run
    `… record --result <file>`. Read the JSON outcome:
    - `task_completed` → the PR is open; stop (success).
+   - `task_no_change_needed` → IMPLEMENT found the work already done and committed nothing;
+     stop (success, no PR). The engine posted the finding on the issue and left it open.
    - `task_failed_*` → stop (failure); surface the reason.
    - `stage_completed` / `stage_failed_will_retry` → loop again (the engine re-emits
      the same stage with appended learnings on a retry).

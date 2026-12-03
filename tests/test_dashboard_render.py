@@ -20,7 +20,7 @@ from orchestrator.cost_ledger import CostLedger
 from orchestrator.dashboard import dashboard_snapshot, render_dashboard, render_watch
 from orchestrator.dashboard_render import WIDE_MIN_COLUMNS, console_width
 from orchestrator.engine import Engine
-from orchestrator.schemas.enums import ResultStatus, Stage
+from orchestrator.schemas.enums import ResultStatus, Stage, TaskState
 from orchestrator.status_store import StatusStore
 from orchestrator.stream_probe import stages_dir
 from tests.conftest import FakeProject, make_result
@@ -421,3 +421,22 @@ def test_cli_dashboard_width_flags(tmp_path, monkeypatch, capsys) -> None:
     assert main([*base, "--compact"]) == 0
     assert seen == [80, WIDE_MIN_COLUMNS, 80]
     capsys.readouterr()
+
+
+def test_a_no_change_task_reads_as_done_and_frees_its_dependent(tmp_path) -> None:
+    """#682: neither outstanding work on the board nor something a dependent waits for."""
+    eng = _engine(tmp_path / "r1")
+    eng.create_run("r1")
+    eng.add_task("r1", "t1")
+    eng.add_task("r1", "t2", depends_on=["t1"])
+    eng.store.update_task("r1", "t1", lambda t: setattr(t, "state", TaskState.NO_CHANGE_NEEDED))
+    eng._set_ref_state("r1", "t1", TaskState.NO_CHANGE_NEEDED)
+
+    snap = dashboard_snapshot(tmp_path, engine_factory=_factory)
+    [row] = snap["runs"]
+    assert {t["task_id"]: t["waiting_on"] for t in row["tasks"]} == {"t1": [], "t2": []}
+    assert dashboard._progress_str(row["progress"]) == "1/2"
+    assert "no change needed" in render_dashboard(snap, width=WIDE_MIN_COLUMNS)
+    assert dashboard.event_sentence({"type": "task_no_change_needed", "task_id": "t1"}) == (
+        "t1: no change needed, already done on the base (issue left open)"
+    )

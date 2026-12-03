@@ -180,6 +180,9 @@ class TaskSource(Protocol):
     #       improvement_ref and optimize_suggestion_refs. The note is the SINGLE source for
     #       the review verdict, stage table and total: a sink should embed it rather than
     #       re-render those facts, so the PR comment and the mail cannot drift (#524).
+    #       A task that ended ``no_change_needed`` (#682) uses this kind too, with that
+    #       ``task_state``, no PR, and ``no_change_summary`` (IMPLEMENT's finding, bounded,
+    #       may be None). Its ``note_md`` is the render_no_change_note posted on the issue.
     #       #524 widened the shared block every per-task kind carries: ``issue_url``,
     #       ``labels`` and ``issue_excerpt``/``issue_acceptance`` (bounded, from the task
     #       doc's snapshot — no tracker call), ``review`` ({approved, cycles, blocking,
