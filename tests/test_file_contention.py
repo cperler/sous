@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from adapters.project.selfhost.config import SelfHostConfig
+from orchestrator.alerting import NOTIFY_TASK_STALE
 from orchestrator.cost_ledger import CostLedger
-from orchestrator.engine import Engine
+from orchestrator.driver_log import DriverLog
+from orchestrator.engine import Engine, _healthy_file_waits
 from orchestrator.file_contention import (
     MAX_CLAIMS,
     MAX_PATH_LEN,
@@ -32,6 +35,7 @@ from orchestrator.file_contention import (
     relax_claims,
     summarize_contention,
 )
+from orchestrator.scheduler import Scheduler
 from orchestrator.schemas.enums import ExecutionLane, ResultStatus, Stage, TaskState
 from orchestrator.status_store import StatusStore
 from tests.conftest import make_result
@@ -1112,3 +1116,94 @@ def test_selfhost_runs_two_tasks_overlapping_only_on_architecture_md(tmp_path, p
     assert eng.status("r1")["events_audit"]["contention"]["relaxed_paths"] == {
         "ARCHITECTURE.md": 2,
     }
+
+
+# --- a wait at the gate is not a stall (#696) ---------------------------------
+
+
+def _age(eng: Engine, task: str, seconds: int) -> None:
+    # save_task, not update_task: the latter re-stamps updated_at.
+    doc = eng.store.load_task("r1", task)
+    doc.updated_at = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+    eng.store.save_task(doc)
+
+
+def _old_wait(tmp_path, project) -> Engine:
+    """t1 in flight on schema.py; t2 waiting on it, its own doc an hour old."""
+    eng = _two_scoped_tasks(tmp_path, project, ["schema.py"], ["schema.py"])
+    assert eng.dispatchable("r1") == ["t1"]
+    eng.next_work("r1", "t1")
+    _age(eng, "t2", 3600)
+    return eng
+
+
+def _stale(eng: Engine) -> list[str]:
+    return [tid for tid, ts in eng.status("r1")["tasks"].items() if ts["stale"]]
+
+
+def _alerted(eng: Engine, project) -> list[str]:
+    calls: list[tuple[str, dict]] = []
+    project.notify = lambda kind, payload: calls.append((kind, payload))
+    Scheduler(eng)._alert_stale("r1", set(), 1800)
+    return [payload["task_id"] for kind, payload in calls if kind == NOTIFY_TASK_STALE]
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_a_long_wait_on_a_moving_blocker_is_not_stale(tmp_path, project, claimed) -> None:
+    eng = _old_wait(tmp_path, project)
+    if claimed:
+        eng.claim_run_driver("r1")
+    assert _stale(eng) == []
+    assert _alerted(eng, project) == []
+
+
+def test_a_wait_on_a_stale_blocker_is_stale(tmp_path, project) -> None:
+    eng = _old_wait(tmp_path, project)
+    _age(eng, "t1", 3600)
+    assert _stale(eng) == ["t1", "t2"]
+    assert _alerted(eng, project) == ["t1", "t2"]
+
+
+def test_a_wait_under_a_dead_driver_is_stale(tmp_path, project) -> None:
+    eng = _old_wait(tmp_path, project)
+    eng.claim_run_driver("r1")
+    log = DriverLog(tmp_path, "r1")
+    log.start(settings={})
+    assert _stale(eng) == []
+    log.exit("signal:SIGTERM")
+    assert _stale(eng) == ["t2"]  # t1 is still fresh; only the wait lost its driver
+    assert _alerted(eng, project) == ["t2"]
+
+
+def test_a_wait_outliving_its_finished_blocker_is_stale(tmp_path, project) -> None:
+    # The next dispatch pass should release t2. A blocker that finished just now is inside
+    # that window; one that finished an hour ago means no pass is running.
+    eng = _old_wait(tmp_path, project)
+    eng.abandon("r1", "t1", reason="dead dispatch")
+    _age(eng, "t2", 3600)
+    assert _stale(eng) == []
+    _age(eng, "t1", 3600)
+    assert _stale(eng) == ["t2"]
+
+
+def test_a_leased_task_with_a_leftover_wait_is_still_stale(tmp_path, project) -> None:
+    eng = _old_wait(tmp_path, project)
+    doc = eng.store.load_task("r1", "t2")
+    doc.pending_work_item_id = "wi-hung"
+    eng.store.save_task(doc)
+    _age(eng, "t2", 3600)
+    assert _stale(eng) == ["t2"]
+
+
+def test_a_chain_of_waits_is_judged_by_the_task_at_its_end() -> None:
+    def block(stale: bool) -> dict:
+        return {"state": "running", "stale": stale, "seconds_since_update": 3600.0}
+
+    chain = {"b": ["a"], "c": ["b"]}
+    tasks = {"a": block(False), "b": block(True), "c": block(True)}
+    assert _healthy_file_waits(chain, tasks, stale_after_s=1800) == {"b", "c"}
+    tasks["a"] = block(True)
+    assert _healthy_file_waits(chain, tasks, stale_after_s=1800) == set()
+    # Nothing in a cycle can release the rest, and a blocker missing from the run never will.
+    assert _healthy_file_waits({"b": ["c"], "c": ["b"]}, tasks, stale_after_s=1800) == set()
+    assert _healthy_file_waits({"b": ["gone"]}, tasks, stale_after_s=1800) == set()

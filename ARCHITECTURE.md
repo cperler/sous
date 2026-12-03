@@ -731,7 +731,10 @@ never satisfy.
   file ungated as before and the integration gate below still catches the collision at
   merge. A task whose SCOPE declares nothing neither defers nor blocks. Run-level and on by
   default (`Run.serialize_file_contention`,
-  `init-run --no-serialize-file-contention`). Complement to the integration gate below:
+  `init-run --no-serialize-file-contention`). A waiting task's record does not change, so
+  `status` does not call it `stale` for its age alone (#696): only when a blocker is itself
+  stale, finished over the threshold ago without releasing it, or the run's driver is dead.
+  Complement to the integration gate below:
   that one DETECTS the collision late, this prevents it.
 - **Pre-merge batch integration gate.** At the all-tasks-terminal boundary, the engine
   resolves completed leaf-task branches in stable dependency order and merges them over
