@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import deque
 
 from .errors import OrchestratorError
-from .schemas.enums import TERMINAL_TASK_STATES, TaskState
+from .schemas.enums import DEPENDENCY_SATISFIED_STATES, TERMINAL_TASK_STATES, TaskState
 
 
 class DagError(OrchestratorError):
@@ -63,11 +63,13 @@ class Dag:
         return list(self._dependents[task_id])
 
     def unmet_deps(self, task_id: str, states: dict[str, TaskState]) -> list[str]:
-        """Deps that are not yet COMPLETED."""
-        return [d for d in self._deps[task_id] if states.get(d) is not TaskState.COMPLETED]
+        """Deps not yet satisfied: neither COMPLETED nor NO_CHANGE_NEEDED (#682)."""
+        return [
+            d for d in self._deps[task_id] if states.get(d) not in DEPENDENCY_SATISFIED_STATES
+        ]
 
     def is_ready(self, task_id: str, states: dict[str, TaskState]) -> bool:
-        """A non-started task whose every dependency is COMPLETED."""
+        """A non-started task whose every dependency is satisfied (see ``unmet_deps``)."""
         if states.get(task_id) not in (TaskState.PENDING, TaskState.BLOCKED, None):
             return False
         return not self.unmet_deps(task_id, states)

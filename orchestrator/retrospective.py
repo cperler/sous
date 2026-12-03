@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from .render import no_change_summary
 from .retry import error_signature
 from .schemas.enums import Stage, TaskState
 from .schemas.status import Run, Task
@@ -134,6 +135,7 @@ def build_retrospective(
     completed = [t for t in tasks if t.state is TaskState.COMPLETED]
     rejected = [t for t in tasks if t.state is TaskState.CLOSED_INFEASIBLE]
     superseded = [t for t in tasks if t.state is TaskState.SUPERSEDED]
+    no_change = [t for t in tasks if t.state is TaskState.NO_CHANGE_NEEDED]
     rejections = rejections or {}
 
     # cascade map: failed task -> dependents it blocked (from cascade_blocked events).
@@ -172,6 +174,7 @@ def build_retrospective(
             # totals still add up to `total` — an uncounted terminal state reads as
             # silently-missing work.
             "superseded": len(superseded),
+            "no_change_needed": len(no_change),  # #682
         },
         "failed_tasks": task_reports,
         "cascade_blocked_tasks": [t.task_id for t in cascaded],
@@ -182,6 +185,10 @@ def build_retrospective(
                 "reason": rejections.get(t.task_id, {}).get("reason"),
             }
             for t in rejected
+        ],
+        "no_change_tasks": [
+            {"task_id": t.task_id, "title": t.title, "summary": no_change_summary(t)}
+            for t in no_change
         ],
         "patterns": detect_failure_patterns(stage_logs_by_task),
     }

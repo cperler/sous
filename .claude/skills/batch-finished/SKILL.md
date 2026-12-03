@@ -40,6 +40,9 @@ logs. Stop and ask at the points marked **STOP**.
    - **work on the branch**: a timeout or a breaker trip with the change complete. It needs a
      follow-on run or hand-finishing; leave its branch alone and list it for the human.
    - **real failure**: report it and leave the issue open.
+   A task in state `no_change_needed` is **not** a failure: IMPLEMENT reported the work already
+   done and committed nothing, so there is no PR. Read `stages/<N>/completion-note.md` (also
+   posted on the issue) and check the commit or code it names, because no review confirmed it.
 6. Report a short outcome table to the human: task, result, PR, review fix cycles, and anything
    notable. Then continue. **STOP** only if a failed task has unpushed work you cannot recover,
    or a finding needs the human's decision before merging.
@@ -95,6 +98,8 @@ For each PR in the same order:
   what is left.
 - The gate's `filed` bug: if step 3 resolved and verified the composition, close it with a
   comment saying how it was resolved (which conflict, which commit).
+- `no_change_needed` tasks: the issue is open on purpose. Tell the human what you found when you
+  checked the claim, and close it only when they say so.
 - Failed tasks classified "nothing to do" in step 1: closed with a comment.
 
 ## 6. Clean up
@@ -102,7 +107,9 @@ Only after every merge has landed and `completion_notes.clean` holds:
 1. For each task: confirm `git merge-base --is-ancestor origin/task/<N> origin/main`. Then
    `git worktree remove REPO/.worktrees/<N>`, `git branch -D task/<N>`, and
    `git push origin --delete task/<N>`. Skip and list any branch that is not merged (a failed
-   task's leftover work).
+   task's leftover work). A `no_change_needed` task's branch was never pushed, so there is no
+   `origin/task/<N>`: check the local `task/<N>` against `origin/main` instead, and skip the
+   remote delete.
 2. Remove the compose worktree and its branch, and delete the run's local checkpoint tags:
    `git tag -l 'task/<RUN>/*' | xargs git tag -d` (check `git ls-remote --tags origin` too;
    they are normally local only).

@@ -561,6 +561,15 @@ never satisfy.
   process; the operator does that separately. If it reports later, `record` refuses the result
   (`result_rejected` event, `StaleResultError`) and the scheduler keeps driving the other tasks
   (#594). A result that garbles a lease still held stays fatal to the driver.
+- **No-change ending** (#682). When IMPLEMENT returns `committed: false`, the task has no PR, and
+  git confirms it (`Engine._confirm_no_change`: no commits in `base_sha..HEAD` and a clean
+  worktree), the task ends in the terminal `no_change_needed` state and its remaining stages are
+  skipped. It is a success that shipped nothing: the run still finalizes `completed`, the batch
+  failure breaker ignores it, and it satisfies dependents (`DEPENDENCY_SATISFIED_STATES`). No
+  review confirms the claim, so the engine posts IMPLEMENT's summary on the source issue, puts it
+  on the `task_completed` alert (`no_change_summary`), and leaves the issue open for a human. A
+  fix cycle that adds nothing to a branch with commits or a PR continues as before (#168). A claim
+  git cannot confirm also continues, with a `no_change_unconfirmed` warning event.
 - **Retire path for a superseded run.** `Engine.retire()` (`orchestrator retire`) finalizes a
   whole run the human deliberately SUPERSEDED — the issue was amended and the batch rebuilt
   as a successor run. It is run-level, needs NO lease (the common case is a cleanly-recorded

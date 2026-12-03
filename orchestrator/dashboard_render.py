@@ -64,6 +64,7 @@ _TASK_STATE_LABELS = {
     "completed": "done",
     "failed": "failed",
     "closed_infeasible": "closed",
+    "no_change_needed": "no change needed",
     "superseded": "superseded",
 }
 

@@ -166,6 +166,10 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "bounded: if a fix would grow the diff into a new subsystem or add real risk, "
             "it is NOT a boy-scout fix — leave it for the reviewer to record as a "
             "legitimate follow-up.\n"
+            "If the work is ALREADY done on the base and nothing is left to change, commit "
+            "nothing, return committed=false, and name in `summary` the commit or code that "
+            "already does it: that ends the task, and the summary is posted on the issue. "
+            "Never return committed=false for unfinished or blocked work.\n"
             "Return: files_changed, summary, committed."
         ),
     ),

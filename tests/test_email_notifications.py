@@ -671,3 +671,22 @@ def test_selfhost_notify_survives_a_broken_sink(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr("adapters.project.selfhost.config.email_sink_from_env", _boom)
     SelfHostConfig(tasks_path=str(tmp_path / "tasks.json")).notify("task_failed", {"summary": "x"})
+
+
+def test_no_change_mail_says_so_and_asks_for_a_check() -> None:
+    """#682: same kind as a completed task, told apart by ``task_state``."""
+    payload = _completed_payload(
+        pr_url=None, pr_number=None, pr=None, task_state="no_change_needed",
+        no_change_summary="Already fixed by 4699e018.",
+        note_md="## Orchestration run: no change needed\n\nAlready fixed by 4699e018.",
+    )
+    assert render_subject(NOTIFY_TASK_COMPLETED, payload) == (
+        "[orchestrator] NO CHANGE NEEDED #524 — Add an email sink"
+    )
+    body = render_body(NOTIFY_TASK_COMPLETED, payload)
+    assert body.startswith("Next: check the finding below, then close the issue.")
+    assert body.count("Already fixed by 4699e018.") == 1
+    assert "nothing to merge" not in body
+    assert "$1.2345" in body  # the stage table and total still show without the note
+    blank = render_body(NOTIFY_TASK_COMPLETED, {**payload, "no_change_summary": None})
+    assert "Finding: (none given; see the run trail)" in blank

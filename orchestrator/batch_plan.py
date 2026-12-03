@@ -35,11 +35,11 @@ from . import spec_intake
 from .errors import OrchestratorError, StatusNotFoundError
 from .model_table import provider_for_model, resolve_model_alias
 from .schemas.enums import (
+    DEPENDENCY_SATISFIED_STATES,
     TERMINAL_TASK_STATES,
     ExecutionLane,
     Provider,
     Stage,
-    TaskState,
     resolve_effort,
 )
 from .schemas.status import Run
@@ -220,8 +220,8 @@ def resolve_edges(
     closed one is free of a scheduling constraint; any other raises ``BatchPlanError`` unless
     ``drop_external_deps``. An edge to an in-run task that ended without completing always
     raises: its failure cascade has already run, so the new task could never start. An edge
-    to a COMPLETED in-run task is kept, because INTAKE composes that task's branch. Every
-    problem is reported at once. Pure."""
+    to a COMPLETED (or NO_CHANGE_NEEDED) in-run task is kept, because INTAKE composes that
+    task's branch. Every problem is reported at once. Pure."""
     plan_ids = {t["task_id"] for t in plan["tasks"]}
     run_states = {ref.task_id: ref.state for ref in run.task_refs}
     kept: dict[str, list[str]] = {}
@@ -237,7 +237,7 @@ def resolve_edges(
                 kept[tid].append(dep)
             elif dep in run_states:
                 state = run_states[dep]
-                if state in TERMINAL_TASK_STATES and state is not TaskState.COMPLETED:
+                if state in TERMINAL_TASK_STATES and state not in DEPENDENCY_SATISFIED_STATES:
                     dead.append(
                         f"task {tid!r} depends on {dep!r}, which already ended "
                         f"{state.value} in run {run.run_id!r}, so {tid!r} could never start"

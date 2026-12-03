@@ -143,9 +143,11 @@ from .ports.project import ProjectConfig, TaskSource
 from .project_loader import normalize_project_ref
 from .render import (
     format_review_issue,
+    no_change_summary,
     render_completion_note,
     render_cost_report,
     render_cost_summary,
+    render_no_change_note,
     render_progress,
     render_rejection_note,
     render_retrospective,
@@ -160,6 +162,7 @@ from .review_workflow import issue_fingerprint, synthesize
 from .routing import DEFAULT_ROUTER, Router, engine_lane_required
 from .runs_layout import shared_root_for
 from .schemas.enums import (
+    DEPENDENCY_SATISFIED_STATES,
     LANE_DETERMINISTIC_STAGES,
     LANE_STAGES,
     SUPPORTED_WORK_VERSIONS,
@@ -1425,7 +1428,7 @@ class Engine:
             for dead, state in states.items():
                 if (
                     state in TERMINAL_TASK_STATES
-                    and state is not TaskState.COMPLETED
+                    and state not in DEPENDENCY_SATISFIED_STATES
                     and dead in run.dependency_graph
                     and task_id in dag.transitive_cascade(dead, states)
                 ):
@@ -1479,21 +1482,21 @@ class Engine:
             return task, True
 
     def _awaits_dependency(self, run: Run, task: Task) -> bool:
-        """Whether an unstarted ``task`` still has a dependency that is not COMPLETED.
+        """Whether an unstarted ``task`` still has an unsatisfied dependency.
 
         The run's ref states answer this without a read; a ref is a cache written after the
-        task doc, so only a dependency the ref does not show as completed costs a doc load."""
+        task doc, so only a dependency the ref does not show as satisfied costs a doc load."""
         if _has_started(task):
             return False
         states = {ref.task_id: ref.state for ref in run.task_refs}
         for dep_id in run.dependency_graph.get(task.task_id, []):
-            if states.get(dep_id) is TaskState.COMPLETED:
+            if states.get(dep_id) in DEPENDENCY_SATISFIED_STATES:
                 continue
             try:
                 dep = self.store.load_task(run.run_id, dep_id)
             except StatusNotFoundError:
                 return True
-            if dep.state is not TaskState.COMPLETED:
+            if dep.state not in DEPENDENCY_SATISFIED_STATES:
                 return True
         return False
 
@@ -3754,6 +3757,14 @@ class Engine:
                 run_id, task, effective, task.issue_number
             )
             events.append(keep_open_event)
+        # #682: an IMPLEMENT that says it committed nothing ends the task here when git
+        # agrees, instead of failing at DELIVER's empty-PR refusal. Read before the task lock,
+        # since it shells git.
+        no_change = False
+        if effective.stage is Stage.IMPLEMENT and effective.status is ResultStatus.SUCCESS:
+            no_change, no_change_event = self._confirm_no_change(run_id, task, effective)
+            if no_change_event is not None:
+                events.append(no_change_event)
         # #227/#414: capture the fixup requests from the canonical review output (including
         # a synthesized panel output) before entering the locked transition — the
         # improvement idea AND any non-blocking finding that asked to be fixed in place.
@@ -4078,7 +4089,14 @@ class Engine:
                                 ]
                                 for fixup in fixups_applied:
                                     fixup.applied = True
-                            if is_done(t):
+                            if no_change:
+                                # #682: nothing to simplify, test, deliver or review.
+                                for rec in t.stages.values():
+                                    if rec.status is StageStatus.PENDING:
+                                        rec.status = StageStatus.SKIPPED
+                                t.state = TaskState.NO_CHANGE_NEEDED
+                                outcome = "task_no_change_needed"
+                            elif is_done(t):
                                 t.state = TaskState.COMPLETED
                                 outcome = "task_completed"
                             else:
@@ -4432,9 +4450,12 @@ class Engine:
                      "port_count": task.context.get("port_count")},
                 )
             # Post-transition run-level effects for the non-failure branch: mark_complete on
-            # a COMPLETED task, then finalize the run when everything is terminal.
+            # a COMPLETED task (or the issue comment for a no-change one, #682), then finalize
+            # the run when everything is terminal.
             if task.state is TaskState.COMPLETED:
                 self._on_task_completed(run_id, task)
+            elif task.state is TaskState.NO_CHANGE_NEEDED:
+                self._on_task_no_change(run_id, task)
             # #5: a terminal task's worktree is done with its ports — release the block so a
             # later task can reuse it. Best-effort (wrapped in the helper); never breaks
             # finalize.
@@ -4707,7 +4728,9 @@ class Engine:
             if not parent.decomposition_children:
                 continue
             leaves = run.dependency_graph.get(parent.task_id, [])
-            if not leaves or any(states.get(child) is not TaskState.COMPLETED for child in leaves):
+            if not leaves or any(
+                states.get(child) not in DEPENDENCY_SATISFIED_STATES for child in leaves
+            ):
                 continue
 
             def _complete(task: Task) -> None:
@@ -4743,6 +4766,57 @@ class Engine:
         if result.stage is Stage.DELIVER:
             return pr_not_opened(result.structured_output)
         return None
+
+    def _confirm_no_change(
+        self, run_id: str, task: Task, result: StageResult
+    ) -> tuple[bool, dict | None]:
+        """Does git agree with an IMPLEMENT that reported ``committed: false`` (#682)?
+
+        Returns ``(True, None)`` only when the branch has no commits of its own and the
+        worktree is clean. ``base_sha`` is the right lower bound: INTAKE takes it above any
+        composed dependency code (#216) and below any commits a reused branch carries (#643).
+
+        A branch with its own commits or a PR is a fix cycle that had nothing to add (#168),
+        and continues as before with no event. When the claim cannot be confirmed
+        (uncommitted changes, or an unreadable base or worktree) the task also continues, with
+        a warning-grade ``no_change_unconfirmed`` event: publishing "already done" over real
+        uncommitted work would be worse than DELIVER's refusal."""
+        if (result.structured_output or {}).get("committed") is not False:
+            return False, None
+        if task.pr_url or task.pr_number is not None or Stage.DELIVER not in task.pipeline:
+            return False, None
+        base_sha = str(task.context.get("base_sha") or "").strip()
+        worktree = str(task.context.get("worktree") or "").strip()
+        why: str
+        if not base_sha:
+            why = "no base_sha in the task context"
+        elif not worktree or not Path(worktree).is_dir():
+            why = "task worktree missing"
+        else:
+            try:
+                counted = run_git(worktree, "rev-list", "--count", f"{base_sha}..HEAD")
+                status = run_git(worktree, "status", "--porcelain")
+            except (OSError, subprocess.SubprocessError) as exc:
+                why = f"git read raised {type(exc).__name__}: {exc}"
+            else:
+                count = counted.stdout.strip()
+                if counted.returncode != 0 or not count.isdigit():
+                    why = f"git rev-list failed: {(counted.stderr or '').strip()[:200]}"
+                elif int(count) > 0:
+                    return False, None
+                elif status.returncode != 0:
+                    why = f"git status failed: {(status.stderr or '').strip()[:200]}"
+                elif status.stdout.strip():
+                    why = "the worktree has uncommitted changes"
+                else:
+                    return True, None
+        return False, {
+            "ts": _now(), "type": "no_change_unconfirmed", "level": "warning",
+            "run_id": run_id, "task_id": task.task_id, "stage": result.stage.value,
+            "reason": why,
+            "detail": "IMPLEMENT reported committed=false, but the branch could not be "
+                      "confirmed empty; the task continues through its pipeline",
+        }
 
     def _deliver_push_gate(
         self, run_id: str, task: Task, result: StageResult
@@ -8787,11 +8861,11 @@ class Engine:
         return ctx
 
     def _dep_branches(self, run: Run, task: Task) -> list[str]:
-        """Branch names of this task's COMPLETED DAG dependencies (#216), in graph order,
+        """Branch names of this task's satisfied DAG dependencies (#216), in graph order,
         for the deterministic INTAKE runner to git-merge into the dependent's worktree.
-        Sourced from each completed dep's intake-folded ``branch`` context key. A decomposed
+        Sourced from each such dep's intake-folded ``branch`` context key. A decomposed
         dep contributes its leaf children's branches instead, recursively (#670). Skips a
-        dep that is unloadable, not yet COMPLETED, or has no resolvable branch — so a
+        dep that is unloadable, not yet satisfied, or has no resolvable branch — so a
         task whose deps aren't all composable yet degrades to today's base-only behavior
         rather than failing. Each branch is listed once. Returns ``[]`` (a clean no-op) when
         the task has no deps."""
@@ -8802,7 +8876,9 @@ class Engine:
                 dep = self.store.load_task(run.run_id, dep_id)
             except Exception:  # noqa: BLE001 - an unloadable dep is skipped, never fatal
                 continue
-            if dep.state is not TaskState.COMPLETED:
+            # A NO_CHANGE_NEEDED dep has no commits of its own, but its branch can hold the
+            # dependencies INTAKE merged into it, so it is composed like a completed one.
+            if dep.state not in DEPENDENCY_SATISFIED_STATES:
                 continue
             # An umbrella's own branch, if its INTAKE cut one before SCOPE split it, never
             # gets a commit. Its graph entry is its leaf children, and each leaf's branch
@@ -9040,6 +9116,42 @@ class Engine:
              "followups_filed": len(followups),
              "improvement_ref": improvement_ref,
              "optimize_suggestion_refs": [r["ref"] for r in optimize_refs if r.get("ref")],
+             "note_md": _bounded(note_md, NOTIFY_NOTE_MAX_CHARS)},
+        )
+
+    def _on_task_no_change(self, run_id: str, task: Task) -> None:
+        """Evidence-out for a task that ended NO_CHANGE_NEEDED (#682).
+
+        Posts IMPLEMENT's finding on the source issue and alerts with it. It never calls
+        ``mark_complete``: nothing was implemented and nothing reviewed the claim, so the
+        issue stays open and closing it is a human's call. Best-effort like
+        ``_on_task_completed``: the task is already terminal and cannot be replayed."""
+        note_md: str | None = None
+        summary: str | None = None
+        try:
+            summary = no_change_summary(task)
+            note_md = render_no_change_note(task)
+            self._publish_completion_note(run_id, task, self.project.task_source, note_md, [])
+        except Exception as exc:  # noqa: BLE001 - evidence-out must never crash finalize
+            self.store.append_event(
+                run_id,
+                {"ts": _now(), "type": "evidence_out_failed", "run_id": run_id,
+                 "task_id": task.task_id, "error": str(exc)},
+            )
+        self.store.append_event(
+            run_id,
+            {"ts": _now(), "type": "task_no_change_needed", "run_id": run_id,
+             "task_id": task.task_id, "summary": summary},
+        )
+        # The task_completed kind, not a new one: a sink filtered to the existing kinds must
+        # still deliver it. ``task_state`` tells the two endings apart.
+        title = f" — {task.title}" if task.title else ""
+        self.emit_notification(
+            run_id, NOTIFY_TASK_COMPLETED,
+            {**self._notification_facts(run_id, task),
+             "run_id": run_id, "task_id": task.task_id, "kind": NOTIFY_TASK_COMPLETED,
+             "summary": f"task {task.task_id} NO CHANGE NEEDED{title} (issue left open)",
+             "no_change_summary": summary,
              "note_md": _bounded(note_md, NOTIFY_NOTE_MAX_CHARS)},
         )
 
@@ -10826,7 +10938,8 @@ class Engine:
         # execution failure but at least one deliberate human close (CLOSED_INFEASIBLE), the
         # run is COMPLETED_WITH_REJECTIONS: done, nothing broke, but not everything shipped —
         # neither the false-alarm FAILED nor the "all delivered" COMPLETED. Otherwise every
-        # task completed cleanly → COMPLETED.
+        # task completed cleanly → COMPLETED. NO_CHANGE_NEEDED (#682) is neither a failure
+        # nor a rejection: the work is on the base, so it leaves the run COMPLETED.
         any_failed = any(
             r.state in (TaskState.FAILED, TaskState.CASCADE_BLOCKED) for r in run.task_refs
         )
@@ -10876,7 +10989,9 @@ class Engine:
                 run_id, NOTIFY_RUN_FINALIZED,
                 {"run_id": run_id, "kind": NOTIFY_RUN_FINALIZED, "state": new_state.value,
                  "summary": f"run {run_id} finalized {new_state.value} — "
-                            f"{progress.completed}/{progress.total} tasks completed",
+                            f"{progress.completed}/{progress.total} tasks completed"
+                            + (f", {progress.no_change_needed} needed no change"
+                               if progress.no_change_needed else ""),
                  # #359: the per-task roster, so a sink can render a batch DIGEST — which
                  # task landed where — instead of only a completed/total count that says
                  # nothing about which of N tasks shipped.

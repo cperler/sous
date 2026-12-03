@@ -510,6 +510,7 @@ class Progress(_StatusModel):
     blocked_on_human: int = 0
     closed_infeasible: int = 0
     superseded: int = 0
+    no_change_needed: int = 0
 
 
 class RunDriver(_StatusModel):
@@ -689,6 +690,7 @@ class Run(_StatusModel):
             TaskState.BLOCKED_ON_HUMAN: "blocked_on_human",
             TaskState.CLOSED_INFEASIBLE: "closed_infeasible",
             TaskState.SUPERSEDED: "superseded",
+            TaskState.NO_CHANGE_NEEDED: "no_change_needed",
         }
         for ref in self.task_refs:
             field = bucket[ref.state]
