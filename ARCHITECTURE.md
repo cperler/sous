@@ -376,7 +376,9 @@ so its cost and failures are visible without restoring the old opaque quality lo
   test argv without a shell, unmutated first, then with the line replaced, and restores the
   file's bytes and mtime. Each run is classified from pytest's summary line and exit code; a
   run that collected nothing, hit a usage error, printed no pass/fail count or timed out exits
-  2 as `not_checked`, never as a survivor. The REVIEW template names the command by the
+  2 as `not_checked`, never as a survivor. Each run gets one extra `-v` through
+  `PYTEST_ADDOPTS`, so a `-q` in both the command and the project's `addopts` cannot hide the
+  count (#700). The REVIEW template names the command by the
   absolute path of the engine's console script.
 - **The declared commands decide a model TEST's verdict.** On the in-process model lanes
   (headless×claude, any×codex), `test_verdict.py` re-runs the ENGINE lane's evaluation

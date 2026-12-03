@@ -124,6 +124,17 @@ def classify_run(returncode: int, output: str, *, duration_s: float = 0.0) -> Ru
     return outcome("passed", passed, failed)
 
 
+def _with_readable_summary(env: dict[str, str] | None) -> dict[str, str]:
+    """``env`` (default: this process's) with one ``-v`` added to ``PYTEST_ADDOPTS`` (#700).
+
+    A command's ``-q`` on top of a project's ``addopts = "-q"`` makes pytest drop its summary
+    line, and every check then came back ``no_count``. Verbosity flags add up, so one ``-v``
+    cancels one ``-q``. A runner other than pytest ignores the variable."""
+    out = dict(os.environ if env is None else env)
+    out["PYTEST_ADDOPTS"] = f"{out.get('PYTEST_ADDOPTS', '')} -v".strip()
+    return out
+
+
 def run_tests(
     argv: list[str], *, cwd: Path, timeout_s: float, env: dict[str, str] | None = None
 ) -> RunOutcome:
@@ -135,7 +146,7 @@ def run_tests(
     try:
         proc = subprocess.Popen(
             argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            start_new_session=True, env=env,
+            start_new_session=True, env=_with_readable_summary(env),
         )
     except OSError as exc:
         return RunOutcome("usage_error", None, tail=f"could not start {argv[0]!r}: {exc}")

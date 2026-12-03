@@ -18,6 +18,7 @@ from orchestrator import cli
 from orchestrator.mutation_check import (
     EXIT_NOT_CHECKED,
     Mutation,
+    _with_readable_summary,
     classify_run,
     mutation_check,
     parse_summary,
@@ -134,6 +135,18 @@ def test_command_printing_no_count_is_not_checked(proj: Path) -> None:
     code, report = mutation_check([sys.executable, "-c", "pass"], cwd=proj)
     assert code == EXIT_NOT_CHECKED
     assert (report["failed_run"], report["reason"]) == ("baseline", "no_count")
+
+
+def test_a_doubled_quiet_flag_still_gives_a_verdict(proj: Path, monkeypatch) -> None:
+    # #700: the project's addopts and the declared command each pass -q, which together hide
+    # pytest's count. An option the caller already set in PYTEST_ADDOPTS is kept.
+    (proj / "pytest.ini").write_text("[pytest]\npythonpath = .\naddopts = -q\n")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--strict-markers")
+    code, report = mutation_check(
+        _pytest(), cwd=proj, mutation=Mutation.parse("calc.py:2:    return a - b")
+    )
+    assert (code, report["outcome"]) == (0, "killed"), report
+    assert _with_readable_summary(None)["PYTEST_ADDOPTS"] == "--strict-markers -v"
 
 
 def test_mutated_run_that_collects_nothing_is_not_checked(proj: Path) -> None:
