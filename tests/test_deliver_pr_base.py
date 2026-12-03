@@ -130,7 +130,7 @@ def test_a_pr_against_a_dependency_branch_fails_deliver_and_retries(
     assert (event["expected_base_ref"], event["base_ref"], event["pr_url"]) == (
         "main", DEP_BRANCH, PR)
     task = eng.store.load_task("r1", "t1")
-    assert any("--base main" in entry for entry in task.learnings)
+    assert any("--base main" in entry for entry in task.learning_texts)
     retry = eng.next_work("r1", "t1")
     assert (retry.stage, retry.attempt) == (Stage.DELIVER, work.attempt + 1)
 

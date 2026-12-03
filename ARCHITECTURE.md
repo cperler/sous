@@ -260,6 +260,22 @@ so its cost and failures are visible without restoring the old opaque quality lo
   completion-time PR check (`completion_pr_invalid`) stays as the backstop for what
   this cannot see, such as a PR closed or retargeted after DELIVER.
 
+- **A stage's reported work must be on the branch (#590, #543).** A stage can report a change
+  that never landed (the edit did not apply, the commit printed "nothing to commit"), and later
+  stages trust the report. So the engine checks IMPLEMENT, SIMPLIFY, OPTIMIZE, TEST and DELIVER
+  with git before it absorbs a success (`Engine._stage_claim_gate`). Only structured fields are
+  claims: `files_changed`, `commits` (the SHAs the stage made), and the runner's checkpoint SHA.
+  Prose is never read, and a TEST that only ran tests reports neither field and passes. Two
+  checks run. Listed files need at least one commit since the previous checkpoint, and every
+  reported SHA must be an ancestor of HEAD. A confirmed false claim fails the stage
+  (warning-grade `stage_claim_false`), and the ordinary retry is told what did not land. It
+  spends the normal budget and is never classified as infra. When git cannot answer, the stage
+  stands with a warning-grade `stage_claim_unverified`. IMPLEMENT keeps three outcomes apart: a
+  `blocked_reason` parks the task (#707); `committed: false` over a clean worktree is a pass
+  with nothing to add, which may end the task as `no_change_needed` (#682); anything else that
+  lists files with no commit is a false claim. The check runs before OPTIMIZE's benchmark gate,
+  so a commit the engine itself reverts is never blamed on the stage.
+
 - **DELIVER's PR must target the project's base branch (#667).** A dependent task's worktree is
   cut from its dependency's branch, and a PR opened against that branch merges nowhere useful and
   closes no issue. `base_sync.base_branch_name` resolves the base the engine already syncs the
@@ -465,7 +481,11 @@ so its cost and failures are visible without restoring the old opaque quality lo
   model/attempt does not answer the outstanding dispatch is refused (`ContractError`) and
   audited as a warning-grade `result_rejected` event — never folded silently (#311). Cost
   is computed from the engine's own
-  `model_table`, never the runner's self-report (`orchestrator/cost_ledger.py`).
+  `model_table`, never the runner's self-report (`orchestrator/cost_ledger.py`). A headless
+  claude call killed before its final usage report is priced from the per-message usage in its
+  stream, and its row says `metered: "estimated"` (#616). It counts toward the run total and
+  `--budget-usd`, as a floor (streamed output counts read low), and every total that includes
+  one says so. With no usable usage in the stream the row stays `metered: false`, cost unknown.
 - **Context plane.** Stages hand data forward through an engine-owned whitelist, not free
   text: `CONTEXT_KEYS` in `state_machine.py` names exactly which structured keys each stage
   folds into `task.context` (e.g. intake → `branch`/`worktree`/`baseline_failures`/
@@ -505,7 +525,9 @@ conversation:
   order, translating local `depends_on` ids into real `Depends-on: #N` refs.
 - **batch-plan** (`orchestrator/batch_plan.py`, `schemas/batch_plan.json`) — a pile of
   *already-filed*, independently-authored issues → a validated dependency-ordered plan
-  applied to a run via `Engine.add_task`. Reuses spec-intake's DAG validation, over the plan
+  applied to a run via `Engine.add_task`. `candidates` gives the planner each issue's body with
+  the same bounded comments the task will get (#641), and the default-branch commits that
+  already name the issue (#677). Reuses spec-intake's DAG validation, over the plan
   and the run's existing graph together. An edge to a task already in the run is kept, one to a
   closed issue outside it is reported and needs no scheduling, and any other fails unless
   `--drop-external-deps` is passed (#678). `Engine.add_dependency` (`add-dependency`) adds an
@@ -561,6 +583,16 @@ never satisfy.
   execution adapter and wins when later than the fixed cooldown. It does not consume
   `rate_limit_waits`: that bounded budget counts only blind fixed-cooldown guesses. Checkpoint
   tags let a retry hard-reset the worktree to the last good state.
+  Each `Task.learnings` entry records its origin (kind, stage, attempt, review cycle), and a
+  prompt's "Prior attempts" block leaves out what is settled (#666): a `failed_attempt` once its
+  own stage succeeds, a `base_conflict` once IMPLEMENT does, a `review_rejection` or
+  `review_fixup` once the next REVIEW returns. Until then review findings go only to IMPLEMENT
+  and REVIEW, reading `applied in <sha>` after IMPLEMENT commits, and the folded `issues` context
+  key follows the same rule. `state_machine.resolve_learnings` / `render_learnings` /
+  `prompt_context` own the rules, and `stage_dispatched.learnings_withheld` counts what a prompt
+  omitted. Nothing is deleted: the KB harvest and the retrospective read `Task.learning_texts`.
+  Code that appends a learning must give it a kind, or it renders as a pre-#666 string does, in
+  every stage for the rest of the task.
 - **Capacity + cost bands.** `orchestrator/capacity.py` turns the current 5h utilization
   (`--util`, sensed by `usage_probe.py`) into the binding `dispatch_limit` (how many tasks may
   run) and a `dispatch_band` (which model a fresh dispatch runs on) — the execution adapter's
@@ -888,7 +920,7 @@ than overwriting the earlier pass's.
   links, current stage and time in it, model, stream active/stalled/none (or waiting, naming the
   tasks and shared files, when parked at the same-file gate; #538), a per-stage list with
   status and cost, dependencies and what the task waits on), a plain-words driver summary, a
-  cost breakdown by task and stage with unmetered counts, and recent events as sentences;
+  cost breakdown by task and stage with unmetered and estimated counts, and recent events as sentences;
   attention items (blocked, parked, paused, failed task, budget, unreadable, stale) carry the
   exact commands that resolve them. `dashboard_render.py` renders it for the console in the
   order an operator asks — needs you, running now, progress by project, cost with account
@@ -905,7 +937,8 @@ than overwriting the earlier pass's.
   `--heartbeat-interval` seconds while stages run (from a background thread, naming them in
   `running`; state `running_engine_stage` when one is on the ENGINE lane, #600) and while
   sleeping (naming the wait reason and the utilization that gated it), so a driver that is
-  busy or waiting out a capacity stall is distinguishable from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped for a last-gasp exit record and
+  busy or waiting out a capacity stall is distinguishable from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped to end the driver's child
+  processes (`orchestrator/process_tree.py`, #601) and write a last-gasp exit record, and are
   then re-raised unchanged. `status`'s `driver` block merges the #313 pid claim with the
   log's last heartbeat (`alive`, `heartbeat_age_s`, `last_state`), so a dead driver does
   not present identically to a working one. "Same host" for that claim, and for a queue

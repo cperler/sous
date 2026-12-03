@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .runs_layout import iter_run_dirs
+from .schemas.work import ESTIMATED
 
 LOW_PANEL_SAMPLE = 5
 
@@ -187,6 +188,7 @@ def _new_call_bucket() -> dict[str, Any]:
         "invocations": 0,
         "total_cost_usd": 0.0,
         "unmetered_calls": 0,
+        "estimated_calls": 0,
         "unpriced_calls": 0,
         "schema_retry_calls": 0,
         "schema_retries": 0,
@@ -202,6 +204,8 @@ def _add_call(bucket: dict[str, Any], row: dict[str, Any]) -> None:
     bucket["total_cost_usd"] += cost
     if row.get("metered") is False:
         bucket["unmetered_calls"] += 1
+    elif row.get("metered") == ESTIMATED:
+        bucket["estimated_calls"] += 1
     if row.get("priced") is False or not valid_cost:
         bucket["unpriced_calls"] += 1
     if retries:
@@ -213,7 +217,9 @@ def _finish_call_bucket(bucket: dict[str, Any]) -> None:
     calls = bucket["invocations"]
     bucket["total_cost_usd"] = round(bucket["total_cost_usd"], 6)
     bucket["schema_retry_rate"] = round(bucket["schema_retry_calls"] / calls, 4) if calls else 0.0
-    bucket["cost_is_floor"] = bool(bucket["unmetered_calls"] or bucket["unpriced_calls"])
+    bucket["cost_is_floor"] = bool(
+        bucket["unmetered_calls"] or bucket["estimated_calls"] or bucket["unpriced_calls"]
+    )
 
 
 def _aggregate_yield(reviews: list[_ReviewRecord], coverage: dict[str, int]) -> dict[str, Any]:
@@ -298,6 +304,7 @@ def _review_cost(
         invalid_costs += not valid
         retries += _as_count(row.get("schema_retries", 0))
     unmetered = sum(row.get("metered") is False for row in rows)
+    estimated = sum(row.get("metered") == ESTIMATED for row in rows)
     unpriced = sum(row.get("priced") is False for row in rows) + invalid_costs
     stage_kind = review.kind if review is not None else None
     return {
@@ -311,9 +318,10 @@ def _review_cost(
         "invocations": len(rows),
         "cost_usd": round(total, 6) if rows else None,
         "unmetered_calls": unmetered,
+        "estimated_calls": estimated,
         "unpriced_calls": unpriced,
         "schema_retries": retries,
-        "cost_is_floor": not rows or bool(unmetered or unpriced),
+        "cost_is_floor": not rows or bool(unmetered or estimated or unpriced),
     }
 
 
@@ -333,6 +341,7 @@ def _aggregate_review_costs(per_review: list[dict[str, Any]]) -> dict[str, dict[
             if with_rows
             else None,
             "unmetered_reviews": sum(bool(review["unmetered_calls"]) for review in selected),
+            "estimated_reviews": sum(bool(review["estimated_calls"]) for review in selected),
             "unpriced_reviews": sum(bool(review["unpriced_calls"]) for review in selected),
             "cost_is_floor": any(review["cost_is_floor"] for review in selected),
         }
@@ -346,7 +355,7 @@ def build_panel_report(root: str | Path, *, limit: int = 20) -> dict[str, Any]:
     document's mtime.  ``limit`` must be positive and bounds that newest-first sample.
     The returned JSON-ready mapping separates stage-record yield from ledger cost: stage
     ``sub_results`` marks a panel review, while ledger ``phase`` marks panel sub-calls.
-    Marker disagreements, unreadable artifacts, missing cost rows, and unmetered or
+    Marker disagreements, unreadable artifacts, missing cost rows, and unmetered, estimated or
     unpriced calls are retained in ``coverage`` rather than discarded; affected cost
     totals are explicitly floors.  The report is observational and intentionally has no
     single-reviewer counterfactual.
@@ -429,7 +438,12 @@ def build_panel_report(root: str | Path, *, limit: int = 20) -> dict[str, Any]:
         )
     if any(review["cost_is_floor"] for review in per_review):
         notes.append(
-            "At least one review has missing, unmetered, or unpriced calls; affected cost totals are floors."
+            "At least one review has missing, unmetered, estimated, or unpriced calls; affected cost totals are floors."
+        )
+    if estimated_reviews := sum(bool(review["estimated_calls"]) for review in per_review):
+        notes.append(
+            f"{estimated_reviews} review(s) include calls whose cost is estimated from a cut-off "
+            "stream (a floor)."
         )
 
     return {
@@ -520,7 +534,7 @@ def render_panel_report(report: dict[str, Any]) -> str:
         "",
         "## Cost",
         "",
-        "A trailing `+` means the displayed spend is a floor because some cost is unknown.",
+        "A trailing `+` means the displayed spend is a floor because some cost is unknown or estimated.",
         "",
         "| Review path | Reviews | With rows | Calls | Total | Average / recorded review |",
         "|---|---:|---:|---:|---:|---:|",

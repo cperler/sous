@@ -45,7 +45,7 @@ def test_a_red_tests_notes_reach_the_next_prompt_keeping_their_tail(tmp_path, pr
         structured_output={"passed": False, "failures": ["t::x"],
                            "validation_notes": "head " + "x" * 5000 + " assert 1 == 2"},
     ))
-    learning = eng.store.load_task("r1", "t1").learnings[-1]
+    learning = eng.store.load_task("r1", "t1").learning_texts[-1]
     assert "test run notes:" in learning and "assert 1 == 2" in learning
     assert "head " not in learning and len(learning) < 2000
 
@@ -60,4 +60,4 @@ def test_other_stages_failures_gain_no_notes_line(tmp_path, project) -> None:
         w, status=ResultStatus.FAILURE, error="boom",
         structured_output={"validation_notes": "not a test stage"},
     ))
-    assert "test run notes:" not in eng.store.load_task("r1", "t1").learnings[-1]
+    assert "test run notes:" not in eng.store.load_task("r1", "t1").learning_texts[-1]

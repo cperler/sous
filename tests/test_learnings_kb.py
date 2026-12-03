@@ -374,7 +374,7 @@ def test_capacity_learnings_are_dropped_at_harvest(tmp_path) -> None:
         "implement (attempt 1): NameError in src/pkg/cli.py:12 — the import moved",
     ]
     written = kb.harvest_from_task(path, task, "r1")
-    assert [e["text"] for e in written] == [task.learnings[1]]  # the notice never lands
+    assert [e["text"] for e in written] == [task.learning_texts[1]]  # the notice never lands
 
 
 def test_harvest_stamps_only_the_files_a_learning_names(tmp_path) -> None:

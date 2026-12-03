@@ -536,7 +536,7 @@ def harvest_from_task(path: str | Path, task: object, run_id: str, *, now: str |
     row is written — which is what lets ``resolved_defect`` tell a still-live rejection from
     one the same task's fix cycle already closed, with no update path on the append-only log.
     """
-    learnings = list(getattr(task, "learnings", None) or [])
+    learnings = list(getattr(task, "learning_texts", None) or [])
     if not learnings:
         return []
     files = _task_files(task)

@@ -92,10 +92,11 @@ def test_corrective_prompt_carries_the_validation_path_and_message(monkeypatch) 
 
     corrective = _prompt_of(calls[1])
     # the specific validation error (jsonschema's own message) AND the schema are quoted back,
-    # plus the "return ONLY corrected JSON" instruction.
+    # plus how to return the fix: through the CLI's result tool, never as JSON text (#625).
     assert "'ok' is a required property" in corrective
     assert '"required"' in corrective and '"ok"' in corrective  # the schema excerpt
-    assert "ONLY a single corrected JSON object" in corrective
+    assert "Call the `StructuredOutput` tool again" in corrective
+    assert "ONLY a single corrected JSON object" not in corrective
 
 
 # --- session continuation is preferred when a session id is available --------------------

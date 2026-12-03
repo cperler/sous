@@ -142,7 +142,7 @@ def test_invocation_error_fails_the_task_on_the_first_attempt(tmp_path, project)
     # the breaker streak is never stacked — this was not a code failure
     assert task.error_signatures == []
     # the learning names it as a harness bug so the fix-forward is obvious
-    assert any("rejected the invocation itself" in ln for ln in task.learnings)
+    assert any("rejected the invocation itself" in ln for ln in task.learning_texts)
 
 
 def test_invocation_error_gets_its_own_error_grade_event(tmp_path, project) -> None:

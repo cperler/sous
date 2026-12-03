@@ -6,6 +6,11 @@
   "required": ["files_changed", "summary", "committed"],
   "properties": {
     "files_changed": {"type": "array", "items": {"type": "string"}},
+    "commits": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "#590: SHAs (full or abbreviated, nothing else in the string) of the commits THIS stage made; empty or omitted when it made none. The engine fails the stage when one is not on the branch."
+    },
     "summary": {"type": "string"},
     "committed": {"type": "boolean"}
   },

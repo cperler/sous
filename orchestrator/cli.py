@@ -797,7 +797,8 @@ def main(argv: list[str] | None = None) -> int:
                                            "plan; this validates/applies it)")
     bpsub = bp.add_subparsers(dest="batch_cmd", required=True)
     bpc = bpsub.add_parser("candidates", help="list open issues as the model's analysis "
-                                              "input (JSON: id/title/body-excerpt/labels/deps)")
+                                              "input (JSON: id/title/body with comments/"
+                                              "labels/deps/commits already merged)")
     bpc.add_argument("--label", default=None, help="only issues with this label")
     bpc.add_argument("--limit", type=int, default=50, help="max issues to list")
     bpc.add_argument("--project", default=argparse.SUPPRESS,
@@ -1517,6 +1518,7 @@ def main(argv: list[str] | None = None) -> int:
             describe_issue_state,
             external_ids,
             load_plan,
+            merged_commits,
         )
         from .batch_plan import topological_order as batch_topological_order
         from .batch_plan import validate_plan as validate_batch_plan
@@ -1540,21 +1542,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.batch_cmd == "candidates":
             if not args.project:
                 p.error("--project is required for `batch-plan candidates`")
-            source = load_project(args.project).task_source
+            project = load_project(args.project)
+            source = project.task_source
             lister = getattr(source, "list_tasks", None)
             if not callable(lister):
                 _emit({"ok": False, "error": "task source exposes no list_tasks(label, "
                        "limit) hook — cannot fetch batch candidates"})
                 return 1
             tasks = lister(label=args.label, limit=args.limit)
+            repo = getattr(source, "repo", None)
+            merged = merged_commits(project, [t.task_id for t in tasks], repo)
             candidates = [
                 {"task_id": t.task_id, "title": t.title,
                  "body_excerpt": (t.body[:500] + "…") if len(t.body) > 500 else t.body,
-                 "labels": t.labels, "depends_on": t.depends_on}
+                 "body": t.body, "labels": t.labels, "depends_on": t.depends_on,
+                 "merged_commits": merged.by_task[t.task_id]}
                 for t in tasks
             ]
-            _emit({"repo": getattr(source, "repo", None), "label": args.label,
-                   "count": len(candidates), "candidates": candidates})
+            _emit({"repo": repo, "label": args.label, "count": len(candidates),
+                   "merged_commits_ref": merged.ref, "merged_commits_note": merged.note,
+                   "candidates": candidates})
             return 0
         try:
             plan = load_plan(args.file)

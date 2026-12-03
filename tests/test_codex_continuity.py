@@ -285,6 +285,10 @@ def test_invalid_then_valid_retries_once_resuming_the_session(monkeypatch) -> No
     assert calls[1][:4] == ["codex", "exec", "resume", "th-1"]
     corrective = calls[1][-1]  # the trailing prompt arg
     assert "'ok' is a required property" in corrective
+    # #625: codex has no result tool; --output-schema shapes its final message, so it is still
+    # asked for plain JSON.
+    assert "ONLY a single corrected JSON object" in corrective
+    assert "StructuredOutput" not in corrective
 
 
 def test_persistent_invalid_fails_after_max_retries_with_errors_in_output(monkeypatch) -> None:

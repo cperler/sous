@@ -86,7 +86,14 @@ def test_pr_facts_bound_lists_and_keep_unknowns_unknown() -> None:
 
 def test_cost_rollup_counts_unmetered_calls() -> None:
     rows = [{"cost_usd": 1.0, "metered": True}, {"cost_usd": 0.0, "metered": False}]
-    assert cost_rollup(rows) == {"usd": 1.0, "invocations": 2, "unmetered_calls": 1}
+    assert cost_rollup(rows) == {"usd": 1.0, "invocations": 2, "unmetered_calls": 1,
+                                 "estimated_calls": 0}
+
+
+def test_cost_rollup_counts_estimated_calls_inside_the_total() -> None:
+    rows = [{"cost_usd": 1.0, "metered": True}, {"cost_usd": 2.5, "metered": "estimated"}]
+    assert cost_rollup(rows) == {"usd": 3.5, "invocations": 2, "unmetered_calls": 0,
+                                 "estimated_calls": 1}
 
 
 def test_run_counts_and_duration() -> None:

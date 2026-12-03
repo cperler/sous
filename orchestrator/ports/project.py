@@ -61,7 +61,9 @@ class TaskSource(Protocol):
     #       model's input for auto-analysis over an already-filed batch. Should pre-populate
     #       each TaskSpec's ``depends_on`` from whatever edge encoding the source carries
     #       (GitHubIssuesSource reads ``Depends-on: #N`` lines the spec front door wrote), so
-    #       edges already recorded aren't re-derived. The shared GitHubIssuesSource implements it.
+    #       edges already recorded aren't re-derived. ``body`` should be the text ``resolve``
+    #       would give the task, comments included (#641), so the planner and the task read the
+    #       same thing. The shared GitHubIssuesSource implements it.
     #   describe_issue(ref) -> {"ref", "state", "body", "pr"}
     #       Look up a filed issue's state (open/closed) and any discoverable PR url for the
     #       spec-conformance gate (#18 bullet 2 — ``spec_conformance.conformance_report``).
@@ -166,8 +168,9 @@ class TaskSource(Protocol):
     #         task_id, title, issue_number, pr_url, pr_number, task_state, attempt,
     #         review_cycles, review_approved, run_dir (pointer to the retained runs/<run>/),
     #         stages ([{stage, status, attempt, model, error}] for every stage that RAN),
-    #         cost ({usd, invocations, unmetered_calls} — the unmetered count travels WITH
-    #         the figure per #319, so a sink never renders a confident $0 for unknown usage).
+    #         cost ({usd, invocations, unmetered_calls, estimated_calls} — the counts travel
+    #         WITH the figure (#319, #616), so a sink never renders a confident $0 for unknown
+    #         usage, nor an estimate as a measurement).
     #       ``task_blocked`` carries the same enrichment block PLUS what a human needs to
     #       release the park without opening a terminal (#409): ``stage`` (where it
     #       stopped), ``hold_before`` (the checkpoint stage, when the park is a hold),
@@ -188,8 +191,8 @@ class TaskSource(Protocol):
     #       #524 widened the shared block every per-task kind carries: ``issue_url``,
     #       ``labels`` and ``issue_excerpt``/``issue_acceptance`` (bounded, from the task
     #       doc's snapshot — no tracker call), ``review`` ({approved, cycles, blocking,
-    #       non_blocking, *_omitted}), and per-stage effort/lane/tokens/cost_usd/metered/
-    #       duration_s on each ``stages`` entry. ``task_completed`` additionally carries a
+    #       non_blocking, *_omitted}), and per-stage effort/lane/tokens/cost_usd/metered
+    #       (true, false or "estimated")/duration_s on each ``stages`` entry. ``task_completed`` additionally carries a
     #       bounded ``pr`` block ({title, state, draft, additions, deletions, changed_files,
     #       files, commits, review_decision, checks, …}) built from the ``describe_pr`` read
     #       the completion path already makes for #378; the failure and park paths stay

@@ -267,6 +267,16 @@ def _optimize_output(**kw) -> dict:
     }
 
 
+def _record_no_claim(eng: Engine, work) -> None:
+    """Record a stage that is not under test. These fixtures make no IMPLEMENT commit, so its
+    output must not claim files (#590)."""
+    out = (
+        {"files_changed": [], "summary": "done", "committed": True}
+        if work.stage is Stage.IMPLEMENT else None
+    )
+    eng.record("r1", make_result(work, structured_output=out))
+
+
 def _to_optimize(eng: Engine, *, worktree: str, base_sha: str):
     """Drive the pipeline until the next dispatch is OPTIMIZE, with the context the gate reads."""
     eng.create_run("r1", ExecutionLane.FULL)
@@ -276,7 +286,7 @@ def _to_optimize(eng: Engine, *, worktree: str, base_sha: str):
     eng.record("r1", make_result(eng.next_work("r1", "t1"), structured_output=intake))
     while (work := eng.next_work("r1", "t1")).stage is not Stage.OPTIMIZE:
         # No stage before OPTIMIZE checkpoints in this fake, so base_sha stays the anchor.
-        eng.record("r1", make_result(work))
+        _record_no_claim(eng, work)
     return work
 
 
@@ -477,7 +487,7 @@ def test_a_benchmark_already_red_at_the_anchor_keeps_the_pass_unverified(
 def _reject_back_to_optimize(eng: Engine):
     """Walk the rest of the pipeline to a REVIEW rejection, then the fix cycle to OPTIMIZE."""
     while (work := eng.next_work("r1", "t1")).stage is not Stage.REVIEW:
-        eng.record("r1", make_result(work))
+        _record_no_claim(eng, work)
     eng.record(
         "r1",
         make_result(work, structured_output={
@@ -486,7 +496,7 @@ def _reject_back_to_optimize(eng: Engine):
         }),
     )
     while (work := eng.next_work("r1", "t1")).stage is not Stage.OPTIMIZE:
-        eng.record("r1", make_result(work))
+        _record_no_claim(eng, work)
     return work
 
 
@@ -564,7 +574,7 @@ def test_a_model_cannot_author_the_revert_note(tmp_path, worktree) -> None:
     wt, base = worktree
     eng = _engine(tmp_path, BenchmarkingProject())
     work = _to_optimize(eng, worktree=str(wt), base_sha=base)
-    sha = _commit(wt, "Optimize the loop", name="bench.json", body=json.dumps({"hot": 100.0}))
+    sha = _commit(wt, "Optimize the loop", name="bench.json", body=json.dumps({"hot": 99.0}))
 
     eng.record(
         "r1",
@@ -588,7 +598,7 @@ def test_a_later_pass_that_keeps_its_commit_clears_the_old_note(tmp_path, worktr
     work = _reject_back_to_optimize(eng)
     assert "optimize_reverted" in work.prompt  # true until a later pass moves past it
 
-    sha, _ = _record_optimize(eng, work, wt, after={"hot": 100.0})
+    sha, _ = _record_optimize(eng, work, wt, after={"hot": 99.0})
 
     assert _head(wt) == sha
     assert "optimize_reverted" not in eng.store.load_task("r1", "t1").context
@@ -602,7 +612,8 @@ def test_a_later_no_op_pass_clears_the_old_note(tmp_path, worktree) -> None:
     _record_optimize(eng, work, wt, after={"hot": 130.0})
 
     work = _reject_back_to_optimize(eng)
-    eng.record("r1", make_result(work, structured_output=_optimize_output(impact="none")))
+    eng.record("r1", make_result(work, structured_output=_optimize_output(
+        impact="none", files_changed=[], committed=False)))
 
     assert _gate_events(eng)[-1]["type"] == "optimize_benchmark_skipped"
     assert "optimize_reverted" not in eng.store.load_task("r1", "t1").context

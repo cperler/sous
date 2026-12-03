@@ -137,6 +137,13 @@ def bind_stop(stop: threading.Event) -> None:
     _thread.stop = stop
 
 
+def driver_stopping() -> bool:
+    """Whether this dispatch thread's driver is shutting down. Commands that end from then on
+    may have been killed by the shutdown (#601), so their output is not a result to keep."""
+    stop: threading.Event | None = getattr(_thread, "stop", None)
+    return stop is not None and stop.is_set()
+
+
 # --- the slot -----------------------------------------------------------------------------
 
 

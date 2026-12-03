@@ -33,6 +33,7 @@ from .enums import (
     StageStatus,
     TaskState,
 )
+from .work import Metered
 
 
 class _StatusModel(BaseModel):
@@ -119,8 +120,9 @@ class StageRecord(_StatusModel):
     # row in apply_result so the renderers (_cost_cell, render_progress' cost-to-date,
     # render_completion_note) can say ``unmetered`` instead. Additive field defaulting to
     # True: pre-#319 task docs load as metered — the same reading they already got — so no
-    # SCHEMA_VERSION bump is needed.
-    metered: bool = True
+    # SCHEMA_VERSION bump is needed. "estimated" (#616) is a floor priced from the stream of a
+    # call that died before its final usage report (see ``schemas.work.Metered``).
+    metered: Metered = True
     input_tokens: int | None = None
     output_tokens: int | None = None
     error: str | None = None
@@ -155,6 +157,42 @@ class ReviewFixup(_StatusModel):
     fingerprint: str
     applied: bool = False
     source: Literal["improvement", "finding"] = "improvement"
+
+
+class Learning(_StatusModel):
+    """One entry of ``Task.learnings``, with where it came from (#666).
+
+    The origin is what lets a prompt leave out an entry that is no longer true, instead of
+    replaying it into every later stage. ``kind`` decides which stages see the entry and which
+    stage's success retires it; the rules live in ``state_machine.render_learnings`` and
+    ``state_machine.resolve_learnings``. Retiring only sets ``resolved``: entries are never
+    removed and ``text`` is never rewritten, because the KB harvest and the retrospective read
+    the full list.
+
+    * ``failed_attempt``: ``stage``/``attempt`` failed (or was re-queued).
+    * ``review_rejection`` / ``review_fixup``: ``stage`` is REVIEW, ``attempt`` is that review's
+      attempt and ``review_cycle`` the fix cycle it opened (attempts restart at 0 each cycle).
+      ``applied_sha`` is the commit of the IMPLEMENT that answered it.
+    * ``base_conflict``: the sync before DELIVER hit conflicts that IMPLEMENT must resolve.
+    * ``None``: no recorded origin. A bare string, as every task doc held before #666, loads
+      this way and renders in every stage as it always did.
+    """
+
+    text: str
+    kind: Literal["failed_attempt", "review_rejection", "review_fixup", "base_conflict"] | None = (
+        None
+    )
+    stage: Stage | None = None
+    attempt: int | None = None
+    review_cycle: int | None = None
+    applied_sha: str | None = None
+    resolved: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_text(cls, data: object) -> object:
+        """Load a pre-#666 plain-string entry as text with no origin."""
+        return {"text": data} if isinstance(data, str) else data
 
 
 class CarriedReviewFiling(_StatusModel):
@@ -361,7 +399,11 @@ class Task(_StatusModel):
     stages: dict[Stage, StageRecord] = Field(default_factory=_new_stage_map)
     resume_cursor: ResumeCursor | None = None
     error_signatures: list[str] = Field(default_factory=list)
-    learnings: list[str] = Field(default_factory=list)  # appended per failed attempt
+    # What failed attempts and reviews taught this task, oldest first, each entry with its origin
+    # (#666). Append-only: a resolved entry stays here and is only left out of prompts. Additive:
+    # older task docs hold plain strings, which load as entries with no origin, so no
+    # SCHEMA_VERSION bump is needed.
+    learnings: list[Learning] = Field(default_factory=list)
     # Count of review-driven rework cycles taken (review gate): each blocking rejection or
     # improvement fixup that re-opens implement→…→review increments this; at the engine's
     # max_review_cycles the task parks BLOCKED_ON_HUMAN instead of looping forever.
@@ -508,6 +550,11 @@ class Task(_StatusModel):
     @property
     def is_terminal(self) -> bool:
         return self.state in TERMINAL_TASK_STATES
+
+    @property
+    def learning_texts(self) -> list[str]:
+        """Every learning's text, resolved ones included: the audit and KB-harvest view."""
+        return [entry.text for entry in self.learnings]
 
 
 class TaskRef(_StatusModel):

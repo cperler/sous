@@ -465,7 +465,7 @@ owns the run for its whole duration.
 
 **(c) Detached** — fork + `os.setsid()`, escaping the reaper with `PPID 1`. Right for long
 unattended batches. Trade: no exit notification, so liveness must be polled and killing is
-manual.
+manual: `kill <pid>` from the `driver.jsonl` start record, which also ends the stages it started.
 
 > **Hard checkpoint.** A live run against a repo other than this one writes to that repo and
 > opens PRs there. **The human picks the specific issues and approves before any write or
@@ -590,12 +590,14 @@ rule as phase 2.
 ```
 
 A run files issues as it goes — non-blocking review findings, improvement ideas from the
-evidence-out seam, and cut-scope issues a task filed for things it consciously chose not to
-do (matched by their `Source:` line). That auto-filing has no human gate by design, so
+evidence-out seam, cut-scope issues a task filed for things it consciously chose not to
+do (matched by their `Source:` line), and the one `bug` a red integration gate files for the
+whole run. That auto-filing has no human gate by design, so
 without triage the tracker fills with machine-generated noise.
 
 This is that gate. Walk them **one at a time**, each explained from its source finding and
-the code it points at, and decide: keep / close / promote / edit. Re-runnable later.
+the code it points at, and decide: keep / close / already-resolved / promote / fix-now /
+edit. Re-runnable later.
 
 ### Learn from the run
 
