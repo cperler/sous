@@ -9,7 +9,9 @@ are scripts, not model calls. This runner serves the whole
     work a REUSED worktree inherited from a previous, dead run (#385 — report-only),
     best-effort install, tag the baseline, actually run the unit tests to capture the
     baseline — shared across the run's tasks that start from the same tree (#553,
-    ``baseline_cache``) (``intake``).
+    ``baseline_cache``) (``intake``). A branch REUSED with commits from an earlier attempt is
+    measured from where it left trunk, not from its own tip (#643): ``base_sha`` and both
+    baselines come from a scratch checkout of that point.
     Ports ``run_setup_stage`` from the reference bash system.
   - TEST    → ``deterministic_test.DeterministicTestRunner`` (#33): run the project's test
     commands, classify failures, split inherited baseline red from caused (``test``).
@@ -36,7 +38,10 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from orchestrator.policy_gate import fingerprints
@@ -157,12 +162,86 @@ def _inherited_changes(worktree: Path) -> tuple[dict[str, object],
     return fields, (notice,)
 
 
+# --- #643: commits a REUSED branch already carries ----------------------------------------
+_MAX_CARRIED_COMMITS = 20  # commits listed in the notice (the count stays true)
+_MAX_COMMIT_LINE = 160
+
+
+@dataclass(frozen=True)
+class _CarriedWork:
+    """A task branch that does not start at trunk: it holds commits from an earlier attempt.
+
+    ``commits`` are ``"<sha> <subject>"`` lines, newest first. ``fork_point`` is where the
+    branch left trunk, or ``""`` when git could not say; ``problem`` then gives the reason.
+    ``commits`` is None when the commits themselves could not be read, so whether the branch
+    is fresh is unknown."""
+
+    branch: str
+    head: str
+    fork_point: str
+    commits: tuple[str, ...] | None
+    problem: str = ""
+
+    def notice(self, base_sha: str, problem: str = "") -> dict[str, object]:
+        """The engine's event for this branch, measured from ``base_sha``."""
+        problem = problem or self.problem
+        common: dict[str, object] = {
+            "branch": self.branch, "base_sha": base_sha, "head": self.head,
+        }
+        if self.commits is None:
+            return {"notice": "setup_base_unreadable", **common,
+                    "detail": f"could not tell whether {self.branch} carries earlier commits: "
+                              f"{problem}; no base_sha or baseline was recorded"}
+        count = len(self.commits)
+        listed = list(self.commits[:_MAX_CARRIED_COMMITS])
+        if count > _MAX_CARRIED_COMMITS:
+            listed.append(f"… ({count - _MAX_CARRIED_COMMITS} more)")
+        detail = (
+            f"{self.branch} already carried {count} commit(s) from an earlier attempt; the "
+            f"task is measured from {base_sha[:12] or 'an unknown base'}, below them"
+        )
+        return {"notice": "setup_reused_branch", **common, "count": count, "commits": listed,
+                "detail": f"{detail} ({problem})" if problem else detail}
+
+
+@dataclass
+class _BaseMeasurement:
+    """What setup recorded about the code a task starts from."""
+
+    base_sha: str
+    baseline: dict
+    lint_fields: dict[str, object]
+    notices: tuple[dict[str, object], ...] = ()
+    problem: str = ""
+
+
+def _git_read(cwd: Path, *args: str) -> tuple[str | None, str]:
+    """``(stdout, "")`` of a read-only git command, or ``(None, reason)``. Never raises."""
+    try:
+        proc = _git(str(cwd), *args)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git {args[0]}: {type(exc).__name__}"
+    if proc.returncode != 0:
+        return None, f"git {args[0]} rc={proc.returncode}: {proc.stderr.strip()[:120]}"
+    return proc.stdout.strip(), ""
+
+
 def _baseline_provenance(baseline: dict) -> dict[str, object]:
     """#553: the structured reuse fields for the intake output — empty for a fresh run, so
     only a SHARED baseline carries ``baseline_reused_from``/``baseline_tree``."""
     if "reused_from" not in baseline:
         return {}
     return {"baseline_reused_from": baseline["reused_from"], "baseline_tree": baseline["tree"]}
+
+
+def _lint_not_captured(leg: str, reason: str) -> dict[str, object]:
+    """#591: the notice for a lint leg whose findings at base are unknown."""
+    return {
+        "notice": "lint_baseline_not_captured",
+        "leg": leg,
+        "detail": f"{leg} baseline not captured ({reason}); its findings "
+                  "will block at REVIEW even if they were already at base",
+    }
 
 
 class _SetupError(Exception):
@@ -330,6 +409,9 @@ class DeterministicSetupRunner:
         # (a setup FAILURE) rather than passing a half-composed tree.
         composed_deps = self._compose_dep_branches(worktree, work)
 
+        # #643: does this branch already hold the task's own commits from an earlier attempt?
+        carried = self._carried_work(repo_root, worktree, branch, composed_deps)
+
         # Best-effort dependency install (never fatal — a later stage's `uv run`/`npm`
         # re-syncs; a broken install shouldn't block worktree readiness). #63: skip it
         # when this worktree already holds a successful install of the same lockfiles.
@@ -340,17 +422,12 @@ class DeterministicSetupRunner:
             install_note, install_meta, origin_notices = self._install_and_verify(
                 worktree, fresh_provisioning=created
             )
-        except _SetupError as exc:  # the dirty-tree warning is most wanted on a FAILED intake
-            exc.notices = inherited_notices + exc.notices
+        except _SetupError as exc:  # these warnings are most wanted on a FAILED intake
+            reused = (carried.notice(carried.fork_point),) if carried else ()
+            exc.notices = inherited_notices + reused + exc.notices
             raise
-        notices = inherited_notices + origin_notices
 
         checkpoint = _tag_head(str(worktree), work.checkpoint_tag) if work.checkpoint_tag else None
-        # #216: capture base_sha AFTER the dep merges so the TEST stage's base_sha..worktree
-        # diff isolates the dependent's OWN change, not the composed dependency code.
-        head = _git(str(worktree), "rev-parse", "HEAD")
-        base_full = head.stdout.strip() if head.returncode == 0 else ""
-        base_sha = base_full[:12] if base_full else "?"
 
         # ACTUALLY capture the test baseline (ADR-035 parity): run the project's unit
         # tests at base and record the pre-existing failures, so the TEST stage can
@@ -360,23 +437,43 @@ class DeterministicSetupRunner:
         # #5: capture the baseline with the task's port block exported, so a suite that boots
         # a server binds this task's ports even at the intake baseline run.
         port_env = port_env_for(self._project, *ports) if ports else None
-        baseline = self._capture_baseline(worktree, port_env, task_id=work.task_id)
-        lint_fields, lint_notices = self._capture_lint_baseline(
-            worktree, inherited, task_id=work.task_id
-        )
-        notices += lint_notices
+        if carried is None:
+            # #216: base_sha is read AFTER the dep merges so the TEST stage's
+            # base_sha..worktree diff isolates the dependent's OWN change, not the composed
+            # dependency code. Nothing else is on the branch, so the worktree IS the base.
+            head = _git(str(worktree), "rev-parse", "HEAD")
+            baseline = self._capture_baseline(worktree, port_env, task_id=work.task_id)
+            lint_fields, lint_notices = self._capture_lint_baseline(
+                worktree, inherited, task_id=work.task_id
+            )
+            measured = _BaseMeasurement(
+                head.stdout.strip() if head.returncode == 0 else "",
+                baseline, lint_fields, lint_notices,
+            )
+            reused_notices: tuple[dict[str, object], ...] = ()
+            origin_note = "isolated worktree"
+        else:
+            measured = self._measure_below_carried(repo_root, work, carried, port_env)
+            reused_notices = (carried.notice(measured.base_sha, measured.problem),)
+            origin_note = (
+                "reused branch" if carried.commits is None
+                else f"reused branch carrying {len(carried.commits)} earlier commit(s)"
+            )
+        baseline = measured.baseline
+        notices = inherited_notices + reused_notices + origin_notices + measured.notices
         dep_note = (
             f"; composed deps: {', '.join(composed_deps)}" if composed_deps else ""
         )
         out = {
             "branch": branch,
             "worktree": str(worktree),
-            # The fork point: worktree HEAD after branch creation AND any #216 dep-branch
-            # merges, before any implement work. The deterministic TEST runner diffs
-            # base_sha..worktree to classify the change (#41 docs-only detection) and to
-            # isolate the dependent's OWN diff from composed dep code. Empty when HEAD is
-            # unreadable.
-            "base_sha": base_full,
+            # The fork point: trunk plus any #216 dep-branch merges, before any of the task's
+            # own work. On a fresh branch that is the worktree HEAD; on a reused one it is
+            # below the commits the branch already carried (#643). The deterministic TEST
+            # runner diffs base_sha..worktree to classify the change (#41 docs-only
+            # detection) and to isolate the dependent's OWN diff from composed dep code.
+            # Empty when it could not be read.
+            "base_sha": measured.base_sha,
             "baseline_captured": baseline["captured"],
             "baseline_failures": baseline["failures"],
             # #607: failed at base but passed on one re-run — unreliable, not known-broken.
@@ -384,16 +481,131 @@ class DeterministicSetupRunner:
             # #216: the dep branches actually merged into this worktree (audit trail).
             "composed_deps": composed_deps,
             "baseline": (
-                f"isolated worktree off {base_sha}{dep_note}; install: {install_note}; "
+                f"{origin_note} off {measured.base_sha[:12] or '?'}{dep_note}; "
+                f"install: {install_note}; "
                 f"tests: {baseline['note']}"
             ),
             **_baseline_provenance(baseline),  # #553: set only when the result was reused
-            **lint_fields,  # #591: what lint/typecheck already report at base
+            **measured.lint_fields,  # #591: what lint/typecheck already report at base
             **install_meta,  # #63: install_skipped / install_reason / install_lockfiles
             # #385: what the worktree already held before this run touched it.
             **inherited,
         }
         return out, checkpoint, notices
+
+    def _carried_work(
+        self, repo_root: Path, worktree: Path, branch: str, composed_deps: list[str]
+    ) -> _CarriedWork | None:
+        """The commits ``branch`` already holds beyond trunk and its dependencies (#643), or
+        None for a branch that holds none (fresh, or a retry that never committed).
+
+        Decided by commits, not by whether the worktree was just created: attaching a new
+        worktree to an existing branch is a reuse too. Merge commits are ignored, because a
+        dependency merge is setup's own. Trunk is resolved in ``repo_root``, since the default
+        ``HEAD`` means the task branch inside the worktree, and only now that the worktree
+        exists, so trunk advancing during setup cannot make a fresh branch look reused."""
+        head, _ = _git_read(worktree, "rev-parse", "HEAD")
+        trunk, why = _git_read(
+            repo_root, "rev-parse", "--verify", f"{self._base_ref}^{{commit}}"
+        )
+        if trunk is None:
+            return _CarriedWork(branch, head or "", "", None, why)
+        log, why = _git_read(
+            worktree, "log", "--no-merges", "--format=%H %s", "HEAD",
+            "--not", trunk, *composed_deps, "--",
+        )
+        if log is None:
+            return _CarriedWork(branch, head or "", "", None, why)
+        commits = tuple(line[:_MAX_COMMIT_LINE] for line in log.splitlines() if line.strip())
+        if not commits:
+            return None
+        fork_point, why = _git_read(worktree, "merge-base", trunk, "HEAD")
+        return _CarriedWork(branch, head or "", fork_point or "", commits, why)
+
+    def _measure_below_carried(
+        self,
+        repo_root: Path,
+        work: WorkItem,
+        carried: _CarriedWork,
+        port_env: dict[str, str] | None,
+    ) -> _BaseMeasurement:
+        """``base_sha`` and both baselines for a reused branch, taken in a scratch checkout
+        of its fork point so the task's own earlier commits are not part of the base (#643).
+
+        The task's dependencies are merged into the scratch checkout as well, and its HEAD is
+        the base: the fork point alone is below the dependency code, which would put that code
+        back into ``base_sha..HEAD`` (#216). That merge commit stays readable after the
+        checkout is gone, because worktrees share one object store and git keeps unreachable
+        objects for two weeks.
+
+        Never fails intake and never measures the carried code instead: when the scratch
+        checkout cannot be used, the baselines are recorded as not captured, with the reason."""
+        if not carried.fork_point:
+            return self._unmeasured("", f"fork point unreadable: {carried.problem}")
+        base_sha = carried.fork_point
+        problem = ""
+        notices: tuple[dict[str, object], ...] = ()
+        with tempfile.TemporaryDirectory(
+            prefix="sous-intake-base-", ignore_cleanup_errors=True
+        ) as temp_root:
+            # Resolved: macOS temp paths are symlinks, and origin probes and lint output
+            # report the real path.
+            scratch = Path(temp_root).resolve() / "worktree"
+            try:
+                add = _git(
+                    str(repo_root), "worktree", "add", "--detach", str(scratch), base_sha
+                )
+                if add.returncode != 0:
+                    raise _SetupError(f"git worktree add failed: {add.stderr.strip()[:200]}")
+                try:
+                    self._compose_dep_branches(scratch, work)
+                except _SetupError as exc:
+                    # The task branch may hold a resolution made by hand. An earlier dep may
+                    # already be merged here, so go back to the fork point itself.
+                    problem = f"dependencies not included in the base: {exc}"
+                    reset = _git(str(scratch), "reset", "--hard", base_sha)
+                    if reset.returncode != 0:
+                        raise _SetupError(
+                            f"git reset failed: {reset.stderr.strip()[:200]}"
+                        ) from exc
+                else:
+                    composed, why = _git_read(scratch, "rev-parse", "HEAD")
+                    if composed is None:
+                        raise _SetupError(why)
+                    base_sha = composed
+                inherited, _ = _inherited_changes(scratch)
+                install_note, _, notices = self._install_and_verify(
+                    scratch, fresh_provisioning=True
+                )
+                if install_note.startswith(("rc=", "error")):
+                    raise _SetupError(f"install failed ({install_note})")
+                baseline = self._capture_baseline(scratch, port_env, task_id=work.task_id)
+                lint_fields, lint_notices = self._capture_lint_baseline(
+                    scratch, inherited, task_id=work.task_id
+                )
+            except Exception as exc:  # noqa: BLE001 - a missing baseline must not fail setup
+                reason = f"scratch checkout of the base unusable: {exc}"
+                missed = self._unmeasured(
+                    base_sha, f"{problem}; {reason}" if problem else reason
+                )
+                missed.notices = notices + getattr(exc, "notices", ()) + missed.notices
+                return missed
+            finally:
+                for args in (("remove", "--force", str(scratch)), ("prune",)):
+                    with suppress(OSError, subprocess.SubprocessError):
+                        _git(str(repo_root), "worktree", *args)
+        return _BaseMeasurement(base_sha, baseline, lint_fields, notices + lint_notices, problem)
+
+    def _unmeasured(self, base_sha: str, reason: str) -> _BaseMeasurement:
+        """A base whose baselines could not be captured: empty, and saying why."""
+        return _BaseMeasurement(
+            base_sha,
+            {"captured": False, "failures": [], "flaky": [],
+             "note": f"baseline not captured ({reason})"},
+            {"baseline_lint": [], "baseline_lint_note": f"not captured: {reason}"},
+            tuple(_lint_not_captured(leg, reason) for leg, _ in self._lint_legs()),
+            reason,
+        )
 
     def _install_and_verify(
         self, worktree: Path, *, fresh_provisioning: bool = False
@@ -650,30 +862,31 @@ class DeterministicSetupRunner:
         entries: list[str] = []
         notes: list[str] = []
         notices: list[dict[str, object]] = []
+        for leg, argv in self._lint_legs():
+            result = self._lint_leg_baseline(worktree, argv, task_id)
+            notes.append(f"{leg}: {result['note']}")
+            if result["captured"]:
+                entries.extend(result["failures"])
+            else:
+                notices.append(_lint_not_captured(leg, result["note"]))
+        fields: dict[str, object] = {
+            "baseline_lint": entries,
+            "baseline_lint_note": "; ".join(notes) or "n/a (no lint or typecheck command)",
+        }
+        return fields, tuple(notices)
+
+    def _lint_legs(self) -> list[tuple[str, list[str]]]:
+        """The ``(leg, argv)`` pairs the project declares, without the no-op sentinel."""
+        legs: list[tuple[str, list[str]]] = []
         for leg, method in _LINT_BASELINE_LEGS:
             getter = getattr(self._project, method, None)
             try:
                 argv = getter() if callable(getter) else None
             except Exception:  # noqa: BLE001 - a project command surface must never fail setup
                 argv = None
-            if not argv or argv == ["true"]:  # undeclared, or the no-op sentinel
-                continue
-            result = self._lint_leg_baseline(worktree, argv, task_id)
-            notes.append(f"{leg}: {result['note']}")
-            if result["captured"]:
-                entries.extend(result["failures"])
-            else:
-                notices.append({
-                    "notice": "lint_baseline_not_captured",
-                    "leg": leg,
-                    "detail": f"{leg} baseline not captured ({result['note']}); its findings "
-                              "will block at REVIEW even if they were already at base",
-                })
-        fields: dict[str, object] = {
-            "baseline_lint": entries,
-            "baseline_lint_note": "; ".join(notes) or "n/a (no lint or typecheck command)",
-        }
-        return fields, tuple(notices)
+            if argv and argv != ["true"]:
+                legs.append((leg, argv))
+        return legs
 
     def _lint_leg_baseline(self, worktree: Path, argv: list[str], task_id: str) -> dict:
         """One leg's result, shared across same-tree tasks the way the test baseline is (#553):
