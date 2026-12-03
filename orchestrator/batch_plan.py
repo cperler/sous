@@ -11,28 +11,39 @@ proposed plan, validates the dependency DAG (dups, unknown refs, self-edges, cyc
 topologically orders it, and applies it to a run by calling ``Engine.add_task`` per entry.
 
 Pure and project-agnostic: it calls no model. The DAG checks REUSE ``spec_intake`` (cycle
-detection, topological order) rather than forking a second graph validator — the only new
-rule is that an edge may also point at an already-terminal *known* issue id (a real issue
-outside this plan), which imposes no scheduling constraint and so is dropped from the graph
-handed to ``add_task`` (the engine's ``Dag`` requires every edge to resolve to a task in the
-run — an external already-done dependency would otherwise break dispatch).
+detection, topological order) rather than forking a second graph validator. The new rules
+are about where an edge may point (``resolve_edges``, #678):
+
+* a task in the plan, or one already in the target run: a real edge, kept;
+* a CLOSED issue outside both: no scheduling constraint, so it is left out of the graph
+  (the engine's ``Dag`` requires every edge to resolve to a task in the run) and reported;
+* anything else: an error naming the id, unless the caller opts into dropping it.
 """
 
 from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from jsonschema import Draft202012Validator
 
 from . import spec_intake
-from .errors import OrchestratorError
+from .errors import OrchestratorError, StatusNotFoundError
 from .model_table import provider_for_model, resolve_model_alias
-from .schemas.enums import ExecutionLane, Provider, Stage, resolve_effort
+from .schemas.enums import (
+    TERMINAL_TASK_STATES,
+    ExecutionLane,
+    Provider,
+    Stage,
+    TaskState,
+    resolve_effort,
+)
+from .schemas.status import Run
+from .spec_conformance import _describe as describe_issue_state
 
 _SCHEMA_PATH = Path(__file__).parent / "schemas" / "batch_plan.json"
 
@@ -125,8 +136,8 @@ def validate_plan(plan: dict, known_ids: Iterable[str] | None = None) -> None:
     ``_validate_pins``).
 
     ``known_ids`` is the set of real, existing task ids an edge may reference outside the
-    plan (typically the open-issue ids the ``candidates`` fetch returned, which include
-    already-terminal ones). Pass ``None`` to skip external-ref verification entirely — an
+    plan (open or closed). It says nothing about whether such an edge can be honored: that
+    depends on the target run, and ``check_against_run`` decides it. Pass ``None`` to skip external-ref verification entirely — an
     offline ``validate`` with no task source can only vouch for a self-contained plan, so
     it permits (unverified) external edges while still enforcing every internal check.
 
@@ -178,6 +189,123 @@ def topological_order(plan: dict) -> list[str]:
     return spec_intake.topological_order(_internal_spec(plan, plan_ids))
 
 
+class ResolvedEdges(NamedTuple):
+    """Where each plan edge went, as ``{task_id: [dependency ids]}`` (#678).
+
+    ``kept`` has an entry for every plan task; the other two only for tasks they affect."""
+
+    kept: dict[str, list[str]]
+    terminal: dict[str, list[str]]
+    dropped: dict[str, list[str]]
+
+
+def external_ids(plan: dict, inside: Iterable[str] = ()) -> list[str]:
+    """Edge targets that are neither plan tasks nor in ``inside``, once each, in plan order."""
+    known = {t["task_id"] for t in plan["tasks"]} | set(inside)
+    return list(dict.fromkeys(
+        d for t in plan["tasks"] for d in t.get("depends_on", []) if d not in known
+    ))
+
+
+def resolve_edges(
+    plan: dict,
+    run: Run,
+    external_states: Mapping[str, str],
+    *,
+    drop_external_deps: bool = False,
+) -> ResolvedEdges:
+    """Sort every plan edge against the plan AND ``run``, then check the combined graph.
+
+    ``external_states`` maps an id outside both to ``open``/``closed``/``unknown``. Only a
+    closed one is free of a scheduling constraint; any other raises ``BatchPlanError`` unless
+    ``drop_external_deps``. An edge to an in-run task that ended without completing always
+    raises: its failure cascade has already run, so the new task could never start. An edge
+    to a COMPLETED in-run task is kept, because INTAKE composes that task's branch. Every
+    problem is reported at once. Pure."""
+    plan_ids = {t["task_id"] for t in plan["tasks"]}
+    run_states = {ref.task_id: ref.state for ref in run.task_refs}
+    kept: dict[str, list[str]] = {}
+    terminal: dict[str, list[str]] = {}
+    dropped: dict[str, list[str]] = {}
+    dead: list[str] = []
+    unresolved: list[str] = []
+    for t in plan["tasks"]:
+        tid = t["task_id"]
+        kept[tid] = []
+        for dep in t.get("depends_on", []):
+            if dep in plan_ids:
+                kept[tid].append(dep)
+            elif dep in run_states:
+                state = run_states[dep]
+                if state in TERMINAL_TASK_STATES and state is not TaskState.COMPLETED:
+                    dead.append(
+                        f"task {tid!r} depends on {dep!r}, which already ended "
+                        f"{state.value} in run {run.run_id!r}, so {tid!r} could never start"
+                    )
+                kept[tid].append(dep)
+            elif external_states.get(dep) == "closed":
+                terminal.setdefault(tid, []).append(dep)
+            elif drop_external_deps:
+                dropped.setdefault(tid, []).append(dep)
+            else:
+                why = (
+                    "is still open" if external_states.get(dep) == "open"
+                    else "could not be confirmed closed"
+                )
+                unresolved.append(
+                    f"task {tid!r} depends on {dep!r}, which is in neither the plan nor run "
+                    f"{run.run_id!r} and {why}"
+                )
+    if dead or unresolved:
+        hint = (
+            "\nadd the missing task to the plan, or pass --drop-external-deps to add the "
+            "dependent without that edge" if unresolved else ""
+        )
+        raise BatchPlanError("; ".join([*dead, *unresolved]) + hint)
+
+    # The run's own edges to an id nobody has registered are not this plan's to report, so
+    # they are filtered; every edge this plan adds is in the combined graph.
+    graph = {**run.dependency_graph, **kept}
+    combined = {
+        "tasks": [
+            {"id": tid, "depends_on": [d for d in deps if d in graph or tid in plan_ids]}
+            for tid, deps in graph.items()
+        ]
+    }
+    try:
+        spec_intake.validate_dag(combined)
+    except spec_intake.SpecError as exc:
+        raise BatchPlanError(f"with the tasks already in run {run.run_id!r}: {exc}") from exc
+    return ResolvedEdges(kept, terminal, dropped)
+
+
+def check_against_run(
+    engine: Any, run_id: str, plan: dict, *, drop_external_deps: bool = False
+) -> ResolvedEdges:
+    """Everything ``apply_plan`` checks before it adds a task, without writing anything, so
+    ``batch-plan validate --run`` and ``apply`` cannot disagree. Raises ``BatchPlanError``.
+
+    The task source is asked only about ids in neither the plan nor the run."""
+    validate_plan(plan)
+    try:
+        run = engine.store.load_run(run_id)
+    except StatusNotFoundError as exc:
+        raise BatchPlanError(f"run {run_id!r} does not exist (init-run first): {exc}") from exc
+    registered = engine.registered_task_ids(run_id)
+    already = [t["task_id"] for t in plan["tasks"] if t["task_id"] in registered]
+    if already:
+        raise BatchPlanError(
+            f"already in run {run_id!r}: {', '.join(already)}; remove them from the plan "
+            "(`add-dependency` adds an edge to a task that has not started)"
+        )
+    source = engine.project.task_source
+    states = {
+        ref: describe_issue_state(source, ref)["state"]
+        for ref in external_ids(plan, [r.task_id for r in run.task_refs])
+    }
+    return resolve_edges(plan, run, states, drop_external_deps=drop_external_deps)
+
+
 def _lane(pipeline: str | None) -> ExecutionLane | None:
     """Translate a plan ``pipeline`` hint (full/lite/micro or null) into the run lane whose
     preset ``add_task`` resolves. A lane IS a named pipeline (design pass §1), so this is the
@@ -190,15 +318,14 @@ def apply_plan(
     run_id: str,
     plan: dict,
     *,
-    known_ids: Iterable[str] | None = None,
+    drop_external_deps: bool = False,
     dry_run: bool = False,
 ) -> dict:
     """Add each plan task to ``run_id`` via ``engine.add_task``, in topological order.
 
-    Validates first (``validate_plan``). For each task, in dependency order: pass its
-    plan-internal ``depends_on`` edges (external already-terminal ids are dropped — they
-    impose no scheduling constraint and the engine's ``Dag`` rejects edges to non-tasks),
-    its lane preset (from the ``pipeline`` hint), its ``provider_tag``,
+    Validates first (``check_against_run``), so a bad edge adds nothing. For each task, in
+    dependency order: pass its ``depends_on`` edges to tasks in the plan or already in the
+    run (see ``resolve_edges`` for the rest), its lane preset (from the ``pipeline`` hint), its ``provider_tag``,
     ``deterministic_stages``, and its ``model``/``effort`` pins (#287 — omitted pins pass
     ``None``, which is exactly today's role-default behavior), its ``keep_issue_open``
     choice (#613 — omitted passes ``None``, which follows the project's keep-open labels),
@@ -209,27 +336,21 @@ def apply_plan(
 
     ``dry_run`` adds nothing and emits no event — it returns exactly what WOULD be added so
     the caller (and the human) can inspect the plan before committing to it. Returns
-    ``{run_id, order, added[...], dropped_external_deps{...}, dry_run}``."""
-    validate_plan(plan, known_ids)
+    ``{run_id, order, added[...], terminal_external_deps{...}, dropped_external_deps{...},
+    dry_run}``: edges to closed issues, and edges ``drop_external_deps`` gave up."""
+    edges = check_against_run(engine, run_id, plan, drop_external_deps=drop_external_deps)
     by_id = {t["task_id"]: t for t in plan["tasks"]}
-    plan_ids = set(by_id)
     order = topological_order(plan)
 
     added: list[dict] = []
-    dropped: dict[str, list[str]] = {}
     for tid in order:
         t = by_id[tid]
-        all_deps = list(t.get("depends_on", []))
-        internal_deps = [d for d in all_deps if d in plan_ids]
-        external = [d for d in all_deps if d not in plan_ids]
-        if external:
-            dropped[tid] = external
         # None takes the preset's default; [] is an explicit choice of model stages (#541).
         raw_det = t.get("deterministic_stages")
         det = None if raw_det is None else [Stage(s) for s in raw_det]
         entry = {
             "task_id": tid,
-            "depends_on": internal_deps,
+            "depends_on": edges.kept[tid],
             "pipeline": t.get("pipeline"),
             "provider_tag": t.get("provider_tag"),
             "deterministic_stages": None if det is None else [s.value for s in det],
@@ -245,7 +366,7 @@ def apply_plan(
                 run_id,
                 tid,
                 lane=_lane(t.get("pipeline")),
-                depends_on=internal_deps,
+                depends_on=edges.kept[tid],
                 provider_tag=t.get("provider_tag"),
                 deterministic_stages=det,
                 model=t.get("model"),
@@ -266,7 +387,8 @@ def apply_plan(
                 "count": len(added),
                 "order": order,
                 "tasks": added,
-                "dropped_external_deps": dropped,
+                "terminal_external_deps": edges.terminal,
+                "dropped_external_deps": edges.dropped,
             },
         )
 
@@ -274,6 +396,7 @@ def apply_plan(
         "run_id": run_id,
         "order": order,
         "added": added,
-        "dropped_external_deps": dropped,
+        "terminal_external_deps": edges.terminal,
+        "dropped_external_deps": edges.dropped,
         "dry_run": dry_run,
     }

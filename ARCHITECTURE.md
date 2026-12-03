@@ -441,7 +441,12 @@ conversation:
   order, translating local `depends_on` ids into real `Depends-on: #N` refs.
 - **batch-plan** (`orchestrator/batch_plan.py`, `schemas/batch_plan.json`) — a pile of
   *already-filed*, independently-authored issues → a validated dependency-ordered plan
-  applied to a run via `Engine.add_task`. Reuses spec-intake's DAG validation.
+  applied to a run via `Engine.add_task`. Reuses spec-intake's DAG validation, over the plan
+  and the run's existing graph together. An edge to a task already in the run is kept, one to a
+  closed issue outside it is reported and needs no scheduling, and any other fails unless
+  `--drop-external-deps` is passed (#678). `Engine.add_dependency` (`add-dependency`) adds an
+  edge to a registered task until its first dispatch. `next_work` re-checks dependencies under
+  the dispatch lock, so an edge added while a dispatch is being built still holds the task.
 
 Upstream of all three, but deliberately **not** a fourth front door — it produces a repo,
 not tasks — is **project_init** (`orchestrator/project_init.py`, `init-project`,

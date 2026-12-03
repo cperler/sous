@@ -73,18 +73,26 @@ topological order. **Applying mutates a real run: the human confirms the plan be
    ```
    `task_id` is the **real issue ref** (`#N`), not a local id — these issues already exist.
    Give every non-trivial edge and lane choice a one-line `rationale` (it's human-visible in
-   the plan). An edge may point at an already-terminal issue *outside* the batch (a completed
-   dependency) — that's allowed and imposes no scheduling constraint.
+   the plan). An edge may point at a task in the plan, at a task **already in the run** (the new
+   task waits for it), or at a **closed** issue outside both, which imposes no scheduling
+   constraint. An edge to any other issue fails `validate --run` and `apply` (#678).
 4. **Validate.** `uv run orchestrator --project "$PROJECT" batch-plan validate <file>` —
    schema + DAG (cycles, dup ids, self-edges) + the `model`/`effort` pins (unknown alias,
    provider mismatch) and, with `--project`, verifies every external edge points at a real
-   issue. Fix any reported error before continuing.
+   issue. If the run already exists, add the global `--run <R>` before `batch-plan`: it makes
+   every check `apply` will make against that run and writes nothing. Always do this when
+   adding tasks to a running batch. Fix any reported error before continuing. If an edge points
+   at an open issue outside the run, add that issue to the plan; pass `--drop-external-deps` (to
+   `validate` and `apply`) only when the human agrees the task need not wait for it.
 5. **Show the human the plan and STOP.** `apply` adds tasks to a real run. Present the ordered
    plan with your rationales and **wait for confirmation.** Do not apply unprompted.
 6. **Apply.** `uv run orchestrator --root <dir> --run <R> --project "$PROJECT" batch-plan apply
    <file>` (add `--dry-run` first to preview exactly what would be added). It adds each task in
    topological order with its edges, lane, `provider_tag`, `deterministic_stages`, and any
    `model`/`effort` pin, and emits a `batch_planned` event. The run must already exist (`init-run`).
+   Read `terminal_external_deps` (closed issues) and `dropped_external_deps` in the output.
+   **Missed an edge?** `uv run orchestrator --run <R> --project "$PROJECT" add-dependency --task
+   "#B" --on "#A"` makes `#B` wait for `#A`. It works only until `#B` is first dispatched.
 7. **Drive the batch.** The run now carries the DAG. Point at `orchestrate-batch-interactive`
    to fan the tasks out; the engine walks the graph you built.
 8. **Acceptance pass (spec-originated batches only).** If this batch is a `spec:<slug>` group

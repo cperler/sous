@@ -210,9 +210,9 @@ def _plan(**task) -> dict:
 def test_batch_plan_carries_the_budget(tmp_path, project) -> None:
     eng = _engine(tmp_path, project)
     eng.create_run("r1", ExecutionLane.FULL)
-    preview = apply_plan(eng, "r1", _plan(review_budget="long"), known_ids=["#1"], dry_run=True)
+    preview = apply_plan(eng, "r1", _plan(review_budget="long"), dry_run=True)
     assert preview["added"][0]["review_budget"] == "long"
-    apply_plan(eng, "r1", _plan(review_budget="long"), known_ids=["#1"])
+    apply_plan(eng, "r1", _plan(review_budget="long"))
     assert eng.store.load_task("r1", "#1").review_budget is B.LONG
 
 

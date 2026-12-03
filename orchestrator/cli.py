@@ -247,7 +247,7 @@ def _store_root_for(args: argparse.Namespace, project_name: str) -> Path:
 # --shared-root (force_nest) has any effect (#101). Every other subcommand ignores
 # the flag, so passing it there is a no-op worth warning about (mis-positioned flag).
 _ENGINE_COMMANDS = frozenset({
-    "init-run", "add-task", "next", "record", "dispatchable", "run-headless",
+    "init-run", "add-task", "add-dependency", "next", "record", "dispatchable", "run-headless",
     "hold", "approve", "unpause", "park-supervisor", "resume-supervisor", "reject",
     "abandon", "retire", "resume", "status", "refresh-spec",
     "watch", "cost-report", "retrospective", "trunk-gate",
@@ -295,12 +295,18 @@ def _dashboard_roots(args: argparse.Namespace) -> list[str]:
 
 def _consumes_shared_root(args: argparse.Namespace) -> bool:
     """True when the parsed command actually routes through ``_engine()`` and so
-    honors ``--shared-root``. Only the per-run engine commands and ``batch-plan
-    apply`` build an Engine; kb/dashboard/gc/tail/util/statusline/validate/spec/
-    brainstorm/batch-plan-candidates|validate all ignore the flag (#101)."""
+    honors ``--shared-root``. Only the per-run engine commands, ``batch-plan apply`` and
+    ``batch-plan validate`` with ``--run`` (#678) build an Engine; kb/dashboard/gc/tail/
+    util/statusline/validate/spec/brainstorm/batch-plan-candidates all ignore the flag
+    (#101)."""
     if args.cmd in _ENGINE_COMMANDS:
         return True
-    return args.cmd == "batch-plan" and getattr(args, "batch_cmd", None) == "apply"
+    if args.cmd != "batch-plan":
+        return False
+    batch_cmd = getattr(args, "batch_cmd", None)
+    return batch_cmd == "apply" or (
+        batch_cmd == "validate" and bool(getattr(args, "run", None))
+    )
 
 
 def _engine(args: argparse.Namespace) -> Engine:
@@ -608,6 +614,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="clear-screen + reprint on a loop (supervise a batch from a terminal)")
     sl.add_argument("--interval", type=float, default=30,
                     help="--watch refresh interval seconds (amortizes over the 2-min cache)")
+    ad = sub.add_parser("add-dependency",
+                        help="make a task that has not started wait for another task of the "
+                             "run (#678); refused once it has been dispatched, because its "
+                             "branch base is fixed by then")
+    ad.add_argument("--task", required=True, help="the task that should wait")
+    ad.add_argument("--on", required=True, help="the task it should wait for")
     hd = sub.add_parser("hold", help="park a task at the human approval gate")
     hd.add_argument("--task", required=True)
     hd.add_argument("--reason", required=True, help="what needs human sign-off")
@@ -787,16 +799,23 @@ def main(argv: list[str] | None = None) -> int:
                      help="project-config module/dir supplying the task source (may also precede 'batch-plan')")
     bpv = bpsub.add_parser("validate", help="schema + DAG check a plan file (cycles/dups/"
                                             "unknown refs). With --project, verifies external "
-                                            "edges against the repo's issues")
+                                            "edges against the repo's issues; with the global "
+                                            "--run too, makes every check `apply` would make "
+                                            "against that run, and writes nothing")
     bpv.add_argument("file", help="batch plan JSON file")
     bpv.add_argument("--project", default=argparse.SUPPRESS,
-                     help="verify external edges against this project's open issues")
+                     help="verify external edges against this project's issues")
     bpa = bpsub.add_parser("apply", help="add the plan's tasks to a run in topological order")
     bpa.add_argument("file", help="batch plan JSON file")
     bpa.add_argument("--dry-run", action="store_true",
                      help="print exactly what would be added; add nothing")
     bpa.add_argument("--project", default=argparse.SUPPRESS,
                      help="project-config module/dir supplying the task source (may also precede 'batch-plan')")
+    for bp_cmd in (bpv, bpa):
+        bp_cmd.add_argument("--drop-external-deps", action="store_true",
+                            help="drop an edge to an issue that is in neither the plan nor the "
+                                 "run and is not closed, instead of failing (#678). The task "
+                                 "will NOT wait for it")
     bs = sub.add_parser("brainstorm", help="front door above intake (#2): a fuzzy area → "
                                            "ranked shortlist of ideas → filed enhancement "
                                            "issues (skill authors the ideas; this ranks/files)")
@@ -1486,20 +1505,32 @@ def main(argv: list[str] | None = None) -> int:
         # The auto-analysis producer (#57). candidates/validate are lightweight (no run);
         # apply needs the engine. The model authors the plan — this only fetches, validates,
         # and applies. load_plan raises BatchPlanError (a clear message) on bad input.
-        from .batch_plan import BatchPlanError, apply_plan, load_plan
+        from .batch_plan import (
+            BatchPlanError,
+            apply_plan,
+            check_against_run,
+            describe_issue_state,
+            external_ids,
+            load_plan,
+        )
         from .batch_plan import topological_order as batch_topological_order
         from .batch_plan import validate_plan as validate_batch_plan
 
-        def _known_ids(project_arg: str | None) -> list[str] | None:
-            """Open-issue ids the plan's external edges may reference (also the candidate
-            set). None when no source / no list_tasks — validate then skips external checks."""
+        def _known_ids(project_arg: str | None, plan: dict) -> list[str] | None:
+            """Real issue ids the plan's external edges may reference: the open ones, plus any
+            the plan names that are closed. None when no source / no list_tasks — validate then
+            skips external checks."""
             if not project_arg:
                 return None
             source = load_project(project_arg).task_source
             lister = getattr(source, "list_tasks", None)
             if not callable(lister):
                 return None
-            return [t.task_id for t in lister()]
+            known = [t.task_id for t in lister()]
+            return known + [
+                ref for ref in external_ids(plan, known)
+                if describe_issue_state(source, ref)["state"] == "closed"
+            ]
 
         if args.batch_cmd == "candidates":
             if not args.project:
@@ -1526,20 +1557,34 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": False, "error": str(exc)})
             return 1
         if args.batch_cmd == "validate":
+            if args.run and not args.project:
+                p.error("--project is required for `batch-plan validate` with --run")
+            run_report: dict = {}
             try:
-                validate_batch_plan(plan, _known_ids(args.project))
+                if args.run:
+                    edges = check_against_run(_engine(args), args.run, plan,
+                                              drop_external_deps=args.drop_external_deps)
+                    run_report = {"run_id": args.run,
+                                  "terminal_external_deps": edges.terminal,
+                                  "dropped_external_deps": edges.dropped}
+                else:
+                    validate_batch_plan(
+                        plan,
+                        None if args.drop_external_deps else _known_ids(args.project, plan),
+                    )
             except BatchPlanError as exc:
                 _emit({"ok": False, "error": str(exc)})
                 return 1
             _emit({"ok": True, "tasks": len(plan["tasks"]),
-                   "order": batch_topological_order(plan)})
+                   "order": batch_topological_order(plan), **run_report})
             return 0
         # batch-plan apply — needs the engine (root/run/project).
         if not args.run or not args.project:
             p.error("--run and --project are required for `batch-plan apply`")
         eng = _engine(args)
         try:
-            result = apply_plan(eng, args.run, plan, known_ids=_known_ids(args.project),
+            result = apply_plan(eng, args.run, plan,
+                                drop_external_deps=args.drop_external_deps,
                                 dry_run=args.dry_run)
         except BatchPlanError as exc:
             _emit({"ok": False, "error": str(exc)})
@@ -1897,6 +1942,16 @@ def main(argv: list[str] | None = None) -> int:
         if result.get("scheduler", {}).get("exit_reason") == EXIT_BLOCKED_ORPHANED:
             print(result["scheduler"]["message"], file=sys.stderr)
             return 1
+    elif args.cmd == "add-dependency":
+        from .errors import OrchestratorError
+
+        try:
+            task, changed = eng.add_dependency(args.run, args.task, args.on)
+        except OrchestratorError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        _emit({"ok": True, "task_id": task.task_id, "on": args.on, "changed": changed,
+               "depends_on": task.depends_on})
     elif args.cmd == "hold":
         task = eng.hold_for_approval(args.run, args.task, args.reason)
         _emit({"held": task.task_id, "state": task.state.value, "reason": args.reason})
