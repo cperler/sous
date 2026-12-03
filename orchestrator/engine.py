@@ -3814,9 +3814,15 @@ class Engine:
             events.append(keep_open_event)
         # #682: an IMPLEMENT that says it committed nothing ends the task here when git
         # agrees, instead of failing at DELIVER's empty-PR refusal. Read before the task lock,
-        # since it shells git.
+        # since it shells git. #707: one that says it is BLOCKED is never a no-change claim,
+        # however empty its branch: that ending would release dependents without the work.
         no_change = False
-        if effective.stage is Stage.IMPLEMENT and effective.status is ResultStatus.SUCCESS:
+        implement_blocked_reason = self._implement_blocked(effective)
+        if (
+            effective.stage is Stage.IMPLEMENT
+            and effective.status is ResultStatus.SUCCESS
+            and implement_blocked_reason is None
+        ):
             no_change, no_change_event = self._confirm_no_change(run_id, task, effective)
             if no_change_event is not None:
                 events.append(no_change_event)
@@ -4056,8 +4062,9 @@ class Engine:
                         t.session_provider = effective.lane_used.provider
                         t.session_stage = effective.stage
                     # Checkpoint anchor (design pass §3): SUCCESS only — a failed or
-                    # gate-vetoed attempt's commits must never become a reset target.
-                    if effective.checkpoint:
+                    # gate-vetoed attempt's commits must never become a reset target. Nor
+                    # may those of an IMPLEMENT that reported itself blocked (#707).
+                    if effective.checkpoint and implement_blocked_reason is None:
                         t.last_checkpoint = effective.checkpoint
                     # Feasibility gate (issue #45): a completed SCOPE stage that explicitly
                     # reports feasible=false parks the task at the human approval gate rather
@@ -4090,6 +4097,8 @@ class Engine:
                     if scope_blocked_reason is not None:
                         t.state = TaskState.BLOCKED_ON_HUMAN
                         outcome = "scope_not_feasible_held"
+                    elif implement_blocked_reason is not None:
+                        outcome = self._hold_blocked_implement(t, implement_blocked_reason)
                     elif review_verdict is not None and review_verdict["kind"] == "rejected":
                         outcome = self._apply_review_rejection(t, review_verdict)
                         if review_fixups:
@@ -4375,6 +4384,12 @@ class Engine:
                      "task_id": result.task_id, "stage": result.stage.value,
                      "blocked_reason": scope_blocked_reason}
                 )
+            if implement_blocked_reason is not None:
+                events.append(
+                    {"ts": _now(), "type": "implement_blocked", "run_id": run_id,
+                     "task_id": result.task_id, "stage": result.stage.value,
+                     "blocked_reason": implement_blocked_reason}
+                )
             # The generic stage record goes LAST in the batch (#277): its presence in
             # events.jsonl therefore proves the whole batch landed, making it the replay
             # dedupe key below — a crash mid-batch re-appends (duplicating at worst an
@@ -4490,13 +4505,14 @@ class Engine:
             )
         else:
             # Non-failure transitions keep their own emissions + terminal handling. An
-            # AUTONOMOUS park at the human gate (scope-infeasible / review-rejected-held —
-            # NOT the human-initiated hold_for_approval, which the human already knows about)
-            # is exactly the unattended-run event the old monitor alerted on.
+            # AUTONOMOUS park at the human gate (scope-infeasible / implement-blocked /
+            # review-rejected-held — NOT the human-initiated hold_for_approval, which the human
+            # already knows about) is exactly the unattended-run event the old monitor alerted on.
             if task.state is TaskState.BLOCKED_ON_HUMAN:
                 task = self._notify_blocked(
                     run_id, task, stage=result.stage, gate=outcome,
-                    reason=scope_blocked_reason or task.last_error or outcome,
+                    reason=(scope_blocked_reason or implement_blocked_reason
+                            or task.last_error or outcome),
                 )
             # #5: audit the port block intake just allocated (it folded port_base into the
             # context plane via CONTEXT_KEYS[INTAKE]); the engine is the event authority, the
@@ -5062,6 +5078,45 @@ class Engine:
                 return reason
             return "scope reported the task is not feasible (feasible=false)"
         return None
+
+    @staticmethod
+    def _implement_blocked(result: StageResult) -> str | None:
+        """The ``blocked_reason`` a successful IMPLEMENT parks on, or None to proceed (#707).
+
+        The lite and micro lanes have no SCOPE, so IMPLEMENT is the first stage that can find
+        a task infeasible. The reason wins over ``committed`` and over whatever the branch
+        holds, so a fix cycle that cannot be done parks too. Only a non-blank string counts:
+        an absent, null or malformed value leaves the result as it would otherwise be read."""
+        if result.stage is not Stage.IMPLEMENT or result.status is not ResultStatus.SUCCESS:
+            return None
+        reason = (result.structured_output or {}).get("blocked_reason")
+        return (reason.strip() or None) if isinstance(reason, str) else None
+
+    @staticmethod
+    def _hold_blocked_implement(task: Task, reason: str) -> str:
+        """Park a task whose IMPLEMENT reported itself blocked (#707); returns the outcome.
+
+        Unlike an infeasible SCOPE, the stage must run again once a human releases the task:
+        left COMPLETED, ``approve`` would send a branch without the work on to TEST. So the
+        record is re-opened as FAILED (as a held review's is), which also moves the re-run to
+        the next attempt and so to its own ledger key and checkpoint tag. The re-run starts a
+        fresh session, and keeps the worktree as it stands, since the human may have fixed the
+        blocker there."""
+        rec = task.stages[Stage.IMPLEMENT]
+        task.learnings.append(
+            f"implement (attempt {rec.attempt}): reported the task BLOCKED: {reason}\n"
+            "A human has since released it. Re-read the task spec and the worktree, which was "
+            "left as it was, before deciding whether the blocker still holds."
+        )
+        rec.status = StageStatus.FAILED
+        rec.error = f"implement blocked: {reason}"[:500]
+        task.last_error = rec.error
+        task.session_ref = None
+        task.session_provider = None
+        task.session_stage = None
+        task.salvage_in_place = True
+        task.state = TaskState.BLOCKED_ON_HUMAN
+        return "implement_blocked_held"
 
     def _merge_policy_findings(self, run_id: str, task: Task, result: StageResult) -> StageResult:
         """Fold the project's deterministic ``review_findings`` into a REVIEW result
