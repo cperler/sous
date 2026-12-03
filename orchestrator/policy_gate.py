@@ -1,12 +1,13 @@
-"""Shared logic for the REVIEW policy gate (#65) that keeps it from blocking a task on
+"""Shared logic for the project policy gate (#65) that keeps it from blocking a task on
 problems the task did not cause (#591). Adapters run the commands; this module decides what
-their results mean, so a later fix reaches every adapter without regenerating one.
+their results mean, so a later fix reaches every adapter without regenerating one. The engine
+runs the gate before REVIEW, and again at REVIEW only if the code changed since (#688).
 
 Two independent halves:
 
 * **Lint/typecheck against base.** INTAKE records what the declared tools already report at
   ``base_sha`` (``Task.baseline_lint``, mirroring ``baseline_failures`` for tests), and a base
-  merged in before DELIVER adds what it reports (#671, ``union_baselines``). At REVIEW
+  merged in before DELIVER adds what it reports (#671, ``union_baselines``).
   ``apply_lint_baseline`` blocks only on what that record does not contain. Everything here
   fails closed: output that cannot be read, or a baseline that was never captured, leaves the
   adapter's blocking finding exactly as it was.
@@ -18,7 +19,7 @@ Two independent halves:
   paths its benchmark imports (``bench_paths``) and the engine knows the task's changed
   files, ``bench_unreachable`` decides whether any changed file falls under them. If none
   does, ``run_bench_gate`` records a ``skipped`` verdict without starting the benchmark, so a
-  tools-only change no longer spends two benchmark timeouts inside REVIEW. Anything unknown
+  tools-only change no longer spends two benchmark timeouts on the gate. Anything unknown
   (no declaration, a broken one, changed files not read) runs the benchmark as before.
 
 The parsing and comparison functions are pure. ``run_bench_gate`` is the one function that

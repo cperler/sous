@@ -233,6 +233,20 @@ class BaselineRefreshRequest(_StatusModel):
     tests_due: bool = True
 
 
+class PolicyGateReceipt(_StatusModel):
+    """The project's policy gate ran on commit ``sha`` before REVIEW and nothing blocked (#688).
+
+    REVIEW reads this instead of running the same commands again, as long as the worktree is
+    still exactly that commit. ``findings`` are the advisory ones left after the lint baseline
+    was applied, so a tool's raw output never lands in the task doc. ``stage`` is the stage the
+    gate ran after."""
+
+    sha: str
+    stage: Stage
+    findings: list[dict] = Field(default_factory=list)
+    recorded_at: str
+
+
 class Task(_StatusModel):
     """Per-task document (status-<run>-<task>.json)."""
 
@@ -369,8 +383,8 @@ class Task(_StatusModel):
     # guess from a declaration, and lets ``refresh_spec`` re-guess before the claim is held.
     # Additive fields: pre-#377 task docs load with the defaults, so no SCHEMA_VERSION bump.
     # ``baseline_lint`` (#591) is what the declared lint/type tools already reported at
-    # ``base_sha``, as location-free fingerprints (``orchestrator.policy_gate``). REVIEW blocks
-    # only on findings not listed here. Empty means none, or never captured; either way every
+    # ``base_sha``, as location-free fingerprints (``orchestrator.policy_gate``). The gate
+    # blocks only on findings not listed here. Empty means none, or never captured; either way every
     # finding reads as new, so a missing baseline blocks exactly as it did before #591.
     # INTAKE records it, and a base merged in later adds what that base reports (#671).
     # ``baseline_refresh`` is that second measurement while it is still due, else None.
@@ -404,8 +418,12 @@ class Task(_StatusModel):
     review_cycles: int = 0
     # Count of times a red ENGINE-lane TEST re-opened implement→…→review (#541). Retrying that
     # TEST would re-run identical code, so a regression goes back to the implementer instead;
-    # this bounds those trips at ``max_attempts - 1``, after which the task fails.
+    # this bounds those trips at ``max_attempts - 1``, after which the task fails. A policy gate
+    # that is red before REVIEW (#688) re-opens IMPLEMENT the same way and spends the same budget.
     test_fix_cycles: int = 0
+    # The last commit the policy gate passed before REVIEW (#688), so REVIEW need not run it
+    # again. On the doc so that a driver restart keeps it. Additive: older docs load with None.
+    policy_gate_receipt: PolicyGateReceipt | None = None
     # Times the pre-DELIVER base sync (#585) re-opened the pipeline: a clean merge of a moved
     # base re-runs TEST, a conflicting one re-opens IMPLEMENT. Counted into the dispatch's
     # log-file cycle so a re-run never overwrites the earlier pass's files.

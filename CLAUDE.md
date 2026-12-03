@@ -20,9 +20,12 @@ tracker or fix-forward.
   errors. Add a regression test with each fix. **A run enforces this too, not just CI:**
   only pytest used to execute during a task (the deterministic TEST runner shells the
   `test_*_cmd` family and nothing else), so `SelfHostConfig.review_findings` — the #65
-  policy-gate seam — runs ruff and mypy over the task worktree at REVIEW and returns a
-  BLOCKING finding on red, which overrides an approving reviewer and re-opens the fix
-  cycle with the tool output as learnings. A leg that cannot run at all degrades to
+  policy-gate seam — runs ruff and mypy over the task worktree after TEST (after
+  IMPLEMENT on micro), and a BLOCKING finding re-opens IMPLEMENT with the tool output as
+  learnings before any review is paid for (#688, `policy_gate_fix_cycle`, on the
+  `Task.test_fix_cycles` budget). REVIEW reuses that result for the same commit
+  (`Task.policy_gate_receipt`) and re-runs it if the code changed; red there overrides an
+  approving reviewer. A leg that cannot run at all degrades to
   advisory, so unverified never reads as green. Only what the task caused blocks (#591):
   INTAKE records what ruff and mypy already report at `base_sha` as `Task.baseline_lint`,
   a trunk merged in before DELIVER adds what is already red on it, tests included (#671),

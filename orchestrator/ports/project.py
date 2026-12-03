@@ -126,10 +126,12 @@ class TaskSource(Protocol):
     # itself rather than the task source):
     #   review_findings(*, worktree: str | None, changed_files=None) -> list[dict]
     #       Deterministic review policy gates (#65 — the seam for the old e2e-policy
-    #       gate / API-contract trigger / TSC gate family). Called by the engine when
-    #       a REVIEW stage completes; each finding is {description, severity?, file?,
-    #       line?, suggested_fix?, blocking?=True}. Blocking findings merge into the
-    #       review's `issues` and force approved=false (the model cannot skip a policy
+    #       gate / API-contract trigger / TSC gate family). Called by the engine once
+    #       the code is ready (after TEST, or after IMPLEMENT without one, #688), where a
+    #       blocking finding re-opens IMPLEMENT before any review is dispatched. Called again
+    #       when REVIEW completes, unless the worktree is still exactly the commit that
+    #       passed. Each finding is {description, severity?, file?, line?, suggested_fix?,
+    #       blocking?=True}. At REVIEW, blocking findings merge into the review's `issues` and force approved=false (the model cannot skip a policy
     #       gate); non-blocking ones join `non_blocking` and are filed as follow-ups,
     #       unless they carry `disposition` (`drop` is noted, not filed). Must be
     #       best-effort and fast — it runs inline in record(). The exception is a red

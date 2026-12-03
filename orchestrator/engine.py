@@ -191,6 +191,7 @@ from .schemas.status import (
     BaselineRefreshRequest,
     CarriedReviewFiling,
     Learning,
+    PolicyGateReceipt,
     ReviewFixup,
     Run,
     RunDriver,
@@ -219,6 +220,7 @@ from .state_machine import (
     keep_open_violation,
     next_stage,
     no_test_surface,
+    policy_gate_stage,
     pr_not_opened,
     prompt_context,
     proving_mutation_count,
@@ -257,6 +259,26 @@ def _session_resumable_by(stage: Stage, session_stage: Stage | None) -> bool:
     conversation would hand the reviewer the author's reasoning, which is exactly what an
     independent review exists to avoid. ``None`` (an untagged, pre-#542 ref) is not REVIEW's."""
     return stage is not Stage.REVIEW or session_stage is Stage.REVIEW
+
+
+class _PolicyGateRun(NamedTuple):
+    """What the project's policy gate reported before REVIEW, not yet compared with the lint
+    baseline (#688). ``clean`` is whether ``sha`` was all there was in the worktree."""
+
+    findings: list[dict]
+    sha: str
+    clean: bool
+
+
+def _split_policy_findings(findings: list[dict]) -> tuple[list[dict], list[dict]]:
+    """``(blocking review issues, advisory findings)``. A policy gate is a hard gate, so a
+    blocking finding defaults to critical and can never convergence-auto-approve."""
+    blocking = [
+        {"severity": "critical",
+         **{k: v for k, v in f.items() if k not in ("blocking", "disposition")}}
+        for f in findings if f.get("blocking", True)
+    ]
+    return blocking, [f for f in findings if not f.get("blocking", True)]
 
 
 def _attempt_learning(result: StageResult, text: str) -> Learning:
@@ -3784,7 +3806,8 @@ class Engine:
         # merge_e2e_policy_review_finding semantics (a blocking deterministic finding
         # overrides the model's approval; the model can't skip a policy gate).
         if effective.stage is Stage.REVIEW and effective.status is ResultStatus.SUCCESS:
-            effective = self._merge_policy_findings(run_id, task, effective)
+            effective, policy_events = self._merge_policy_findings(task, effective)
+            events.extend(policy_events)
             # #614: the stopping rule for surviving mutants — the same deterministic seam, so
             # the verdict below reads a blocking survivor as an issue and every other one as
             # a noted gap, whatever the reviewer wrote in ``issues``.
@@ -3845,6 +3868,13 @@ class Engine:
             no_change, no_change_event = self._confirm_no_change(run_id, task, effective)
             if no_change_event is not None:
                 events.append(no_change_event)
+        # #688: the same policy gate, run as soon as the code is ready, so a red one is fixed
+        # before a model review is paid for. The commands run here, outside the task lock; what
+        # they mean is decided inside it, where this result's baseline refresh is folded.
+        early_gate: _PolicyGateRun | None = None
+        if effective.status is ResultStatus.SUCCESS and not no_change:
+            early_gate, gate_events = self._run_pre_review_gate(task, effective)
+            events.extend(gate_events)
         # #227/#414: capture the fixup requests from the canonical review output (including
         # a synthesized panel output) before entering the locked transition — the
         # improvement idea AND any non-blocking finding that asked to be fixed in place.
@@ -4120,7 +4150,15 @@ class Engine:
                         named_survivors_unchecked = unchecked_named_survivors(
                             t.open_mutants, effective.structured_output or {}
                         )
-                    if scope_blocked_reason is not None:
+                    gate_outcome: str | None = None
+                    if early_gate is not None:
+                        gate_outcome, gate_events = self._apply_pre_review_gate(
+                            t, effective, early_gate
+                        )
+                        events.extend(gate_events)
+                    if gate_outcome is not None:
+                        outcome = gate_outcome
+                    elif scope_blocked_reason is not None:
                         t.state = TaskState.BLOCKED_ON_HUMAN
                         outcome = "scope_not_feasible_held"
                     elif review_verdict is not None and review_verdict["kind"] == "rejected":
@@ -4522,9 +4560,13 @@ class Engine:
         # earlier review-rejection cycle — see _apply_review_rejection). Passing
         # ``effective.error or outcome`` reproduces the prior inline payload's reason (e.g.
         # the gate/runner error, else the outcome slug).
+        # A stage that SUCCEEDED and still failed the task did so on the policy gate (#688),
+        # whose text was written to ``last_error`` in this same transition.
         if task.state is TaskState.FAILED:
+            policy_error = task.last_error if effective.status is ResultStatus.SUCCESS else None
             self._finalize_task_terminal(
-                run_id, task, disposition="failed", reason=effective.error or outcome
+                run_id, task, disposition="failed",
+                reason=effective.error or policy_error or outcome,
             )
         else:
             # Non-failure transitions keep their own emissions + terminal handling. An
@@ -5101,23 +5143,16 @@ class Engine:
             return "scope reported the task is not feasible (feasible=false)"
         return None
 
-    def _merge_policy_findings(self, run_id: str, task: Task, result: StageResult) -> StageResult:
-        """Fold the project's deterministic ``review_findings`` into a REVIEW result
-        (#65 — the seam the old e2e-policy gate / API-contract trigger / TSC gate
-        family lost in the rebuild). Duck-typed and best-effort: no hook, an empty
-        list, or a raising hook (evented) leaves the result untouched.
+    def _collect_policy_findings(
+        self, task: Task, stage: Stage
+    ) -> tuple[list[dict] | None, list[dict]]:
+        """Run the project's ``review_findings`` hook (#65) once, after ``stage``, and return
+        ``(findings, events)``. Findings are None when there is no hook or it raised (evented),
+        which is not the same as a gate that ran and found nothing.
 
-        Finding shape: ``{description, severity?, file?, line?, suggested_fix?,
-        blocking?=True}``. Blocking findings join ``issues`` and force
-        ``approved=false`` (severity defaults to critical so a repeated policy finding
-        can never convergence-auto-approve past the gate); non-blocking ones join
-        ``non_blocking`` and get filed as follow-up issues at finalize, unless they carry
-        their own ``disposition`` (``drop`` is noted, not filed).
-
-        #591: a red lint or type finding that carries ``gate_output`` is compared against
-        ``task.baseline_lint`` here, so only what this change added blocks. A
-        ``{"gate_record": {...}}`` entry is not a finding: it becomes a ``policy_gate_result``
-        event, which is how a green benchmark's load and timing reach the run log.
+        A ``{"gate_record": {...}}`` entry is not a finding: it becomes a
+        ``policy_gate_result`` event (#591), which is how a green benchmark's load and timing
+        reach the run log.
 
         #634: a hook that accepts ``changed_files`` gets the task's own changed files
         (``base_sha``..worktree, read once here), or None when they cannot be read, so an
@@ -5125,44 +5160,161 @@ class Engine:
         ``review_findings(*, worktree)`` hook is called exactly as before."""
         hook = getattr(self.project, "review_findings", None)
         if not callable(hook):
-            return result
-        worktree = task.context.get("worktree")
-        kwargs: dict[str, object] = {"worktree": worktree}
+            return None, []
+        common = {"ts": _now(), "run_id": task.run_id, "task_id": task.task_id,
+                  "stage": stage.value}
+        kwargs: dict[str, object] = {"worktree": task.context.get("worktree")}
         if hook_accepts_changed_files(hook):
             kwargs["changed_files"] = self._review_changed_files(task)
         try:
             raw = [f for f in (hook(**kwargs) or []) if isinstance(f, dict)]
         except Exception as exc:  # noqa: BLE001 - a policy hook must never break record()
-            self.store.append_event(
-                run_id,
-                {"ts": _now(), "type": "policy_findings_failed", "run_id": run_id,
-                 "task_id": task.task_id, "error": str(exc)},
-            )
-            return result
-        for entry in raw:
-            if isinstance(entry.get("gate_record"), dict):
-                self.store.append_event(
-                    run_id,
-                    {**entry["gate_record"], "ts": _now(), "type": "policy_gate_result",
-                     "run_id": run_id, "task_id": task.task_id},
-                )
-        findings = apply_lint_baseline(
-            [f for f in raw if str(f.get("description") or "").strip()],
-            task.baseline_lint,
-            worktree if isinstance(worktree, str) else None,
+            return None, [{**common, "type": "policy_findings_failed", "error": str(exc)}]
+        events = [
+            {**entry["gate_record"], **common, "type": "policy_gate_result"}
+            for entry in raw if isinstance(entry.get("gate_record"), dict)
+        ]
+        return [f for f in raw if str(f.get("description") or "").strip()], events
+
+    @staticmethod
+    def _apply_task_baseline(task: Task, findings: list[dict]) -> list[dict]:
+        """#591: compare red lint and type findings that carry ``gate_output`` against
+        ``task.baseline_lint``, so only what this change added blocks."""
+        worktree = task.context.get("worktree")
+        return apply_lint_baseline(
+            findings, task.baseline_lint, worktree if isinstance(worktree, str) else None
         )
+
+    @staticmethod
+    def _worktree_commit(task: Task) -> tuple[str | None, bool, str]:
+        """``(HEAD, clean, problem)`` of the task worktree. HEAD is None when it cannot be
+        read, and ``problem`` then says why."""
+        worktree = str(task.context.get("worktree") or "")
+        if not worktree or not Path(worktree).is_dir():
+            return None, False, "task worktree missing"
+        try:
+            head = run_git(worktree, "rev-parse", "HEAD")
+            status = run_git(worktree, "status", "--porcelain")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, False, f"git read raised {type(exc).__name__}: {exc}"
+        if head.returncode != 0 or not head.stdout.strip():
+            return None, False, f"git rev-parse HEAD failed: {(head.stderr or '').strip()[:200]}"
+        clean = status.returncode == 0 and not status.stdout.strip()
+        return head.stdout.strip(), clean, ""
+
+    @staticmethod
+    def _pre_review_gate_skipped(task: Task, stage: Stage, reason: str) -> dict:
+        return {"ts": _now(), "type": "pre_review_gate_skipped", "run_id": task.run_id,
+                "task_id": task.task_id, "stage": stage.value, "reason": reason}
+
+    def _run_pre_review_gate(
+        self, task: Task, result: StageResult
+    ) -> tuple[_PolicyGateRun | None, list[dict]]:
+        """Run the policy gate after the last stage that touches the code (#688), and return
+        ``(what it reported, events)``. ``_apply_pre_review_gate`` acts on it.
+
+        None leaves the gate to REVIEW, as before #688: no hook, a hook that raised, a worktree
+        whose commit cannot be read, or a lint baseline that is known to be out of date and
+        that this stage cannot have refreshed (#671, only TEST and DELIVER measure one)."""
+        stage = result.stage
+        if stage is not policy_gate_stage(task) or not callable(
+            getattr(self.project, "review_findings", None)
+        ):
+            return None, []
+        due = task.baseline_refresh
+        if due is not None and due.lint_due and stage is not Stage.TEST:
+            return None, [self._pre_review_gate_skipped(
+                task, stage, f"the lint baseline does not cover {due.base_ref} yet")]
+        sha, clean, problem = self._worktree_commit(task)
+        if sha is None:
+            return None, [self._pre_review_gate_skipped(task, stage, problem)]
+        findings, events = self._collect_policy_findings(task, stage)
+        if findings is None:
+            return None, events
+        return _PolicyGateRun(findings, sha, clean), events
+
+    def _apply_pre_review_gate(
+        self, task: Task, result: StageResult, gate: _PolicyGateRun
+    ) -> tuple[str | None, list[dict]]:
+        """Act on the pre-REVIEW gate inside the locked transition, once ``task`` holds any
+        baseline this result measured. Returns ``(outcome, events)``, outcome None to carry on.
+
+        Nothing blocking: record a receipt for REVIEW, unless uncommitted files mean the commit
+        is not what was checked. Blocking: re-open IMPLEMENT with the findings as a learning
+        (``policy_gate_fix_cycle``), or fail the task once ``test_fix_cycles`` is spent."""
+        stage = result.stage
+        blocking, advisory = _split_policy_findings(
+            self._apply_task_baseline(task, gate.findings)
+        )
+        task.policy_gate_receipt = None
+        if not blocking:
+            if gate.clean:
+                task.policy_gate_receipt = PolicyGateReceipt(
+                    sha=gate.sha, stage=stage, findings=advisory, recorded_at=_now()
+                )
+            return None, []
+        due = task.baseline_refresh
+        if due is not None and due.lint_due:
+            # TEST was due to measure the merged base and did not, so this red may be trunk's.
+            # An ENGINE-lane DELIVER can still measure it before REVIEW decides.
+            return None, [self._pre_review_gate_skipped(
+                task, stage, f"red, but the lint baseline does not cover {due.base_ref} yet")]
+        issues = [format_review_issue(f) for f in blocking]
+        # Keeps the ``<stage> (attempt N):`` head that the learnings KB parses.
+        learning = _attempt_learning(result, (
+            f"{stage.value} (attempt {result.attempt}): the stage passed, but the project's "
+            f"policy gate is RED on {gate.sha[:9]}, so it was not sent to review. Fix:\n"
+            + "\n".join(f"- {issue}" for issue in issues)
+        ))
+        task.learnings.append(learning)
+        if not self._reopen_implement(task, cause="policy gate"):
+            rec = task.stages[stage]
+            rec.status = StageStatus.FAILED
+            rec.error = learning.text[:500]
+            task.last_error = rec.error
+            task.session_ref = None
+            task.session_provider = None
+            task.session_stage = None
+            return "task_failed_max_attempts", []
+        return "policy_gate_fix_cycle", [
+            {"ts": _now(), "type": "policy_gate_fix_cycle", "run_id": task.run_id,
+             "task_id": task.task_id, "stage": stage.value, "sha": gate.sha,
+             "findings": [issue[:200] for issue in issues[:10]],
+             "cycles_used": task.test_fix_cycles, "cycles_budget": task.max_attempts - 1},
+        ]
+
+    def _merge_policy_findings(
+        self, task: Task, result: StageResult
+    ) -> tuple[StageResult, list[dict]]:
+        """Fold the project's deterministic policy findings into a REVIEW result (#65) and
+        return it with the events to record. No hook, no findings, or a raising hook leaves the
+        result untouched.
+
+        The findings come from the pre-REVIEW gate's receipt when the worktree is still exactly
+        the commit it covers (#688, ``policy_gate_receipt_used``). Otherwise the hook runs.
+
+        Finding shape: ``{description, severity?, file?, line?, suggested_fix?,
+        blocking?=True}``. Blocking findings join ``issues`` and force ``approved=false``;
+        non-blocking ones join ``non_blocking`` and get filed as follow-up issues at finalize,
+        unless they carry their own ``disposition`` (``drop`` is noted, not filed)."""
+        receipt = task.policy_gate_receipt
+        findings: list[dict]
+        if receipt is not None and self._worktree_commit(task)[:2] == (receipt.sha, True):
+            findings = receipt.findings
+            events: list[dict] = [
+                {"ts": _now(), "type": "policy_gate_receipt_used", "run_id": task.run_id,
+                 "task_id": task.task_id, "stage": result.stage.value, "sha": receipt.sha,
+                 "gate_stage": receipt.stage.value, "recorded_at": receipt.recorded_at}
+            ]
+        else:
+            collected, events = self._collect_policy_findings(task, result.stage)
+            findings = self._apply_task_baseline(task, collected or [])
         if not findings:
-            return result
+            return result, events
         out = dict(result.structured_output or {})
-        blocking = [f for f in findings if f.get("blocking", True)]
-        advisory = [f for f in findings if not f.get("blocking", True)]
+        blocking, advisory = _split_policy_findings(findings)
         if blocking:
-            issues = list(out.get("issues") or [])
-            for f in blocking:
-                issue = {k: v for k, v in f.items() if k not in ("blocking", "disposition")}
-                issue.setdefault("severity", "critical")  # a policy gate is a hard gate
-                issues.append(issue)
-            out["issues"] = issues
+            out["issues"] = [*(out.get("issues") or []), *blocking]
             out["approved"] = False  # deterministic override of the model's approval
         if advisory:
             nb = list(out.get("non_blocking") or [])
@@ -5173,13 +5325,12 @@ class Engine:
                 for f in advisory
             )
             out["non_blocking"] = nb
-        self.store.append_event(
-            run_id,
-            {"ts": _now(), "type": "policy_findings_merged", "run_id": run_id,
+        events.append(
+            {"ts": _now(), "type": "policy_findings_merged", "run_id": task.run_id,
              "task_id": task.task_id, "blocking": len(blocking), "advisory": len(advisory),
              "findings": [format_review_issue(f)[:200] for f in findings[:10]]},
         )
-        return result.model_copy(update={"structured_output": out})
+        return result.model_copy(update={"structured_output": out}), events
 
     @staticmethod
     def _review_changed_files(task: Task) -> list[str] | None:
@@ -6482,20 +6633,10 @@ class Engine:
         # attempts, so the identical code would go red identically, and no model is there to
         # fix its own regression the way a model TEST could. The implementer does it instead.
         if self._red_test_implicates_code(task, result, infra_only=infra_only):
-            if task.test_fix_cycles >= task.max_attempts - 1:
-                task.state = TaskState.FAILED
-                task.error_signatures = []
+            if not self._reopen_implement(task, cause="test"):
                 self._settle_failed_session(task, result, run=run, infra_only=infra_only,
                                             retrying=False)
                 return "task_failed_max_attempts"
-            reset_for_fix_cycle(task, Stage.IMPLEMENT, cause="test")
-            task.test_fix_cycles += 1
-            task.state = TaskState.RETRYING
-            # Same boundary as a review fix cycle: the implementer acts from the learning
-            # above, not from inside a prior stage's session.
-            task.session_ref = None
-            task.session_provider = None
-            task.session_stage = None
             self.store.append_event(
                 task.run_id,
                 {"ts": _now(), "type": "test_failed_fix_cycle", "run_id": task.run_id,
@@ -6508,6 +6649,25 @@ class Engine:
         task.state = TaskState.RETRYING
         self._settle_failed_session(task, result, run=run, infra_only=infra_only, retrying=True)
         return "stage_failed_will_retry"
+
+    @staticmethod
+    def _reopen_implement(task: Task, *, cause: str) -> bool:
+        """Send the task back to IMPLEMENT for code a deterministic check found wrong: a red
+        ENGINE-lane TEST (#541) or a red policy gate (#688). Both spend ``test_fix_cycles``.
+        False means that budget is gone and the task is now FAILED."""
+        if task.test_fix_cycles >= task.max_attempts - 1:
+            task.state = TaskState.FAILED
+            task.error_signatures = []
+            return False
+        reset_for_fix_cycle(task, Stage.IMPLEMENT, cause=cause)
+        task.test_fix_cycles += 1
+        task.state = TaskState.RETRYING
+        # Same boundary as a review fix cycle: the implementer acts from the learning its
+        # caller appended, not from inside a prior stage's session.
+        task.session_ref = None
+        task.session_provider = None
+        task.session_stage = None
+        return True
 
     def _carry_timed_out_review(self, task: Task, result: StageResult) -> None:
         """Set up the next REVIEW after a timed-out one (#624): raise the task's REVIEW
