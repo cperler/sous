@@ -10,6 +10,7 @@ headless (codex×interactive is an honest empty cell).
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
@@ -40,6 +41,7 @@ class CodexRunner:
     def __init__(
         self, transport: Transport | None = None, schema_provider: SchemaProvider | None = None,
         *, review_project: ProjectConfig | None = None, on_event: EventSink | None = None,
+        baseline_cache_dir: str | Path | None = None,
     ) -> None:
         # The real transport gets the checkpoint protocol (design pass §3); an
         # injected transport is the caller's choice (tests wrap explicitly).
@@ -49,6 +51,7 @@ class CodexRunner:
         # The project whose declared test commands decide a TEST stage's verdict.
         self._project = review_project
         self._on_event = on_event  # test-slot wait events of that verdict run (#593)
+        self._baseline_cache_dir = baseline_cache_dir  # where that run shares baselines (#671)
 
     def capabilities(self) -> list[CapabilityDescriptor]:
         return [
@@ -83,7 +86,8 @@ class CodexRunner:
             raw: RawResult = transport(work)
         status = self._verdict(work, raw)
         raw, status = verify_test_verdict(
-            work, raw, status, self._project, on_event=self._on_event
+            work, raw, status, self._project, on_event=self._on_event,
+            baseline_cache_dir=self._baseline_cache_dir,
         )
         return to_stage_result(work, raw, status, mode=ExecutionMode.HEADLESS, provider=Provider.CODEX)
 

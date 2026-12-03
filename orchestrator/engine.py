@@ -187,7 +187,15 @@ from .schemas.enums import (
     resolve_effort,
     with_optimize,
 )
-from .schemas.status import CarriedReviewFiling, ReviewFixup, Run, RunDriver, Task, TaskRef
+from .schemas.status import (
+    BaselineRefreshRequest,
+    CarriedReviewFiling,
+    ReviewFixup,
+    Run,
+    RunDriver,
+    Task,
+    TaskRef,
+)
 from .schemas.work import (
     LanePolicy,
     LaneUsed,
@@ -3067,7 +3075,13 @@ class Engine:
         Every call emits one ``base_sync`` event naming the outcome. When the recorded
         ``base_sha`` is an ancestor of the base tip it is moved to the tip
         (``base_sha_from``/``base_sha_to`` on the event), so later ``base_sha..HEAD`` reads
-        (test selection, diff stat, the non-code check) still see only the task's change."""
+        (test selection, diff stat, the non-code check) still see only the task's change.
+
+        A merged or conflicting base also leaves a ``Task.baseline_refresh`` request (#671):
+        INTAKE's baselines say nothing about what is already red on it. It is only recorded
+        here, because this runs on the scheduler's thread; the next TEST or ENGINE-lane
+        DELIVER measures. A conflict leaves one too, since the base then arrives through
+        IMPLEMENT's (or a human's) merge."""
         worktree = str(task.context.get("worktree") or "")
         old_base = str(task.context.get("base_sha") or "") or None
         sync: BaseSyncOutcome = sync_base(
@@ -3130,6 +3144,11 @@ class Engine:
                 raise _SkipRaced
             if sync.advance_base_sha:
                 t.context["base_sha"] = sync.advance_base_sha
+            if (conflict or sync.outcome == BASE_SYNC_SYNCED) and sync.base_ref and sync.base_tip:
+                t.baseline_refresh = BaselineRefreshRequest(
+                    base_ref=sync.base_ref, base_tip=sync.base_tip,
+                    tests_due=Stage.TEST in t.pipeline,
+                )
             if action == "rerun_test":
                 reset_for_fix_cycle(t, Stage.TEST, cause="base sync")
                 t.base_sync_cycles += 1
@@ -4006,6 +4025,13 @@ class Engine:
                      **({} if notice["applied"] else {"level": "warning"}), **notice}
                     for notice in fold_notices.budgets
                 )
+                # #671: what the base merged in before DELIVER added to the task's baselines, or
+                # why that could not be measured (warning-grade, as nothing else would say it).
+                events.extend(
+                    {"ts": _now(), "run_id": run_id, "task_id": effective.task_id,
+                     "stage": effective.stage.value, **notice}
+                    for notice in fold_notices.baseline_refreshes
+                )
                 events.extend(_parallel_safe_rejected_events(
                     run_id, effective.task_id, parallel_safe.rejected,
                     stage=effective.stage.value, ts=_now(),
@@ -4194,6 +4220,8 @@ class Engine:
                 payload["sub_results"] = result.sub_results
             if result.execution_notices:
                 payload["execution_notices"] = result.execution_notices
+            if result.baseline_refresh is not None:  # #671
+                payload["baseline_refresh"] = result.baseline_refresh.model_dump()
             if synthesized is not None:
                 payload["structured_output"] = synthesized
             # #285: the panel's deterministic telemetry (per-lens totals, cross-lens
@@ -8961,6 +8989,12 @@ class Engine:
             dep_branches = self._dep_branches(run, task)
             if dep_branches:
                 ctx["dep_branches"] = dep_branches
+        # #671: a base was merged in after INTAKE, so this stage's runner measures what is
+        # already red on it. ``baseline_lint`` rides along because it is not a context key.
+        if stage in (Stage.TEST, Stage.DELIVER) and task.baseline_refresh is not None:
+            ctx["baseline_refresh"] = {
+                **task.baseline_refresh.model_dump(), "baseline_lint": list(task.baseline_lint),
+            }
         return ctx
 
     def _dep_branches(self, run: Run, task: Task) -> list[str]:

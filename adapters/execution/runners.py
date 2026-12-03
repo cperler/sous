@@ -138,7 +138,8 @@ def build_registry(
             inner = stream_teeing_transport(inner, run_log_root)
         headless_transport = checkpointing_transport(inner)
     reg.register_runner(HeadlessClaudeRunner(
-        headless_transport, review_project=setup_project, on_event=on_event
+        headless_transport, review_project=setup_project, on_event=on_event,
+        baseline_cache_dir=run_log_root,
     ))
     if codex_transport is None and (codex_schema_provider is not None or run_log_root is not None):
         # Mirror the headless×claude wiring: thread the project's stage schema into the codex
@@ -154,7 +155,8 @@ def build_registry(
             inner = stream_teeing_transport(inner, run_log_root)
         codex_transport = checkpointing_transport(inner)
     reg.register_runner(CodexRunner(
-        codex_transport, codex_schema_provider, review_project=setup_project, on_event=on_event
+        codex_transport, codex_schema_provider, review_project=setup_project, on_event=on_event,
+        baseline_cache_dir=run_log_root,
     ))
     if setup_project is not None:
         from .deterministic_setup import DeterministicSetupRunner

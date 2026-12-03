@@ -25,6 +25,7 @@ tracker or fix-forward.
   cycle with the tool output as learnings. A leg that cannot run at all degrades to
   advisory, so unverified never reads as green. Only what the task caused blocks (#591):
   INTAKE records what ruff and mypy already report at `base_sha` as `Task.baseline_lint`,
+  a trunk merged in before DELIVER adds what is already red on it, tests included (#671),
   and a generated adapter's benchmark must be red twice on a machine that was not
   overloaded (`orchestrator/policy_gate.py`).
 - **Nothing is silently dropped** (`gh issue list -R cperler/sous`).

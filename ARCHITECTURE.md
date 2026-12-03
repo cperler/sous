@@ -346,9 +346,25 @@ so its cost and failures are visible without restoring the old opaque quality lo
   classifies failures; `deterministic_deliver.py`
   pushes and opens/reuses the PR. Mechanical work is scripts, not model calls (an LLM asked
   to run `git worktree add` answers in prose and fails schema validation).
+- **A base merged in after INTAKE is measured too (#671).** The pre-DELIVER sync (#585) brings a
+  newer trunk into the branch, and INTAKE's baselines say nothing about what is red there. The sync
+  runs on the scheduler's thread, so it only records `Task.baseline_refresh` (the base, and whether
+  the lint and test halves are still due). The runner of the next TEST or ENGINE-lane DELIVER
+  measures (`adapters/execution/baseline_refresh.py`), and only if something is red that the
+  recorded baselines do not explain: lint runs in the task worktree first, and unit failures go
+  through TEST's own re-run first. The base is then measured in a scratch checkout, through the
+  run's baseline cache, and the failures TEST already has are sorted again without a second run.
+  The result travels as `StageResult.baseline_refresh`, never in `structured_output`, and the fold
+  adds it to `baseline_lint`, `baseline_failures` and `baseline_flaky`, for a failed stage too.
+  `baseline_refreshed` records what was added. `baseline_refresh_failed` (warning) says which half
+  could not be measured and why; that half stays due. A green impacted-only run leaves the test half
+  due. Limits: MICRO has no TEST, so only its lint half is measured. A model DELIVER measures
+  nothing, so a conflict a human merges after the task parked is measured only when a TEST or
+  ENGINE-lane DELIVER follows (otherwise the warning says it was not). A trunk that IMPLEMENT merges
+  on its own, with no sync before it, leaves no request.
 - **Full test suites are limited per machine (#593).** `host_slots.suite_slot` is held around every
-  full-suite command: TEST's (and the engine's re-run of a model TEST), INTAKE's baseline, and both
-  merge gates' test commands. Impacted-only runs and re-runs narrowed to the failed tests take no
+  full-suite command: TEST's (and the engine's re-run of a model TEST), INTAKE's baseline, the
+  baseline of a base merged in later (#671), and both merge gates' test commands. Impacted-only runs and re-runs narrowed to the failed tests take no
   slot. The slots are `flock`ed files in `~/.cache/orchestrator/test-slots`
   (`ORCHESTRATOR_TEST_SLOT_DIR` overrides it), so every driver on the machine shares them and the
   kernel frees one when its holder dies. The default is one slot; an adapter raises it with
@@ -504,7 +520,8 @@ never satisfy.
   loop. Deterministic project policy findings merge in via the `review_findings` hook (#65)
   and force `approved=false`, but only for problems the task caused (#591,
   `orchestrator/policy_gate.py`). INTAKE records what lint and typecheck already report at
-  base as `Task.baseline_lint`, and `_merge_policy_findings` blocks only on findings not in
+  base as `Task.baseline_lint`, a base merged in before DELIVER adds what it reports (#671), and
+  `_merge_policy_findings` blocks only on findings not in
   it; the inherited ones are noted, not filed. A red benchmark re-runs once, records load and
   CPU count on every outcome (`policy_gate_result` event), and blocks only when red twice on
   a machine that was not overloaded; otherwise it is an `inconclusive` advisory. The engine

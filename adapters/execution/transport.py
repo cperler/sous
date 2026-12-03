@@ -34,7 +34,14 @@ from orchestrator.schemas.enums import (
     Provider,
     ResultStatus,
 )
-from orchestrator.schemas.work import LaneUsed, StageResult, SubCall, TokenUsage, WorkItem
+from orchestrator.schemas.work import (
+    BaselineRefresh,
+    LaneUsed,
+    StageResult,
+    SubCall,
+    TokenUsage,
+    WorkItem,
+)
 from orchestrator.status_store import safe_task_dirname
 from orchestrator.stream_probe import (
     claude_final_text,
@@ -74,6 +81,8 @@ class RawResult:
     # Adapter-detected degraded/refused execution evidence.  The engine is the sole event
     # writer; ``to_stage_result`` carries these notices across that seam.
     execution_notices: tuple[dict[str, object], ...] = ()
+    # #671: baselines measured at a base merged in after INTAKE. Set by a runner only.
+    baseline_refresh: BaselineRefresh | None = None
     # {"anchor", "count", "commits": [...]} stamped by the checkpoint wrapper when a
     # FAILED/TIMED-OUT attempt left commits past the anchor (#59); None otherwise.
     salvage: dict | None = None
@@ -952,6 +961,7 @@ def to_stage_result(
         sub_results=sub_results,
         sub_calls=sub_calls,
         execution_notices=raw.execution_notices,
+        baseline_refresh=raw.baseline_refresh,
         token_usage=raw.usage,
         usage_recovered=raw.usage_recovered,
         model_usage=raw.model_usage,
