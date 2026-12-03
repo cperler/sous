@@ -9,4 +9,6 @@ You own the `test` stage: get the change green.
 Fix regressions **you** introduced; do not chase failures inherited from the baseline.
 
 Return the stage's structured output: `passed` (bool), `failures` (list of failing test
-ids; empty when green), `validation_notes` (what ran and what failed).
+ids; empty when green), `validation_notes` (what ran and what failed). If you fixed
+anything, commit it and also return `files_changed` and `commits` (the SHAs) for your own
+work; omit both when you only ran tests.

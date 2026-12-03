@@ -12,6 +12,16 @@
       "description": "ids of failing tests (empty when green)"
     },
     "validation_notes": {"type": "string", "description": "what the tests assert / any gaps"},
+    "files_changed": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "#590: only the files this stage itself changed and committed; empty or omitted when it only ran tests. The engine fails the stage when files are listed and no commit landed."
+    },
+    "commits": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "#590: SHAs (full or abbreviated, nothing else in the string) of the commits THIS stage made; empty or omitted when it made none. The engine fails the stage when one is not on the branch."
+    },
     "change_class": {
       "type": "string",
       "enum": ["docs-only", "code"],

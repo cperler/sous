@@ -87,6 +87,14 @@ class StageSpec:
     tool_policy: ToolPolicy | None = None
 
 
+# #590: what a committing stage reports, which ``Engine._stage_claim_gate`` checks with git.
+# "This pass" because a fix cycle that repeats the whole task's list claims work it did not do.
+_COMMITS_FIELD = "commits (SHAs of the commits this pass made, [] if none)"
+_THIS_PASS_ONLY = (
+    "files_changed and commits cover THIS pass only ([] when it had nothing to add); the "
+    "engine checks them against git and fails a stage whose reported work is not on the branch."
+)
+
 # The collapsed stages. Templates are deliberately terse, goal-plus-constraints
 # (newer models do better with that than enumerated micro-steps — design-doc §2).
 STAGE_SPECS: dict[Stage, StageSpec] = {
@@ -189,7 +197,9 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "`blocked_reason` to what blocks it and what a human must decide, which parks "
             "the task for a human. Without a blocked_reason, committed=false means already "
             "done, never unfinished or blocked.\n"
-            "Return: files_changed, summary, committed, and blocked_reason only when blocked."
+            f"Return: files_changed, {_COMMITS_FIELD}, summary, committed, and blocked_reason "
+            "only when blocked. "
+            f"{_THIS_PASS_ONLY}"
         ),
     ),
     Stage.SIMPLIFY: StageSpec(
@@ -205,7 +215,7 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "working tree. Remove needless indirection, duplication, and accidental "
             "complexity without changing behavior or expanding scope. Run focused checks "
             "when useful and commit any simplification; a clean no-op is valid.\n"
-            "Return: files_changed, summary, committed."
+            f"Return: files_changed, {_COMMITS_FIELD}, summary, committed. {_THIS_PASS_ONLY}"
         ),
     ),
     Stage.OPTIMIZE: StageSpec(
@@ -254,10 +264,12 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "benchmark before and after your commit and reverts the commit only if a metric "
             "gets slower beyond the project's tolerance (or the change breaks the benchmark). "
             "Commit everything you mean to keep: the engine discards uncommitted leftovers.\n"
-            "Return: impact (none|local|hot_path), files_changed, summary, committed, "
+            f"Return: impact (none|local|hot_path), files_changed, {_COMMITS_FIELD}, summary, "
+            "committed, "
             "changes (list of {description, rationale}), optional measurements "
             "(name/before/after/unit per thing you actually timed — never an estimate), and "
-            "suggestions (list of {description, rationale, disposition})."
+            "suggestions (list of {description, rationale, disposition}). "
+            f"{_THIS_PASS_ONLY}"
         ),
     ),
     Stage.TEST: StageSpec(
@@ -276,7 +288,9 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "change. Tests under baseline_flaky failed at base but passed on a re-run: "
             "they are unreliable, so re-run one that fails before treating it as caused.\n"
             "Return: passed, failures (list of failing test ids), validation_notes (what "
-            "ran and what failed)."
+            "ran and what failed). If you fixed anything, commit it and also return "
+            f"files_changed and {_COMMITS_FIELD}; omit both when you only ran tests. "
+            f"{_THIS_PASS_ONLY}"
         ),
     ),
     Stage.DELIVER: StageSpec(

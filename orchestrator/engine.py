@@ -35,7 +35,13 @@ from .alerting import (
 )
 from .base_sync import CONFLICT as BASE_SYNC_CONFLICT
 from .base_sync import SYNCED as BASE_SYNC_SYNCED
-from .base_sync import BaseSyncOutcome, base_branch_name, project_base_branch, sync_base
+from .base_sync import (
+    BaseSyncOutcome,
+    base_branch_name,
+    is_ancestor,
+    project_base_branch,
+    sync_base,
+)
 from .benchmark_gate import (
     DEFAULT_BENCHMARK_TOLERANCE,
     compare_benchmarks,
@@ -211,15 +217,18 @@ from .spec_refresh import diff_summary as spec_diff_summary
 from .spec_refresh import fingerprint as spec_fingerprint
 from .stages import STAGE_SPECS, DiffStat, render_prompt, render_review_plan
 from .state_machine import (
+    CLAIM_CHECKED_STAGES,
     OPTIMIZE_REVERT_KEY,
     apply_result,
     begin_stage,
     deliver_base_mismatch,
     deliver_push_mismatch,
+    empty_range_reason,
     is_done,
     keep_open_violation,
     next_stage,
     no_test_surface,
+    off_branch_reason,
     pr_not_opened,
     prompt_context,
     proving_mutation_count,
@@ -229,6 +238,7 @@ from .state_machine import (
     resolve_learnings,
     resume_point,
     review_proof_gate,
+    stage_claims,
     surviving_mutant_disposition,
     unchecked_named_survivors,
     unjudged_tests_notice,
@@ -553,6 +563,10 @@ _BENCHMARK_TIMEOUT_S = 1800
 # hung or credential-prompting remote reads as "unverified" quickly instead of stalling
 # record(); GIT_TERMINAL_PROMPT=0 makes a prompting remote fail fast rather than hang.
 _DELIVER_LS_REMOTE_TIMEOUT_S = 30
+
+# #590: reported commits checked per stage result. Each costs two local git calls, and a stage
+# makes a handful; past the cap the rest are evented as unchecked.
+_CLAIMED_SHA_CAP = 20
 
 # The veto an OPTIMIZE result gets when the gate decided NOT to keep its commit but could not
 # confirm the commit is off the worktree's HEAD (#520 review). Dropping the checkpoint alone
@@ -3797,6 +3811,15 @@ class Engine:
                 effective = effective.model_copy(
                     update={"status": ResultStatus.FAILURE, "error": proof_error}
                 )
+        # #590: what a committing stage says it landed must be on the branch. Before the
+        # benchmark gate, which may itself take OPTIMIZE's commit off HEAD: after it, the
+        # stage would be blamed for the engine's own revert.
+        effective, claim_event = self._stage_claim_gate(
+            run_id, task, effective, prior_checkpoint_sha=prior_checkpoint_sha
+        )
+        if claim_event is not None:
+            events.append(claim_event)
+        false_claim = claim_event is not None and claim_event["type"] == "stage_claim_false"
         # #520: the OPTIMIZE pass, checked by the harness for REGRESSIONS. The engine runs
         # the project adapter's declared benchmark before and after the stage's commit and
         # strips the checkpoint (plus hard-resets the worktree) when the numbers got slower or
@@ -4218,7 +4241,9 @@ class Engine:
                     # Default: clear (design pass §2 fresh-after-failure). Warm retry (#8) keeps
                     # it only when the run opted in AND the failure was mechanical AND the
                     # worktree still matches the session — see _settle_failed_session.
-                    outcome = self._handle_failure(t, effective, run=run)
+                    outcome = self._handle_failure(
+                        t, effective, run=run, false_claim=false_claim
+                    )
             # #546: an outcome that re-runs REVIEW supersedes this review's output, so its
             # `file` requests are carried onto the task doc in this same transaction.
             if outcome in _REVIEW_SUPERSEDING_OUTCOMES and effective.stage is Stage.REVIEW:
@@ -4885,6 +4910,103 @@ class Engine:
         if result.stage is Stage.DELIVER:
             return pr_not_opened(result.structured_output)
         return None
+
+    def _stage_claim_gate(
+        self, run_id: str, task: Task, result: StageResult, *, prior_checkpoint_sha: str | None
+    ) -> tuple[StageResult, dict | None]:
+        """Fail a SUCCESS committing stage whose reported work is not on the branch (#590, #543);
+        returns the (possibly failed) result and the audit event to commit with it, if any.
+
+        Two checks over what ``stage_claims`` reads, both in the task worktree:
+
+        * every reported commit, and the runner's checkpoint, is an ancestor of HEAD;
+        * a stage that lists ``files_changed`` added at least one commit since the previous
+          checkpoint (``base_sha`` for the first one).
+
+        A confirmed false claim downgrades the result to FAILURE with the reason as ``error``,
+        so the ordinary retry carries it as learnings, and emits warning-grade
+        ``stage_claim_false``. Fail-OPEN when git cannot answer: the result stands and a
+        warning-grade ``stage_claim_unverified`` says what nobody checked. A stage that claims
+        nothing, or whose claims all hold, emits nothing.
+
+        Not false claims: an IMPLEMENT that says it is blocked (#707), and ``committed: false``
+        over a clean worktree, which is a pass with nothing to add. ``_confirm_no_change``
+        decides whether that one ends the task (#682)."""
+        if (
+            result.status is not ResultStatus.SUCCESS
+            or result.stage not in CLAIM_CHECKED_STAGES
+            or self._implement_blocked(result) is not None
+        ):
+            return result, None
+        files, shas, malformed = stage_claims(result)
+        if not (files or shas or malformed):
+            return result, None
+        base = {"ts": _now(), "level": "warning", "run_id": run_id, "task_id": task.task_id,
+                "stage": result.stage.value, "attempt": result.attempt, "files": files[:10],
+                "files_count": len(files)}
+
+        def unverified(*why: str) -> tuple[StageResult, dict]:
+            return result, {**base, "type": "stage_claim_unverified", "detail": "; ".join(why)}
+
+        def rejected(reason: str, detail: str, **facts: str) -> tuple[StageResult, dict]:
+            failed = result.model_copy(update={"status": ResultStatus.FAILURE, "error": detail})
+            return failed, {**base, "type": "stage_claim_false", "reason": reason,
+                            "detail": detail, **facts}
+
+        worktree = str(task.context.get("worktree") or "").strip()
+        if not worktree or not Path(worktree).is_dir():
+            return unverified(f"task worktree {worktree or '(unset)'} is not a directory")
+        unchecked = [f"{text!r} is not a commit SHA" for text in malformed[:_CLAIMED_SHA_CAP]]
+        if len(shas) > _CLAIMED_SHA_CAP:
+            unchecked.append(f"only {_CLAIMED_SHA_CAP} of {len(shas)} reported commits checked")
+        try:
+            at = run_git(worktree, "rev-parse", "--verify", "HEAD")
+            if at.returncode != 0:
+                return unverified(f"could not read HEAD: {(at.stderr or '').strip()[:200]}")
+            head = at.stdout.strip()
+            for sha in shas[:_CLAIMED_SHA_CAP]:
+                # merge-base exits 128 for a commit that does not exist, which is_ancestor
+                # reports as "git could not say". HEAD just read, so a quiet exit 1 here means
+                # there is no such commit, and that is an answer.
+                found = run_git(worktree, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+                on_branch = (
+                    is_ancestor(worktree, found.stdout.strip(), head) if found.returncode == 0
+                    else False if found.returncode == 1 else None
+                )
+                if on_branch is None:
+                    unchecked.append(f"git could not compare {sha} with HEAD")
+                elif not on_branch:
+                    return rejected("sha_not_on_branch", off_branch_reason(result.stage, sha, head),
+                                 sha=sha, head=head)
+            since = str(prior_checkpoint_sha or task.context.get("base_sha") or "").strip()
+            if files and not since:
+                unchecked.append("no earlier checkpoint or base_sha to count commits from")
+            elif files:
+                commit_range = f"{since}..{head}"
+                # The pre-DELIVER base sync (#585) merges trunk in and re-runs TEST, so the
+                # engine's own merge is in TEST's range and must not stand in for its work.
+                own = ("--first-parent", "--no-merges") if result.stage is Stage.TEST else ()
+                counted = run_git(worktree, "rev-list", "--count", *own, commit_range)
+                count = counted.stdout.strip()
+                if counted.returncode != 0 or not count.isdigit():
+                    unchecked.append(f"git could not count {commit_range}: "
+                                     f"{(counted.stderr or '').strip()[:200]}")
+                elif int(count) == 0:
+                    nothing_to_add = False
+                    if (result.structured_output or {}).get("committed") is False:
+                        status = run_git(worktree, "status", "--porcelain")
+                        if status.returncode != 0:
+                            return unverified(*unchecked, "git status failed: "
+                                              f"{(status.stderr or '').strip()[:200]}")
+                        nothing_to_add = not status.stdout.strip()
+                    if not nothing_to_add:
+                        return rejected(
+                            "empty_range", empty_range_reason(result.stage, files, commit_range),
+                            range=commit_range, head=head,
+                        )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return unverified(*unchecked, f"git read raised {type(exc).__name__}: {exc}"[:300])
+        return unverified(*unchecked) if unchecked else (result, None)
 
     def _confirm_no_change(
         self, run_id: str, task: Task, result: StageResult
@@ -6378,7 +6500,9 @@ class Engine:
             return True
         return task.salvage_in_place
 
-    def _handle_failure(self, task: Task, result: StageResult, *, run: Run) -> str:
+    def _handle_failure(
+        self, task: Task, result: StageResult, *, run: Run, false_claim: bool = False
+    ) -> str:
         """Decide what a FAILED (or otherwise non-successful) stage result does to the task,
         apply it, and return the outcome name recorded on ``stage_recorded``.
 
@@ -6389,6 +6513,10 @@ class Engine:
         ``failure_kinds == ["infra"]`` counts as infra whatever the project's classifier
         says, and sets ``Task.test_wait_for_quiet`` so its re-run waits until no other
         task is running TEST (#642).
+
+        ``false_claim`` marks a result ``_stage_claim_gate`` failed (#590). The runner's output
+        is then about a stage that went well, so it is never classified: text that looks like an
+        infra error must not buy a free re-run, nor a listed inherited failure a fix cycle.
         """
         # #375: the provider CLI refused to PARSE the command the harness built (a removed or
         # misspelled flag). Terminal on the FIRST attempt, ahead of every other failure path:
@@ -6420,13 +6548,13 @@ class Engine:
         # not stack the breaker's identical-code-failure streak, and (the #14 loop,
         # below) it earns an environment reset + a free re-run of the SAME attempt
         # instead of burning the retry budget on a broken runner.
-        classified = self._classify_failure(result)
+        classified = [] if false_claim else self._classify_failure(result)
         # #642: the ENGINE-lane runner knows when a command timed out or never started, and
         # says so as ``failure_kinds: ["infra"]``. That is authoritative whatever the
         # project's classifier makes of the text: a scaffolded classifier only parses
         # ``FAILED <id>`` lines, so it returned nothing for ``<unit timeout>`` and two
         # timeouts on an overloaded host tripped the breaker on code that was fine.
-        runner_infra = self._runner_reported_infra(result)
+        runner_infra = not false_claim and self._runner_reported_infra(result)
         infra_only = runner_infra or (
             bool(classified) and all(f.kind is FailureKind.INFRA for f in classified)
         )
@@ -6537,7 +6665,9 @@ class Engine:
         # #541: a red ENGINE-lane TEST has nothing to retry with. Nobody edits anything between
         # attempts, so the identical code would go red identically, and no model is there to
         # fix its own regression the way a model TEST could. The implementer does it instead.
-        if self._red_test_implicates_code(task, result, infra_only=infra_only):
+        if not false_claim and self._red_test_implicates_code(
+            task, result, infra_only=infra_only
+        ):
             if task.test_fix_cycles >= task.max_attempts - 1:
                 task.state = TaskState.FAILED
                 task.error_signatures = []

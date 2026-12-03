@@ -327,6 +327,10 @@ _REJECT = {
 }
 
 
+# The pass commits nothing in these fixtures, so it must not claim files (#590).
+_NO_OP_OPTIMIZE = {"files_changed": [], "summary": "nothing to speed up", "committed": False}
+
+
 def _head(wt) -> str:
     return _git(wt, "rev-parse", "HEAD").stdout.strip()
 
@@ -346,7 +350,9 @@ def _first_cycle_to_rejection(eng: Engine, wt, base) -> str:
         if work.stage is Stage.IMPLEMENT:
             _commit(wt, "src/app.py", "print('feature')\n")
         seen_optimize |= work.stage is Stage.OPTIMIZE
-        eng.record("r1", make_result(work, checkpoint=_checkpoint(wt, work.stage.value)))
+        out = _NO_OP_OPTIMIZE if work.stage is Stage.OPTIMIZE else None
+        eng.record("r1", make_result(work, structured_output=out,
+                                     checkpoint=_checkpoint(wt, work.stage.value)))
     assert seen_optimize, "the first cycle changed src/, so OPTIMIZE must have dispatched"
     reviewed = _head(wt)
     out = eng.record("r1", make_result(work, structured_output=_REJECT))

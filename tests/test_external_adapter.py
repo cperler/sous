@@ -9,6 +9,7 @@ so drift fails loudly up front instead of mid-run.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +18,7 @@ from orchestrator import scaffold
 from orchestrator.cli import main as cli
 from orchestrator.project_loader import load_project, validate_config
 from orchestrator.scaffold import load_kit_manifest, profile_from_languages, scaffold_adapter
+from orchestrator.schemas.enums import Stage
 from orchestrator.schemas.work import WorkItem
 from tests.conftest import make_result
 
@@ -185,6 +187,11 @@ def test_cli_drives_a_task_end_to_end_on_a_project_owned_adapter(
             break
         wi = WorkItem.model_validate(work)
         result_file = tmp_path / "result.json"
+        if wi.stage is Stage.IMPLEMENT:  # the default output claims a.py, so commit it (#590)
+            (Path(wi.cwd) / "a.py").write_text("x = 1\n")
+            for argv in (["git", "add", "a.py"],
+                         ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "a"]):
+                subprocess.run(argv, cwd=wi.cwd, check=True)
         result_file.write_text(make_result(wi).model_dump_json())
         recorded.append(run("record", "--result", str(result_file))["stage"])
     # intake is drained deterministically by `next`, so the supervisor records 5 model stages.
