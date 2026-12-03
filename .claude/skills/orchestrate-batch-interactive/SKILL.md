@@ -132,11 +132,12 @@ and often can't parse. If the invocation args include **`--triage-followups`** (
 human asks to triage the run's filed issues), then **after** the run reaches a terminal
 `run_state` and the audit gate above is clean, invoke the **`triage-followups`** skill on
 this `RUN`:
-- It enumerates only the issues THIS run filed (matched by each issue's
-  `Filed automatically from the <task_id> review` provenance footer, open issues only) and
-  walks them **one at a time**, explaining each from its source review finding
-  (`stages/<task>/NN-review.json`) and the code it points at, then takes the human's
-  keep / close / promote / edit decision per issue.
+- It enumerates only the issues THIS run filed (matched by the provenance markers in each
+  issue's body, integration-gate bugs included, open issues only) and walks them
+  **one at a time**, explaining each from its source (the review record in
+  `stages/<task>/NN-review.json`, or the gate's result) and the code it points at, then
+  takes the human's
+  keep / close / already-resolved / promote / fix-now / edit decision per issue.
 - It is a pure human-judgment gate — read-only on the run, acting only on GitHub. It is
   re-runnable (open-only enumeration), so the human can also defer triage and run
   `triage-followups` on this run later instead of inline. Without the flag, behavior is

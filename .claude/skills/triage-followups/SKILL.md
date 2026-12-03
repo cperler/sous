@@ -153,8 +153,9 @@ Then ask the human to pick a disposition (offer these; "keep" is the safe defaul
   <commit/PR>: <what fixed it, and the check that now passes>."`. Do not use **close** here:
   its "not planned" reason would record finished work as dropped.
 - **promote** — do it soon. Note it for the next `batch-plan` (or, if it's really a new
-  chunk of work, `spec-intake`). Add an `enhancement` label if missing and comment that
-  it's queued. Do NOT start building it here — triage decides, it doesn't implement.
+  chunk of work, `spec-intake`). Add an `enhancement` label only if the issue has no
+  category label yet (a gate issue is already a `bug`; leave it one), and comment that it's
+  queued. Do NOT start building it here — triage decides, it doesn't implement.
 - **fix-now / fold** — too small to track: a real one-liner the review should have folded
   into the PR (the #213 class). Apply the fix directly now (a trivial in-place change),
   then close the issue with the rationale and a pointer to where it landed: `gh issue

@@ -27,6 +27,17 @@ FOOTERS = {
     "pre-merge": "Filed automatically by the pre-merge batch gate",
     "post-merge": "Filed automatically by the post-merge trunk gate",
 }
+DISPOSITIONS = "keep / close / already-resolved / promote / fix-now / edit"
+DISPOSITION_DOCS = [
+    *SKILLS,
+    *(
+        REPO / root / "skills" / f"orchestrate-{kind}-interactive" / "SKILL.md"
+        for root in (".claude", ".agents")
+        for kind in ("batch", "task")
+    ),
+    REPO / "USING.md",
+    REPO / "CHEATSHEET.md",
+]
 
 
 def _filed_body(tmp_path: Path, gate: str, run_id: str) -> str:
@@ -65,3 +76,9 @@ def test_skill_names_the_gate_markers(skill: Path) -> None:
     branch = text[text.index("**(c) integration gate:**"):text.index("Union the three sets")]
     for marker in (*FOOTERS.values(), RUN_MARKER):
         assert marker in branch
+
+
+@pytest.mark.parametrize("doc", DISPOSITION_DOCS, ids=lambda p: str(p.relative_to(REPO)))
+def test_every_doc_lists_the_same_dispositions(doc: Path) -> None:
+    text = " ".join(doc.read_text(encoding="utf-8").split()).lower()
+    assert DISPOSITIONS in text
