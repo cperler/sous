@@ -1153,10 +1153,28 @@ def _test_stage_fact(task: Task) -> str:
     return "engine" if Stage.TEST in task.deterministic_stages else "model"
 
 
+# The stages that can change or verify the code before it is delivered.
+_CODE_STAGES = (Stage.IMPLEMENT, Stage.SIMPLIFY, Stage.OPTIMIZE, Stage.TEST)
+
+
+def policy_gate_stage(task: Task) -> Stage | None:
+    """The stage whose success means the code is ready for the project's policy gate, so a red
+    gate costs no model review (#688): TEST, or IMPLEMENT on a pipeline without one (micro).
+
+    None when the pipeline has no REVIEW (the gate belongs to REVIEW, so none runs at all) or
+    no IMPLEMENT before it to fix what the gate finds."""
+    if Stage.REVIEW not in task.pipeline:
+        return None
+    before = task.pipeline[:task.pipeline.index(Stage.REVIEW)]
+    if Stage.IMPLEMENT not in before:
+        return None
+    return next(s for s in reversed(before) if s in _CODE_STAGES)
+
+
 def reset_for_fix_cycle(task: Task, from_stage: Stage, *, cause: str = "review") -> list[Stage]:
     """Re-open the tail of the pipeline for a fix cycle: every pipeline stage at/after
     ``from_stage`` gets a fresh PENDING record, so ``next_stage`` returns ``from_stage`` and
-    the fix re-runs implement→…→review. ``cause`` (what sent it back: ``review`` or ``test``)
+    the fix re-runs implement→…→review. ``cause`` (what sent it back, e.g. ``review``, ``test``)
     names the cycle in the resume hint; a ``review`` cycle also records the commit that
     review saw (``last_checkpoint.sha``) as ``Task.review_fix_base_sha`` (#564), so the
     cycle's OPTIMIZE can classify the cycle's own diff rather than the whole task's.

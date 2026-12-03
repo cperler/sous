@@ -294,10 +294,13 @@ def test_hook_that_accepts_changed_files_gets_them_and_skips_the_benchmark(tmp_p
     w = _advance_to_review(eng, intake={**_INTAKE, "worktree": str(repo), "base_sha": base_sha})
     out = eng.record("r1", make_result(w, structured_output=dict(_APPROVE)))
     assert out["outcome"] == "task_completed"
-    assert [sorted(c) for c in project.seen] == [["tools/new.py", "tools/report.py"]]
-    (event,) = [e for e in eng.store.read_events("r1") if e["type"] == "policy_gate_result"]
-    assert event["verdict"] == "skipped" and event["runs"] == []
-    assert event["changed_files_count"] == 2 and event["bench_paths"] == ["src/taker"]
+    # Twice, after TEST and at REVIEW: the change is uncommitted, so no receipt covers it (#688).
+    assert [sorted(c) for c in project.seen] == [["tools/new.py", "tools/report.py"]] * 2
+    events = [e for e in eng.store.read_events("r1") if e["type"] == "policy_gate_result"]
+    assert [e["stage"] for e in events] == ["test", "review"]
+    for event in events:
+        assert event["verdict"] == "skipped" and event["runs"] == []
+        assert event["changed_files_count"] == 2 and event["bench_paths"] == ["src/taker"]
     assert project.task_source.followups == []
 
 

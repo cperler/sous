@@ -31,8 +31,9 @@ logs. Stop and ask at the points marked **STOP**.
    with its output tail), `skipped_tasks` (failed tasks, decomposition umbrellas), and `filed`
    (the bug it opened).
 4. `RUN_DIR/events.jsonl`: `task_decomposed` (umbrella → child issues), `followup_filed`,
-   `improvement_not_filed`, `review_fixup_*`, `test_failed_fix_cycle`, and any warning-grade
-   event. A decomposed umbrella has no branch or PR; its children carry the code.
+   `improvement_not_filed`, `review_fixup_*`, `test_failed_fix_cycle`,
+   `policy_gate_fix_cycle`, and any warning-grade event. A decomposed umbrella has no
+   branch or PR; its children carry the code.
 5. For each **failed** task, read why: its `status-<RUN>-#N.json` `context.summary` and the
    failing stage's `stages/<N>/*.md` / `*.stream.jsonl`. Classify it:
    - **nothing to do**: the work was already on trunk, or the issue is moot. Close the issue

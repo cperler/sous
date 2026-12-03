@@ -405,7 +405,8 @@ so its cost and failures are visible without restoring the old opaque quality lo
   project (`model_test_stage = True`) can opt back into a model TEST. The runner cannot fix what it
   finds and retrying it re-runs identical code, so a red run that reached a verdict re-opens
   IMPLEMENT with the failing ids and output tail as a learning (`test_failed_fix_cycle`, at most
-  `max_attempts - 1` per task, then the task fails). A run that only timed out or could not start
+  `max_attempts - 1` per task, shared with a red policy gate, then the task fails). A run
+  that only timed out or could not start
   (`failure_kinds == ["infra"]`, or no output) keeps the same-stage retry, since the code was
   never shown to be wrong. Whether the tests mean anything is REVIEW's required output:
   `tests_meaningful` plus `mutation_checks` (which mutation, which tests failed on it). For a
@@ -549,13 +550,19 @@ never satisfy.
   triggers a fix cycle: `reset_for_fix_cycle` re-opens implement→…→review (bounded by
   `max_review_cycles`). Convergence auto-approval (`_review_verdict`): a re-review whose
   blocking issues are a subset of the prior rejection's — no net-new findings — ends the
-  loop. Deterministic project policy findings merge in via the `review_findings` hook (#65)
-  and force `approved=false`, but only for problems the task caused (#591,
+  loop. Deterministic project policy findings come from the `review_findings` hook (#65). It
+  runs after TEST (`state_machine.policy_gate_stage`: IMPLEMENT on micro), so a red gate
+  re-opens IMPLEMENT as `policy_gate_fix_cycle` with no review dispatched, on the same
+  `test_fix_cycles` budget as a red TEST (#688). A gate with nothing blocking leaves
+  `Task.policy_gate_receipt`, which REVIEW reads (`policy_gate_receipt_used`) if the worktree
+  is still exactly that commit. Otherwise REVIEW runs the hook itself, and a blocking finding
+  forces `approved=false`. That includes every case the early run cannot judge
+  (`pre_review_gate_skipped`: no readable commit, or a merged base whose lint is not measured
+  yet). Either way the gate blocks only for problems the task caused (#591,
   `orchestrator/policy_gate.py`). INTAKE records what lint and typecheck already report at
   base as `Task.baseline_lint`, a base merged in before DELIVER adds what it reports (#671), and
-  `_merge_policy_findings` blocks only on findings not in
-  it; the inherited ones are noted, not filed. A red benchmark re-runs once, records load and
-  CPU count on every outcome (`policy_gate_result` event), and blocks only when red twice on
+  only findings not in it block; the inherited ones are noted, not filed. A red benchmark
+  re-runs once, records load and CPU count on every outcome (`policy_gate_result` event), and blocks only when red twice on
   a machine that was not overloaded; otherwise it is an `inconclusive` advisory. The engine
   also passes the task's changed files to a hook that accepts `changed_files` (#634), and
   when the adapter declares `bench_paths` (profile.toml `[bench] paths`) and the change

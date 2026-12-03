@@ -73,12 +73,13 @@ class _Project(FakeProject):
 
     test_shell_cmd = test_e2e_cmd
 
-    def typecheck_cmd(self):
-        return self._sh("lint", 'for f in *.lint; do [ -e "$f" ] && while read -r m; do '
+    def typecheck_cmd(self, kind="lint"):
+        return self._sh(kind, 'for f in *.lint; do [ -e "$f" ] && while read -r m; do '
                                 'echo "$f:1:1: $m"; rc=1; done < "$f"; done')
 
     def review_findings(self, *, worktree=None):
-        proc = subprocess.run(self.typecheck_cmd(), cwd=worktree, capture_output=True, text=True)
+        # Logged apart from "lint", which counts what the baseline refresh ran.
+        proc = subprocess.run(self.typecheck_cmd("gate"), cwd=worktree, capture_output=True, text=True)
         if proc.returncode == 0:
             return []
         return [{"description": "lint gate is RED", "severity": "critical", "blocking": True,
@@ -165,10 +166,9 @@ def test_a_lint_error_from_the_synced_base_does_not_block_review(tmp_path, proj,
 
 
 def test_an_error_the_task_added_still_blocks_after_the_refresh(tmp_path, proj, repos) -> None:
-    _commit(repos[1], "own.lint", "E722 bare except\n", "own error")
     eng, w = _synced(tmp_path, proj, repos, old_lint="F841 unused lambda")
-    eng.record("r1", _run(proj, w))
-    assert _review(eng)["outcome"] == "review_rejected_fix_cycle"
+    _commit(repos[1], "own.lint", "E722 bare except\n", "own error")
+    assert eng.record("r1", _run(proj, w))["outcome"] == "policy_gate_fix_cycle"
     learning = _task(eng).learning_texts[-1]
     assert "E722" in learning and "F841" not in learning
 
@@ -187,14 +187,14 @@ def test_a_second_copy_of_an_error_known_at_both_bases_still_blocks(
         "branch": "task/t1", "worktree": str(work), "base_sha": _git(seed, "rev-parse", "HEAD"),
         "baseline_captured": True, "baseline_lint": ["old.lint: E1 x"],
     }))
-    _commit(work, "old.lint", "E1 x\nE1 x\n", "own copy")
     sync._past_test(eng)
+    _commit(work, "old.lint", "E1 x\nE1 x\n", "own copy")
     _trunk(seed, c_txt="c")
-    eng.record("r1", _run(proj, eng.next_work("r1", "t1")))
+    out = eng.record("r1", _run(proj, eng.next_work("r1", "t1")))
 
     assert _events(eng, "baseline_refreshed")[0]["lint"] == "measured"
     assert _task(eng).baseline_lint == ["old.lint: E1 x"]
-    assert _review(eng)["outcome"] == "review_rejected_fix_cycle"
+    assert out["outcome"] == "policy_gate_fix_cycle"
 
 
 def test_a_task_without_a_test_stage_is_refreshed_by_deliver(

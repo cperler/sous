@@ -29,6 +29,7 @@ from orchestrator.schemas.enums import (
     TaskState,
 )
 from orchestrator.schemas.stage_schemas import load_stage_schema
+from orchestrator.schemas.status import Learning
 from orchestrator.stages import render_prompt
 from orchestrator.status_store import StatusStore
 from tests.conftest import FakeProject, make_result
@@ -461,6 +462,32 @@ def test_approving_a_blocked_implement_runs_it_again_in_the_same_worktree(eng) -
     assert again.reset_to is None  # a human may have fixed the blocker in the worktree
     assert again.session_ref is None
     _assert_continued(eng, eng.record("r1", make_result(again)))
+
+
+def test_a_blocked_implement_settles_no_learning_until_its_rerun_succeeds(eng, wt_project) -> None:
+    """#666 retires learnings when a stage succeeds. A blocked IMPLEMENT reports SUCCESS but
+    did not do the work, so the re-run must still see them, and then retire the blocker too."""
+    eng.add_task("r1", "t1")
+    work = _to_implement(eng, "t1")
+    eng.store.update_task("r1", "t1", lambda t: t.learnings.extend([
+        Learning(kind="base_conflict", stage=Stage.DELIVER, text="resolve the conflict"),
+        Learning(kind="review_rejection", stage=Stage.REVIEW, text="fix the finding"),
+    ]))
+    sha = wt_project.commit("t1", "scrap.txt")
+    eng.record("r1", make_result(
+        work, structured_output={**NO_CHANGE, "blocked_reason": BLOCKED},
+        checkpoint={"tag": "blocked", "sha": sha},
+    ))
+    conflict, finding, blocker = eng.store.load_task("r1", "t1").learnings
+    assert (conflict.resolved, finding.applied_sha, blocker.resolved) == (False, None, False)
+
+    eng.approve("r1", "t1", approved_by="craig")
+    again = eng.next_work("r1", "t1")
+    assert "resolve the conflict" in again.prompt and BLOCKED in again.prompt
+    wt_project.commit("t1")
+    eng.record("r1", make_result(again))
+    conflict, _, blocker = eng.store.load_task("r1", "t1").learnings
+    assert conflict.resolved and blocker.resolved
 
 
 def test_rejecting_a_blocked_implement_blocks_its_dependents(eng) -> None:
