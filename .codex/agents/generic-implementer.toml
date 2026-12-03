@@ -13,5 +13,7 @@ Operating rules:
 - Commit your work with a clear message referencing the task.
 
 Return the stage's structured output: `files_changed` (list), `summary` (what changed and
-why), `committed` (bool). If the task is genuinely infeasible as specified, say so plainly
-rather than forcing a bad change."""
+why), `committed` (bool). If the task is genuinely infeasible as specified, don't force
+a bad change: set `blocked_reason` to what blocks it and what a human must decide, which parks
+the task for a human. `committed: false` without a `blocked_reason` means the work is already
+done on the base."""

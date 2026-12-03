@@ -240,6 +240,12 @@ class RegistryPool:
         self._futures = [f for f in self._futures if f not in done]
         return [f.result() for f in harvested]
 
+    def begin_stop(self) -> None:
+        """Tell the dispatch threads the driver is about to end their commands (#601). Only sets
+        a flag, because it is called from a signal handler: taking the executor's lock there
+        could deadlock with the ``submit`` the signal interrupted."""
+        self._stop.set()
+
     def close(self) -> None:
         """Release the worker threads. Idempotent, and the pool is reusable afterwards (the
         executor is rebuilt lazily on the next submit) — the scheduler closes the pool it was

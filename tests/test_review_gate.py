@@ -121,8 +121,8 @@ def test_approved_fixup_reimplements_redelivers_and_records_application(tmp_path
     task = eng.store.load_task("r1", "t1")
     assert task.review_cycles == 1
     assert len(task.review_fixups) == 1 and task.review_fixups[0].applied is False
-    assert FIXUP["title"] in task.learnings[-1]
-    assert FIXUP["detail"] in task.learnings[-1]
+    assert FIXUP["title"] in task.learning_texts[-1]
+    assert FIXUP["detail"] in task.learning_texts[-1]
     for stage in (Stage.IMPLEMENT, Stage.TEST, Stage.DELIVER, Stage.REVIEW):
         assert task.stages[stage].status is StageStatus.PENDING
 
@@ -165,8 +165,8 @@ def test_rejected_review_combines_fixup_with_its_existing_cycle(tmp_path, projec
     task = eng.store.load_task("r1", "t1")
     assert task.review_cycles == 1  # one combined pass, not two resets/cycles
     assert len(task.review_fixups) == 1
-    assert "blocking issues" in task.learnings[-2]
-    assert FIXUP["title"] in task.learnings[-1]
+    assert "blocking issues" in task.learning_texts[-2]
+    assert FIXUP["title"] in task.learning_texts[-1]
     event = next(e for e in eng.store.read_events("r1")
                  if e["type"] == "review_fixup_scheduled")
     assert event["reason"] == "combined with blocking-review fix cycle"
@@ -310,7 +310,7 @@ def test_reviewer_vacuous_tests_verdict_rejects_even_when_approved(tmp_path, pro
     }))
     assert out["outcome"] == "review_rejected_fix_cycle"
     task = eng.store.load_task("r1", "t1")
-    assert "independent test-validate" in task.learnings[-1]
+    assert "independent test-validate" in task.learning_texts[-1]
     # fail-open unchanged: omitting the field on an approved review completes
     for _ in range(3):
         eng.record("r1", make_result(eng.next_work("r1", "t1")))
@@ -597,9 +597,9 @@ def test_finding_fixup_reimplements_and_reports_application_from_evidence(
     assert task.review_fixups[0].source == "finding"
     assert task.review_fixups[0].applied is False
     # ...and the implementer is told what to fix
-    assert FINDING_FIXUP["title"] in task.learnings[-1]
-    assert FINDING_FIXUP["detail"] in task.learnings[-1]
-    assert "review finding fixup" in task.learnings[-1]
+    assert FINDING_FIXUP["title"] in task.learning_texts[-1]
+    assert FINDING_FIXUP["detail"] in task.learning_texts[-1]
+    assert "review finding fixup" in task.learning_texts[-1]
     scheduled = next(e for e in eng.store.read_events("r1")
                      if e["type"] == "review_fixup_scheduled")
     assert scheduled["source"] == "finding"

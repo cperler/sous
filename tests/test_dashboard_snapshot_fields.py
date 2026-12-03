@@ -355,6 +355,7 @@ def test_cost_breakdown_counts_unmetered_per_stage(tmp_path) -> None:
     assert b["cost_usd"] == 1.5 and b["calls"] == 3 and b["unmetered_calls"] == 1
     assert b["input_tokens"] == 400 and b["output_tokens"] == 70
     assert b["by_stage"]["scope"] == {"cost_usd": 0.5, "calls": 2, "unmetered_calls": 1,
+                                      "estimated_calls": 0,
                                       "input_tokens": 100, "output_tokens": 20}
     assert b["by_stage"]["implement"]["unmetered_calls"] == 0
     assert b["by_task"]["t2"]["cost_usd"] == 1.0

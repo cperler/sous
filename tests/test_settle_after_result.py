@@ -28,6 +28,7 @@ from adapters.execution.transport import (
     classify_raw,
     claude_cli_transport,
 )
+from orchestrator.process_tree import descendant_pids
 from orchestrator.schemas.enums import ExecutionMode, Provider, ResultStatus, Stage
 from orchestrator.schemas.work import LanePolicy, WorkItem
 
@@ -214,7 +215,7 @@ def test_an_orphan_holding_stdout_after_exit_cannot_wedge_the_call(tmp_path) -> 
 def test_descendant_snapshot_never_includes_the_harness() -> None:
     # The harness is the provider's parent, never its descendant — and even asked about its
     # own parent's tree, the snapshot must not name this process.
-    assert os.getpid() not in T._descendant_pids(os.getppid())
+    assert os.getpid() not in descendant_pids(os.getppid())
 
 
 # --- the claude transport end to end -----------------------------------------------------

@@ -116,6 +116,15 @@ class TokenUsage(BaseModel):
         return self.input + self.output + self.cache_read + self.cache_write + self.cache_write_1h
 
 
+# What a cost figure rests on, as the ledger row's and the stage record's ``metered`` value:
+# True is the provider's own report, False means no usage was recovered (the 0.0 is an unknown,
+# #319), and "estimated" was priced from the stream's per-message usage because the call died
+# before its final report (#616). An estimate COUNTS toward totals and budgets, as a floor.
+# Readers that only separate known from unknown test ``metered is False``.
+ESTIMATED: Literal["estimated"] = "estimated"
+Metered = bool | Literal["estimated"]
+
+
 class FinderSpec(BaseModel):
     """One independent finder lens in a multi-agent REVIEW plan (#73 design §1).
 
@@ -180,6 +189,13 @@ class SubCall(BaseModel):
     # with no de-cumulation against prior rows.
     model_usage: dict[str, TokenUsage] | None = None
     provider_session_cost_usd: float | None = None
+    # Same stream estimate as ``StageResult.estimated_usage`` (#616), one level down.
+    estimated_usage: dict[str, TokenUsage] | None = None
+
+    @property
+    def total_usage(self) -> TokenUsage:
+        """Every token seen for this call: reported plus estimated (#616)."""
+        return sum((self.estimated_usage or {}).values(), self.usage)
 
 
 def compute_content_hash(
@@ -539,7 +555,8 @@ class StageResult(BaseModel):
     # $0 — the ledger writes such a row ``priced=False``/``metered=False`` rather than
     # asserting a confident $0.0000 for a call that may have cost real money. True (the
     # default) on every metered success, on genuinely-$0 lanes (deterministic ENGINE), and on
-    # a call that never dispatched at all (missing CLI binary — nothing was spent).
+    # a call that never dispatched at all (missing CLI binary — nothing was spent). Also True
+    # for a call priced from ``estimated_usage`` below: an estimate is not an unknown.
     usage_recovered: bool = True
     # The claude CLI's per-model usage (``modelUsage``) and ``total_cost_usd`` from the
     # call's final result event (#557). Both are CUMULATIVE over the provider session, which
@@ -548,6 +565,12 @@ class StageResult(BaseModel):
     # None on lanes/CLIs that do not report them (the ledger then prices ``token_usage``).
     model_usage: dict[str, TokenUsage] | None = None
     provider_session_cost_usd: float | None = None
+    # #616: per-model tokens summed from the stream's own messages, for the part of a call the
+    # provider never reported because it was killed first. Unlike ``model_usage`` this is the
+    # call's OWN spend, not session-cumulative, and it is disjoint from both fields above: the
+    # ledger adds it on top and marks the call's rows ``metered: "estimated"``. A floor, since
+    # streamed output counts read low. None whenever the provider's report was complete.
+    estimated_usage: dict[str, TokenUsage] | None = None
     cost_usd: float | None = None
     pricing_ref: str | None = None
     error: str | None = None
@@ -556,3 +579,8 @@ class StageResult(BaseModel):
     @property
     def ok(self) -> bool:
         return self.status is ResultStatus.SUCCESS
+
+    @property
+    def total_usage(self) -> TokenUsage:
+        """Every token seen for this dispatch: reported plus estimated (#616)."""
+        return sum((self.estimated_usage or {}).values(), self.token_usage)

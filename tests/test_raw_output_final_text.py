@@ -259,6 +259,6 @@ def test_failure_learning_tail_is_readable_final_text(tmp_path, project, monkeyp
                              mode=ExecutionMode.HEADLESS, provider=Provider.CLAUDE)
     eng.record("r1", result)
 
-    learning = eng.store.load_task("r1", "t1").learnings[-1]
+    learning = eng.store.load_task("r1", "t1").learning_texts[-1]
     assert "AssertionError expected 3 got 2" in learning  # the readable text survives
     assert '"type"' not in learning  # no raw JSONL event noise in the learning tail

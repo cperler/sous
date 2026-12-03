@@ -594,7 +594,7 @@ def test_gate_fails_deliver_and_retries_with_the_reason(tmp_path, project) -> No
     assert event["issue_number"] == 42
     assert event["closing_issues"] == [42]
     task = eng.store.load_task("r1", "t1")
-    assert any("Part of #42" in entry for entry in task.learnings)
+    assert any("Part of #42" in entry for entry in task.learning_texts)
     retry = eng.next_work("r1", "t1")
     assert (retry.stage, retry.attempt) == (Stage.DELIVER, work.attempt + 1)
 

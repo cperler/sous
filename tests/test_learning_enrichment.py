@@ -54,7 +54,7 @@ def test_learning_carries_failures_and_output_tail(tmp_path, project) -> None:
     eng.record("r1", result)
 
     task = eng.store.load_task("r1", "t1")
-    learning = task.learnings[-1]
+    learning = task.learning_texts[-1]
     assert "test (attempt 0): 2 tests failed" in learning
     assert "tests/test_a.py::t1" in learning and "tests/test_b.py::t2" in learning
     assert "AssertionError: expected 3 got 2" in learning  # output tail survives
@@ -79,7 +79,7 @@ def test_infra_failure_resets_env_and_reruns_same_attempt(tmp_path) -> None:
     task = eng.store.load_task("r1", "t1")
     assert task.error_signatures == []  # infra doesn't stack the code-failure streak
     assert task.infra_resets == 1
-    assert "environment reset (ok)" in task.learnings[-1]  # FakeProject's echo ran
+    assert "environment reset (ok)" in task.learning_texts[-1]  # FakeProject's echo ran
     # the SAME attempt re-dispatches (RUNNING marker, not a burned retry)
     w2 = eng.next_work("r1", "t1")
     assert w2.stage is Stage.TEST and w2.attempt == w.attempt
@@ -107,7 +107,7 @@ def test_infra_reset_budget_exhaustion_degrades_to_normal_failure(tmp_path) -> N
     assert out2["outcome"] == "stage_failed_will_retry"
     task = eng.store.load_task("r1", "t1")
     assert task.error_signatures == []  # still never stacks the code-failure streak
-    assert "INFRASTRUCTURE failure" in task.learnings[-1]
+    assert "INFRASTRUCTURE failure" in task.learning_texts[-1]
 
 
 def test_raising_classifier_never_breaks_failure_handling(tmp_path) -> None:
@@ -144,7 +144,7 @@ def test_baseline_split_separates_inherited_from_regressions(tmp_path, project) 
         wt, status=ResultStatus.FAILURE, error="2 failed",
         structured_output={"failures": ["tests/test_old.py::flaky", "tests/test_new.py::broke"]},
     ))
-    learning = eng.store.load_task("r1", "t1").learnings[-1]
+    learning = eng.store.load_task("r1", "t1").learning_texts[-1]
     assert "inherited from base" in learning and "tests/test_old.py::flaky" in learning
     assert "true regressions to fix: tests/test_new.py::broke" in learning
 

@@ -44,7 +44,7 @@ from .benchmark_gate import (
 )
 from .capacity import DEFAULT_CAPACITY, CapacityPolicy, DispatchBand
 from .commit_attribution import scan_commits
-from .cost_ledger import CostLedger, cost_mismatch
+from .cost_ledger import CostLedger, cost_mismatch, estimated_share
 from .cost_policy import BUDGET_SOFT_FRACTION, DEFAULT_COST_ROUTER, CostRouter
 from .dag import Dag, DagError
 from .decomposition import (
@@ -190,6 +190,7 @@ from .schemas.enums import (
 from .schemas.status import (
     BaselineRefreshRequest,
     CarriedReviewFiling,
+    Learning,
     ReviewFixup,
     Run,
     RunDriver,
@@ -199,6 +200,7 @@ from .schemas.status import (
 from .schemas.work import (
     LanePolicy,
     LaneUsed,
+    Metered,
     ReviewPlan,
     StageResult,
     TokenUsage,
@@ -219,9 +221,12 @@ from .state_machine import (
     next_stage,
     no_test_surface,
     pr_not_opened,
+    prompt_context,
     proving_mutation_count,
     remote_branch_sha,
+    render_learnings,
     reset_for_fix_cycle,
+    resolve_learnings,
     resume_point,
     review_proof_gate,
     surviving_mutant_disposition,
@@ -253,6 +258,13 @@ def _session_resumable_by(stage: Stage, session_stage: Stage | None) -> bool:
     conversation would hand the reviewer the author's reasoning, which is exactly what an
     independent review exists to avoid. ``None`` (an untagged, pre-#542 ref) is not REVIEW's."""
     return stage is not Stage.REVIEW or session_stage is Stage.REVIEW
+
+
+def _attempt_learning(result: StageResult, text: str) -> Learning:
+    """A learning about the attempt ``result`` reports, retired once that stage succeeds (#666)."""
+    return Learning(
+        kind="failed_attempt", stage=result.stage, attempt=result.attempt, text=text
+    )
 
 
 def _elapsed_s(started_at: str | None) -> float | None:
@@ -2398,7 +2410,10 @@ class Engine:
             prior_learnings = self._recall_prior_learnings(task, stage)
             if prior_learnings:
                 task.context["prior_learnings"] = prior_learnings
-        learnings = "\n".join(task.learnings)
+        # #666: resolved entries, and review findings outside IMPLEMENT/REVIEW, are left out of
+        # the prompt. The count rides ``stage_dispatched`` so the omission is never silent.
+        learnings, learnings_withheld = render_learnings(task, stage)
+        context = prompt_context(task, stage)
         # Tool posture (#272): declared by the stage spec, attached on model lanes only (the
         # deterministic ENGINE lane runs no model, so there is no toolset to narrow). Purely
         # derived — nothing run-level to persist (#206), so re-reading the spec at every
@@ -2440,7 +2455,7 @@ class Engine:
             title=task.title,
             body=task.body,
             learnings=learnings,
-            context=task.context,
+            context=context,
             project_commands=project_commands,
             tool_posture_unenforced=unenforced_policy,
             denied_unit_suite=denied_unit_suite,
@@ -2480,7 +2495,10 @@ class Engine:
         plan = (
             None
             if deterministic
-            else self._review_plan_for(task, stage=stage, run=run, lane=lane, util_pct=util_pct)
+            else self._review_plan_for(
+                task, stage=stage, run=run, lane=lane, util_pct=util_pct,
+                learnings=learnings, context=context,
+            )
         )
         timeout_s = spec.timeout_s
         if stage is Stage.IMPLEMENT:
@@ -2673,6 +2691,8 @@ class Engine:
                 "prompt_sha256": prompt_sha256,
                 "prompt_chars": len(prompt),
                 "prompt_file": prompt_file,
+                # #666: how many of the task's learnings this prompt left out (0 included).
+                "learnings_withheld": learnings_withheld,
             }
             # #642: TEST only, so every other stage's dispatch event stays byte-identical.
             if test_load is not None:
@@ -3156,12 +3176,13 @@ class Engine:
                 reset_for_fix_cycle(t, Stage.IMPLEMENT, cause="base sync")
                 t.base_sync_cycles += 1
                 t.base_sync_conflicts += 1
-                t.learnings.append(
-                    f"base sync before DELIVER: {reason}. The engine aborted its merge. In "
+                t.learnings.append(Learning(
+                    kind="base_conflict", stage=Stage.DELIVER,
+                    text=f"base sync before DELIVER: {reason}. The engine aborted its merge. In "
                     f"the task worktree run `git fetch origin` and `git merge {sync.base_ref}`, "
                     "resolve those conflicts keeping both the base's changes and this task's, "
-                    "and commit the merge."
-                )
+                    "and commit the merge.",
+                ))
                 # Same boundary as a test fix cycle: act from the learning, not a session.
                 t.session_ref = None
                 t.session_provider = None
@@ -3298,6 +3319,8 @@ class Engine:
         run: Run,
         lane: LanePolicy,
         util_pct: float,
+        learnings: str,
+        context: dict,
     ) -> ReviewPlan | None:
         """The single gate deciding whether THIS dispatch carries a multi-agent REVIEW plan.
 
@@ -3314,6 +3337,9 @@ class Engine:
         - the task's lane preset is MICRO/LITE (they exist to be cheap);
         - capacity says this dispatch is not in the NORMAL band (under load, one reviewer);
         - the run's remaining budget has thinned past the cost router's top band.
+
+        ``learnings`` and ``context`` are what this dispatch's own prompt renders, so the
+        finders and the single reviewer read the same history (#666).
 
         Returns the rendered plan, or None to dispatch the byte-identical plan-less path."""
         if stage is not Stage.REVIEW or not run.review_workflow:
@@ -3350,8 +3376,8 @@ class Engine:
             task_id=task.task_id,
             title=task.title,
             body=task.body,
-            learnings="\n".join(task.learnings),
-            context=task.context,
+            learnings=learnings,
+            context=context,
             project_commands=self._project_commands(),
             agent_for=self.project.agent_for,
             # ENGINE-lane deterministic relaxation signals ONLY, passed explicitly so
@@ -3645,7 +3671,7 @@ class Engine:
         # on the task doc, the progress comment and the completion note.
         cost_row = self.ledger.record(result, duration_s=duration_s)
         cost = cost_row["cost_usd"]
-        cost_metered = bool(cost_row.get("metered", True))
+        cost_metered: Metered = cost_row.get("metered", True)  # or "estimated" (#616)
 
         # Attributed/clean iff the lane actually used is a sanctioned (registered) cell.
         lane_clean = (
@@ -3814,9 +3840,15 @@ class Engine:
             events.append(keep_open_event)
         # #682: an IMPLEMENT that says it committed nothing ends the task here when git
         # agrees, instead of failing at DELIVER's empty-PR refusal. Read before the task lock,
-        # since it shells git.
+        # since it shells git. #707: one that says it is BLOCKED is never a no-change claim,
+        # however empty its branch: that ending would release dependents without the work.
         no_change = False
-        if effective.stage is Stage.IMPLEMENT and effective.status is ResultStatus.SUCCESS:
+        implement_blocked_reason = self._implement_blocked(effective)
+        if (
+            effective.stage is Stage.IMPLEMENT
+            and effective.status is ResultStatus.SUCCESS
+            and implement_blocked_reason is None
+        ):
             no_change, no_change_event = self._confirm_no_change(run_id, task, effective)
             if no_change_event is not None:
                 events.append(no_change_event)
@@ -4056,9 +4088,18 @@ class Engine:
                         t.session_provider = effective.lane_used.provider
                         t.session_stage = effective.stage
                     # Checkpoint anchor (design pass §3): SUCCESS only — a failed or
-                    # gate-vetoed attempt's commits must never become a reset target.
-                    if effective.checkpoint:
+                    # gate-vetoed attempt's commits must never become a reset target. Nor
+                    # may those of an IMPLEMENT that reported itself blocked (#707).
+                    if effective.checkpoint and implement_blocked_reason is None:
                         t.last_checkpoint = effective.checkpoint
+                    # #666: retire what this success settled. Before the review verdict below
+                    # appends its own entries, which the NEXT review is the one to settle. A
+                    # checkpoint that did not move means the stage committed nothing.
+                    sha = (effective.checkpoint or {}).get("sha")
+                    moved = sha != (prior_checkpoint_sha or t.context.get("base_sha"))
+                    resolve_learnings(
+                        t, effective.stage, new_sha=str(sha) if sha and moved else None
+                    )
                     # Feasibility gate (issue #45): a completed SCOPE stage that explicitly
                     # reports feasible=false parks the task at the human approval gate rather
                     # than advancing to implement a no-op. apply_result already folded
@@ -4090,8 +4131,12 @@ class Engine:
                     if scope_blocked_reason is not None:
                         t.state = TaskState.BLOCKED_ON_HUMAN
                         outcome = "scope_not_feasible_held"
+                    elif implement_blocked_reason is not None:
+                        outcome = self._hold_blocked_implement(t, implement_blocked_reason)
                     elif review_verdict is not None and review_verdict["kind"] == "rejected":
-                        outcome = self._apply_review_rejection(t, review_verdict)
+                        outcome = self._apply_review_rejection(
+                            t, review_verdict, attempt=effective.attempt
+                        )
                         if review_fixups:
                             if outcome == "review_rejected_fix_cycle":
                                 reason = self._review_fixup_tail_ineligibility(t)
@@ -4104,7 +4149,10 @@ class Engine:
                                     # The blocking rejection already bought the cycle; every
                                     # request rides along on it (no extra budget spent).
                                     for f in review_fixups:
-                                        already = not self._remember_review_fixup(t, f)
+                                        already = not self._remember_review_fixup(
+                                            t, f, attempt=effective.attempt,
+                                            cycle=t.review_cycles,
+                                        )
                                         review_fixup_actions.append({
                                             "fixup": f,
                                             "disposition": "scheduled",
@@ -4124,7 +4172,7 @@ class Engine:
                             t.open_mutants = []
                         if review_fixups:
                             outcome, review_fixup_actions = self._apply_review_fixups(
-                                t, review_fixups
+                                t, review_fixups, attempt=effective.attempt
                             )
                         # An empty outcome means every request was a finding the engine
                         # could not schedule: it changed no state, so the review still
@@ -4375,6 +4423,12 @@ class Engine:
                      "task_id": result.task_id, "stage": result.stage.value,
                      "blocked_reason": scope_blocked_reason}
                 )
+            if implement_blocked_reason is not None:
+                events.append(
+                    {"ts": _now(), "type": "implement_blocked", "run_id": run_id,
+                     "task_id": result.task_id, "stage": result.stage.value,
+                     "blocked_reason": implement_blocked_reason}
+                )
             # The generic stage record goes LAST in the batch (#277): its presence in
             # events.jsonl therefore proves the whole batch landed, making it the replay
             # dedupe key below — a crash mid-batch re-appends (duplicating at worst an
@@ -4490,13 +4544,14 @@ class Engine:
             )
         else:
             # Non-failure transitions keep their own emissions + terminal handling. An
-            # AUTONOMOUS park at the human gate (scope-infeasible / review-rejected-held —
-            # NOT the human-initiated hold_for_approval, which the human already knows about)
-            # is exactly the unattended-run event the old monitor alerted on.
+            # AUTONOMOUS park at the human gate (scope-infeasible / implement-blocked /
+            # review-rejected-held — NOT the human-initiated hold_for_approval, which the human
+            # already knows about) is exactly the unattended-run event the old monitor alerted on.
             if task.state is TaskState.BLOCKED_ON_HUMAN:
                 task = self._notify_blocked(
                     run_id, task, stage=result.stage, gate=outcome,
-                    reason=scope_blocked_reason or task.last_error or outcome,
+                    reason=(scope_blocked_reason or implement_blocked_reason
+                            or task.last_error or outcome),
                 )
             # #5: audit the port block intake just allocated (it folded port_base into the
             # context plane via CONTEXT_KEYS[INTAKE]); the engine is the event authority, the
@@ -5062,6 +5117,45 @@ class Engine:
                 return reason
             return "scope reported the task is not feasible (feasible=false)"
         return None
+
+    @staticmethod
+    def _implement_blocked(result: StageResult) -> str | None:
+        """The ``blocked_reason`` a successful IMPLEMENT parks on, or None to proceed (#707).
+
+        The lite and micro lanes have no SCOPE, so IMPLEMENT is the first stage that can find
+        a task infeasible. The reason wins over ``committed`` and over whatever the branch
+        holds, so a fix cycle that cannot be done parks too. Only a non-blank string counts:
+        an absent, null or malformed value leaves the result as it would otherwise be read."""
+        if result.stage is not Stage.IMPLEMENT or result.status is not ResultStatus.SUCCESS:
+            return None
+        reason = (result.structured_output or {}).get("blocked_reason")
+        return (reason.strip() or None) if isinstance(reason, str) else None
+
+    @staticmethod
+    def _hold_blocked_implement(task: Task, reason: str) -> str:
+        """Park a task whose IMPLEMENT reported itself blocked (#707); returns the outcome.
+
+        Unlike an infeasible SCOPE, the stage must run again once a human releases the task:
+        left COMPLETED, ``approve`` would send a branch without the work on to TEST. So the
+        record is re-opened as FAILED (as a held review's is), which also moves the re-run to
+        the next attempt and so to its own ledger key and checkpoint tag. The re-run starts a
+        fresh session, and keeps the worktree as it stands, since the human may have fixed the
+        blocker there."""
+        rec = task.stages[Stage.IMPLEMENT]
+        task.learnings.append(
+            f"implement (attempt {rec.attempt}): reported the task BLOCKED: {reason}\n"
+            "A human has since released it. Re-read the task spec and the worktree, which was "
+            "left as it was, before deciding whether the blocker still holds."
+        )
+        rec.status = StageStatus.FAILED
+        rec.error = f"implement blocked: {reason}"[:500]
+        task.last_error = rec.error
+        task.session_ref = None
+        task.session_provider = None
+        task.session_stage = None
+        task.salvage_in_place = True
+        task.state = TaskState.BLOCKED_ON_HUMAN
+        return "implement_blocked_held"
 
     def _merge_policy_findings(self, run_id: str, task: Task, result: StageResult) -> StageResult:
         """Fold the project's deterministic ``review_findings`` into a REVIEW result
@@ -5881,25 +5975,32 @@ class Engine:
         detail = f" — {fixup.detail}" if fixup.detail else ""
         return f"review {kind} fixup{suffix}: {fixup.title}{detail}"
 
-    def _remember_review_fixup(self, task: Task, fixup: ReviewFixup) -> bool:
+    def _remember_review_fixup(
+        self, task: Task, fixup: ReviewFixup, *, attempt: int, cycle: int
+    ) -> bool:
         """Put a fixup into the durable task/history plane and IMPLEMENT learnings.
 
         Returns True for a newly-recorded request.  A blocking rejection may revisit an
         already-scheduled fixup while independently earning another normal review cycle;
         carry that reminder into IMPLEMENT but do not duplicate the durable record.
+        ``attempt`` and ``cycle`` name the REVIEW that asked and the fix cycle it opened; they
+        are passed in because that REVIEW's record has already been reset by now.
         """
         existing = next(
             (saved for saved in task.review_fixups if saved.fingerprint == fixup.fingerprint),
             None,
         )
-        task.learnings.append(self._fixup_learning(fixup, repeated=existing is not None))
+        task.learnings.append(Learning(
+            kind="review_fixup", stage=Stage.REVIEW, attempt=attempt, review_cycle=cycle,
+            text=self._fixup_learning(fixup, repeated=existing is not None),
+        ))
         if existing is not None:
             return False
         task.review_fixups.append(fixup.model_copy(deep=True))
         return True
 
     def _apply_review_fixups(
-        self, task: Task, fixups: list[ReviewFixup]
+        self, task: Task, fixups: list[ReviewFixup], *, attempt: int
     ) -> tuple[str, list[dict[str, object]]]:
         """Schedule an approved review's fixup batch, or dispose of what cannot run.
 
@@ -5982,7 +6083,9 @@ class Engine:
                 return self._hold_review_fixup(task, fixups[0], reason), actions
             return "", actions  # findings degrade rather than park (see above)
         for fixup in fresh:
-            self._remember_review_fixup(task, fixup)
+            self._remember_review_fixup(
+                task, fixup, attempt=attempt, cycle=task.review_cycles + 1
+            )
         actions += [
             {"fixup": fixup, "disposition": "scheduled",
              "reason": "re-running implement through review in place"}
@@ -6025,15 +6128,17 @@ class Engine:
         task.state = TaskState.BLOCKED_ON_HUMAN
         return "review_fixup_held"
 
-    def _apply_review_rejection(self, task: Task, verdict: dict) -> str:
+    def _apply_review_rejection(self, task: Task, verdict: dict, *, attempt: int) -> str:
         """Dispose of a rejected review: a bounded fix cycle (re-open implement→…→review
         with the blocking issues as learnings) while cycles remain, else park the task at
         the human gate with the REVIEW record re-opened as FAILED — so an approve() leads
         to a re-review, never a zombie task with no next stage."""
         summary = "; ".join(verdict["issues_text"]) or "no issues listed"
-        task.learnings.append(
-            f"review rejected (cycle {task.review_cycles + 1}) — blocking issues: {summary}"
-        )
+        cycle = task.review_cycles + 1
+        task.learnings.append(Learning(
+            kind="review_rejection", stage=Stage.REVIEW, attempt=attempt, review_cycle=cycle,
+            text=f"review rejected (cycle {cycle}) — blocking issues: {summary}",
+        ))
         # The convergence key (#15): the NEXT re-review compares its issues against
         # this rejection's fingerprints — a subset (no net-new findings) auto-approves.
         task.last_review_rejection = list(verdict.get("fingerprints") or [])
@@ -6100,11 +6205,12 @@ class Engine:
         task.pending_fallback_model = None  # claude starts fresh at its role default
         task.not_before = None
         task.rate_limit_waits = 0  # a different provider — a fresh cooldown budget
-        task.learnings.append(
+        task.learnings.append(_attempt_learning(
+            result,
             f"{stage.value} (attempt {result.attempt}): the codex provider was UNAVAILABLE "
             f"({reason}) — this stage is re-routed to claude. Any prior codex session/context "
             f"is NOT carried over; work from the task description and the learnings above."
-        )
+        ))
         return "provider_fallthrough"
 
     def _apply_salvage(
@@ -6133,12 +6239,13 @@ class Engine:
                 for s, c in zip(shas, commits, strict=True)
             ][:10]
             more = f"\n  (+{total - len(shown)} more)" if total > len(shown) else ""
-            task.learnings.append(
+            task.learnings.append(_attempt_learning(
+                result,
                 f"{result.stage.value} (attempt {result.attempt}): the previous attempt "
                 f"COMMITTED work before it failed ({result.status.value}) — that work was "
                 f"KEPT in your worktree, NOT discarded. Review these commits, keep what is "
                 f"good, and fix what is not:\n  " + "\n  ".join(shown) + more
-            )
+            ))
             self.store.append_event(
                 task.run_id,
                 {"ts": _now(), "type": "salvage_kept", "run_id": task.run_id,
@@ -6232,13 +6339,14 @@ class Engine:
             task.session_provider = result.lane_used.provider
             task.session_stage = result.stage
         kind = result.status.value
-        task.learnings.append(
+        task.learnings.append(_attempt_learning(
+            result,
             f"{result.stage.value} (attempt {result.attempt}): WARM RETRY — you are resuming "
             f"the failed attempt's own session, so its conversation context is intact. The "
             f"failure was {kind} (mechanical, not a content problem), NOT a rejection of the "
             f"work. Re-verify the prior work already in your worktree before continuing; if the "
             f"session has expired the tools will simply start fresh."
-        )
+        ))
         self.store.append_event(
             task.run_id,
             {"ts": _now(), "type": "warm_retry_used", "run_id": task.run_id,
@@ -6293,12 +6401,13 @@ class Engine:
         if result.status is ResultStatus.INVOCATION_ERROR:
             task.state = TaskState.FAILED
             task.error_signatures = []  # never carry a poisoned streak into a re-queue
-            task.learnings.append(
+            task.learnings.append(_attempt_learning(
+                result,
                 f"{result.stage.value} (attempt {result.attempt}): the provider CLI rejected "
                 f"the invocation itself ({result.lane_used.invocation}) — a harness bug, not a "
                 f"provider failure, so no retry was spent. Fix the command the transport "
                 f"builds: {result.error or 'no error text'}"
-            )
+            ))
             # Terminal: nothing follows, so the session is cleared like any fail-out.
             self._settle_failed_session(task, result, run=run, infra_only=False, retrying=False)
             return "task_failed_invocation_rejected"
@@ -6324,9 +6433,10 @@ class Engine:
         if not infra_only:
             task.error_signatures.append(sig)
         baseline = task.context.get("baseline_failures")
-        task.learnings.append(
+        task.learnings.append(_attempt_learning(
+            result,
             self._failure_learning(result, failures, classified, infra_only, baseline)
-        )
+        ))
         if classified or runner_infra:
             event: dict = {
                 "ts": _now(), "type": "failure_classified", "run_id": task.run_id,
@@ -6370,11 +6480,12 @@ class Engine:
             rec.completed_at = None
             rec.error = None
             task.state = TaskState.RETRYING
-            task.learnings.append(
+            task.learnings.append(_attempt_learning(
+                result,
                 f"{result.stage.value} (attempt {result.attempt}): infrastructure "
                 f"failure — environment reset ({reset_note}), re-running the same "
                 f"attempt ({task.infra_resets}/{self.max_infra_resets} resets used)"
-            )
+            ))
             self.store.append_event(
                 task.run_id,
                 {"ts": _now(), "type": "infra_reset", "run_id": task.run_id,
@@ -7258,12 +7369,16 @@ class Engine:
         ONCE at ``budget_soft_fraction`` of metered spend, and on hard exhaustion PAUSES
         the run (distinct reason ``budget_exhausted``) and returns True so no new work is
         dispatched. No budget set -> always False. Idempotent: it won't re-pause an
-        already-PAUSED run, so repeated calls across a tick emit at most one pause."""
+        already-PAUSED run, so repeated calls across a tick emit at most one pause.
+        Estimated spend (#616) counts, and each message says how much of it there is."""
         run = self.store.load_run(run_id)
         budget = run.budget_usd
         if budget is None:
             return False
-        spent = self.ledger.metered_spend(rows=self.run_rows(run_id))
+        rows = self.run_rows(run_id)
+        spent = self.ledger.metered_spend(rows=rows)
+        estimated = estimated_share(rows)["estimated_cost_usd"]
+        incl = f" (${estimated:.4f} of it estimated)" if estimated else ""
         if spent >= self.budget_soft_fraction * budget and not run.budget_warning_sent:
             self.store.update_run(
                 run_id, lambda r: setattr(r, "budget_warning_sent", True)
@@ -7274,20 +7389,20 @@ class Engine:
                  "spent_usd": round(spent, 4), "budget_usd": budget,
                  "fraction": round(spent / budget, 4),
                  "summary": f"run {run_id} budget at {spent / budget * 100:.0f}% — "
-                            f"metered spend ${spent:.4f} of ${budget:.4f} "
+                            f"metered spend ${spent:.4f}{incl} of ${budget:.4f} "
                             f"(soft threshold {self.budget_soft_fraction * 100:.0f}%)"},
             )
         if spent >= budget:
             if run.state is not RunState.PAUSED:
                 reason = (
-                    f"budget_exhausted: metered spend ${spent:.4f} >= budget ${budget:.4f}"
+                    f"budget_exhausted: metered spend ${spent:.4f}{incl} >= budget ${budget:.4f}"
                 )
                 self.pause_run(run_id, reason)
                 self.emit_notification(
                     run_id, "run_paused",
                     {"run_id": run_id, "kind": "run_paused", "reason": reason,
                      "summary": f"run {run_id} PAUSED — budget exhausted "
-                                f"(${spent:.4f} of ${budget:.4f} metered); "
+                                f"(${spent:.4f}{incl} of ${budget:.4f} metered); "
                                 f"`orchestrator unpause` (optionally --raise-budget) to resume"},
                 )
             return True
@@ -7295,16 +7410,17 @@ class Engine:
 
     def _budget_status(self, run: Run, rows: list[dict] | None = None) -> dict | None:
         """The budget block for ``status`` output (None when no budget is set): metered
-        spend vs. budget, the remaining fraction, and the routing/warning flags."""
+        spend vs. budget, the remaining fraction, and the routing/warning flags.
+        ``estimated_usd`` is the part of ``spent_usd`` that is an estimate (#616)."""
         if run.budget_usd is None:
             return None
         budget = run.budget_usd
-        spent = self.ledger.metered_spend(
-            rows=self.run_rows(run.run_id) if rows is None else rows
-        )
+        rows = self.run_rows(run.run_id) if rows is None else rows
+        spent = self.ledger.metered_spend(rows=rows)
         return {
             "budget_usd": budget,
             "spent_usd": round(spent, 4),
+            "estimated_usd": round(estimated_share(rows)["estimated_cost_usd"], 4),
             "remaining_usd": round(budget - spent, 4),
             "fraction": round(spent / budget, 4) if budget else None,
             "soft_threshold": self.budget_soft_fraction,
@@ -10649,7 +10765,7 @@ class Engine:
         nothing" and "filtered everything" never read alike."""
         if not self._learnings_kb_enabled():
             return
-        skipped = sum(1 for text in task.learnings if is_capacity_notice(text))
+        skipped = sum(1 for text in task.learning_texts if is_capacity_notice(text))
         try:
             written = harvest_from_task(self._learnings_kb_path(), task, run_id)
         except Exception as exc:  # noqa: BLE001 - KB harvest must never break finalize

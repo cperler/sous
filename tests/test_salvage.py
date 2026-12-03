@@ -150,7 +150,7 @@ def test_timeout_with_commits_keeps_the_work(tmp_path, project) -> None:
     t = eng.store.load_task("r1", "t1")
     assert t.salvage_count == 1
     assert t.salvage_in_place is True
-    learning = t.learnings[-1]
+    learning = t.learning_texts[-1]
     assert "KEPT" in learning
     assert "abc123def" in learning and "add core feature" in learning  # sha + subject
     assert "def456abc" in learning and "wip tests" in learning

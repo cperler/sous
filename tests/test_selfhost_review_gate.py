@@ -145,7 +145,7 @@ def test_red_gate_overrides_an_approving_review(tmp_path, monkeypatch) -> None:
     assert out["outcome"] == "review_rejected_fix_cycle"
     task = eng.store.load_task("r1", "t1")
     # ...and the gate's text rides into the retry as a learning, so the fix is informed.
-    assert "mypy" in task.learnings[-1]
+    assert "mypy" in task.learning_texts[-1]
     events = [e for e in eng.store.read_events("r1") if e["type"] == "policy_findings_merged"]
     assert events and events[0]["blocking"] == 1
 

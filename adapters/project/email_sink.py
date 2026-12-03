@@ -279,7 +279,8 @@ def _url(value: object) -> str | None:
 
 def _money(cost: object) -> str | None:
     """Render the payload's ``cost`` block. #319: an unmetered call makes the total a FLOOR,
-    not a complete figure, so say so rather than printing a confident dollar amount."""
+    not a complete figure, so say so rather than printing a confident dollar amount. An
+    estimated call (#616) is in the total, as a floor, and is named the same way."""
     if not isinstance(cost, dict):
         return None
     usd = cost.get("usd")
@@ -289,18 +290,23 @@ def _money(cost: object) -> str | None:
     unmetered = cost.get("unmetered_calls") or 0
     if unmetered:
         line += f" — AT LEAST: {unmetered} call(s) had unrecoverable usage and counted as $0"
+    if estimated := cost.get("estimated_calls") or 0:
+        line += f" — INCLUDES AN ESTIMATE: {estimated} call(s) priced from a cut-off stream (a floor)"
     return line
 
 
 def _money_cell(cost: object) -> str | None:
     """A cost block as one short figure for a list entry: ``≥$X`` when some calls were
-    unmetered (a floor), ``n/a (unmetered)`` when all were, else the plain figure (#319)."""
+    unmetered (a floor), ``n/a (unmetered)`` when all were (#319), ``≥$X est.`` when
+    some were estimated (#616), else the plain figure."""
     if not isinstance(cost, dict) or not isinstance(cost.get("usd"), (int, float)):
         return None
     calls = int(cost.get("invocations") or 0)
     unmetered = int(cost.get("unmetered_calls") or 0)
     if unmetered and unmetered >= calls:
         return "n/a (unmetered)"
+    if cost.get("estimated_calls"):
+        return f"≥${cost['usd']:.4f} est."
     return f"{'≥' if unmetered else ''}${cost['usd']:.4f}"
 
 
@@ -324,7 +330,9 @@ def _stage_cost(rec: dict) -> str:
     if rec.get("metered") is False:
         return "n/a (unmetered)"
     cost = rec.get("cost_usd")
-    return f"${cost:.4f}" if isinstance(cost, (int, float)) else "—"
+    if not isinstance(cost, (int, float)):
+        return "—"
+    return f"≥${cost:.4f} est." if rec.get("metered") == "estimated" else f"${cost:.4f}"
 
 
 def _duration(seconds: object) -> str:

@@ -156,7 +156,7 @@ def build_retrospective(
                 "attempts": (rec.attempt + 1) if rec else 0,
                 "terminal_reason": _terminal_reason(t, events),
                 "final_error": t.last_error or (rec.error if rec else None),
-                "learnings": list(t.learnings),
+                "learnings": t.learning_texts,
                 "blocked_dependents": sorted(cascade_map.get(t.task_id, [])),
             }
         )
