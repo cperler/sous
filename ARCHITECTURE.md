@@ -577,7 +577,8 @@ never satisfy.
   no cross-provider fallthrough — a bad argv is a harness bug to fix, not a provider to route
   around — and it is evented error-grade as `stage_invocation_rejected`.
 - **Human approval gate.** A task parks in the non-terminal `BLOCKED_ON_HUMAN` state — via an
-  explicit `hold`, a scope stage reporting `feasible=false`, or exhausted fix cycles — and the
+  explicit `hold`, a scope stage reporting `feasible=false`, an IMPLEMENT reporting a
+  `blocked_reason` (#707; `approve` re-runs IMPLEMENT), or exhausted fix cycles — and the
   run cannot silently complete past it. The only exits are `Engine.approve()` (writes a durable
   approval artifact recording who/what) and `Engine.reject()` (task ends
   `completed_with_rejections`, rejection surfaced to the task source). This is the engine-side
@@ -603,7 +604,9 @@ never satisfy.
   review confirms the claim, so the engine posts IMPLEMENT's summary on the source issue, puts it
   on the `task_completed` alert (`no_change_summary`), and leaves the issue open for a human. A
   fix cycle that adds nothing to a branch with commits or a PR continues as before (#168). A claim
-  git cannot confirm also continues, with a `no_change_unconfirmed` warning event.
+  git cannot confirm also continues, with a `no_change_unconfirmed` warning event. An IMPLEMENT
+  that sets `blocked_reason` is never a no-change claim: the task parks at the human gate, and its
+  dependents wait (#707).
 - **Retire path for a superseded run.** `Engine.retire()` (`orchestrator retire`) finalizes a
   whole run the human deliberately SUPERSEDED — the issue was amended and the batch rebuilt
   as a successor run. It is run-level, needs NO lease (the common case is a cleanly-recorded
@@ -941,8 +944,8 @@ than overwriting the earlier pass's.
   off the run's own store root so they paste and run. The email sink leads a park mail with
   ACTION NEEDED and prints that block above the cost/stage detail. All three park paths route
   through it — the `next_work` `hold_before` checkpoint, `record`'s autonomous park
-  (scope-infeasible, review-rejected-held, review-fixup-held) and `_hold_decomposition`,
-  which until #409 parked an umbrella with no alert at all. It fires ONCE per park episode:
+  (scope-infeasible, implement-blocked, review-rejected-held, review-fixup-held) and
+  `_hold_decomposition`, which until #409 parked an umbrella with no alert at all. It fires ONCE per park episode:
   the dedupe key `<stage>:<gate>` is persisted on the task doc (`notified_blocks`) and tested
   inside the store mutation, because engine memory does not survive the CLI rebuild a resumed
   driver performs — and it is cleared by `approve`, so a later re-park at the same stage

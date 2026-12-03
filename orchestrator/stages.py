@@ -185,8 +185,11 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "If the work is ALREADY done on the base and nothing is left to change, commit "
             "nothing, return committed=false, and name in `summary` the commit or code that "
             "already does it: that ends the task, and the summary is posted on the issue. "
-            "Never return committed=false for unfinished or blocked work.\n"
-            "Return: files_changed, summary, committed."
+            "If the task CANNOT be done as specified, do not force a bad change: set "
+            "`blocked_reason` to what blocks it and what a human must decide, which parks "
+            "the task for a human. Without a blocked_reason, committed=false means already "
+            "done, never unfinished or blocked.\n"
+            "Return: files_changed, summary, committed, and blocked_reason only when blocked."
         ),
     ),
     Stage.SIMPLIFY: StageSpec(
