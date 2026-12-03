@@ -78,6 +78,7 @@ from .file_contention import (
     summarize_contention,
 )
 from .gitcmd import run_git
+from .host_identity import is_this_machine, machine_id
 from .learnings_kb import (
     append_learnings as append_kb_learnings,
 )
@@ -7795,7 +7796,8 @@ class Engine:
         - ``live`` — same host, pid still running. NOT reclaimable — stealing a live
           driver's lease would double-dispatch the same stage.
         - ``foreign_host`` — claimed from another machine, where a local pid check means
-          nothing. NOT reclaimable (fails safe).
+          nothing. NOT reclaimable (fails safe). Decided by ``host_identity``, not the raw
+          hostname, which macOS changes with the network (#602).
 
         ``alive`` injects the pid-liveness sensor (tests pass a stub); it defaults to a
         signal-0 probe that fails safe by reporting "alive" for anything it cannot answer.
@@ -7807,7 +7809,7 @@ class Engine:
             return {"state": "unclaimed", "host": None, "pid": None, "claimed_at": None,
                     "reclaimable": False}
         out = {"host": driver.host, "pid": driver.pid, "claimed_at": driver.claimed_at}
-        if driver.host != socket.gethostname():
+        if not is_this_machine(driver.host, driver.host_id):
             return {**out, "state": "foreign_host", "reclaimable": False}
         if driver.pid == os.getpid():
             return {**out, "state": "mine", "reclaimable": True}
@@ -7857,7 +7859,9 @@ class Engine:
         pid, host = os.getpid(), socket.gethostname()
 
         def _claim(run: Run) -> None:
-            run.driver = RunDriver(host=host, pid=pid, claimed_at=claimed_at)
+            run.driver = RunDriver(
+                host=host, host_id=machine_id(), pid=pid, claimed_at=claimed_at
+            )
 
         self.store.update_run(run_id, _claim)
         self.store.append_event(

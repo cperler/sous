@@ -159,6 +159,37 @@ def test_dead_driver_pid_on_this_host_is_reclaimed(tmp_path, project, monkeypatc
     assert eng.driver_claim("r1")["state"] == "mine"
 
 
+@pytest.mark.parametrize("ids", ["stamped", "legacy"])
+def test_dead_driver_is_reclaimed_after_the_hostname_changes(
+    tmp_path, project, monkeypatch, ids: str
+) -> None:
+    # #602: macOS renames the laptop when the network changes, so the dead driver's claim
+    # carries a different hostname from the one the next launch sees.
+    eng = _engine(tmp_path, project)
+    _mid_dispatch(eng)
+    if ids == "stamped":
+        # Names that share nothing: only the persisted machine id can match them.
+        monkeypatch.setattr("orchestrator.engine.machine_id", lambda: "mac-1")
+        monkeypatch.setattr("orchestrator.host_identity.machine_id", lambda: "mac-1")
+        before, after = "Craigs-Air", "dhcp-17.corp.example"
+    else:
+        # A claim with no machine id (written before #602), with the names from the issue.
+        monkeypatch.setattr("orchestrator.engine.machine_id", lambda: None)
+        before, after = "Craigs-Air", "craigs-air.lan"
+    monkeypatch.setattr(socket, "gethostname", lambda: before)
+    with monkeypatch.context() as mp:
+        mp.setattr("orchestrator.engine.os.getpid", lambda: 424242)
+        eng.claim_run_driver("r1")
+    monkeypatch.setattr(socket, "gethostname", lambda: after)
+    monkeypatch.setattr("orchestrator.engine._pid_alive", lambda _pid: False)
+
+    status = Scheduler(eng, max_concurrent=1).run("r1", SimRunner())
+
+    assert status["scheduler"]["driver_at_start"]["state"] == "dead"
+    assert len(status["scheduler"]["reclaimed"]) == 1
+    assert status["run_state"] == "completed"
+
+
 # --- the leases we must never steal -------------------------------------------
 
 

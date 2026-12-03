@@ -813,7 +813,10 @@ than overwriting the earlier pass's.
   from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped for a last-gasp exit record and
   then re-raised unchanged. `status`'s `driver` block merges the #313 pid claim with the
   log's last heartbeat (`alive`, `heartbeat_age_s`, `last_state`), so a dead driver does
-  not present identically to a working one.
+  not present identically to a working one. "Same host" for that claim, and for a queue
+  claim, is decided by `orchestrator/host_identity.py` (#602): the Mac's hardware UUID when
+  both sides have one, else the hostname without its case or `.lan`/`.local` suffix, because
+  macOS renames the machine when the network changes.
 - **Seams** (`orchestrator/ports/project.py`, all duck-typed/best-effort): `notify` /
   `emit_notification` for stall + transition alerts (`alerting.py`), `publish_progress` /
   `publish_note` to post progress to the task source, `file_followup` to file follow-up

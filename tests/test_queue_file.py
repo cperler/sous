@@ -133,6 +133,32 @@ def test_release_refuses_live_owner_unless_forced(tmp_path) -> None:
         assert "claim" not in qf.peek_head()
 
 
+@pytest.mark.skipif(not _HAVE_FCNTL, reason="consumer liveness guard requires fcntl")
+def test_release_refuses_live_owner_after_the_hostname_changes(tmp_path, monkeypatch) -> None:
+    # #602: a renamed laptop must not make its own live consumer look foreign, which would
+    # let the claim be released from under it without --force.
+    monkeypatch.setattr("orchestrator.queue_file.machine_id", lambda: "mac-1")
+    monkeypatch.setattr("orchestrator.host_identity.machine_id", lambda: "mac-1")
+    qf = QueueFile(tmp_path / "queue.json")
+    qf.append(make_entry(["a"]))
+
+    with consumer_guard(qf, "cron"):
+        monkeypatch.setattr("socket.gethostname", lambda: "Craigs-Air")
+        qf.claim_head("cron", "run-a")
+        monkeypatch.setattr("socket.gethostname", lambda: "dhcp-17.corp.example")
+        with pytest.raises(QueueError, match="owner 'cron' is live"):
+            qf.release_head_claim()
+
+
+def test_claim_without_a_machine_id_still_reads_back(tmp_path, monkeypatch) -> None:
+    # Platforms with no machine id write null, which the validator must accept.
+    monkeypatch.setattr("orchestrator.queue_file.machine_id", lambda: None)
+    qf = QueueFile(tmp_path / "queue.json")
+    qf.append(make_entry(["a"]))
+    qf.claim_head("cron", "run-a")
+    assert qf.peek_head()["claim"]["host_id"] is None
+
+
 def test_complete_and_unclaim_require_a_matching_claim(tmp_path) -> None:
     qf = QueueFile(tmp_path / "queue.json")
     with pytest.raises(QueueError, match="queue is empty"):
@@ -280,6 +306,8 @@ def test_lock_sentinel_is_not_truncated_on_acquire(tmp_path) -> None:
         '"claim": {"run_id": "r", "owner": "", "claimed_at": "t"}}]',  # blank claim owner
         '[{"tasks": ["a"], "enqueued_at": "t", '
         '"claim": {"run_id": "r", "owner": "o", "claimed_at": "t", "host": ""}}]',
+        '[{"tasks": ["a"], "enqueued_at": "t", '
+        '"claim": {"run_id": "r", "owner": "o", "claimed_at": "t", "host_id": ""}}]',
         '[{"tasks": ["a"], "enqueued_at": "t", '
         '"claim": {"run_id": "r", "owner": "o", "claimed_at": "t", "pid": 0}}]',
     ],
