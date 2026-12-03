@@ -344,8 +344,8 @@ Optional per-task pins: `model` (e.g. `fable` for architecture-heavy design work
 Only one full test suite runs at a time on a machine, counting every run and driver on it (#593).
 A second one waits for the first to finish. The wait does not count toward `test_timeout_s` and
 does not use up an attempt, and `status`, `watch --activity` and the dashboards say who holds the
-slot. This covers TEST, INTAKE's baseline, and the integration and trunk gates. Runs of only the
-impacted or only the failed tests never wait.
+slot. This covers TEST, INTAKE's baseline, the baseline of a trunk merged in before DELIVER, and
+the integration and trunk gates. Runs of only the impacted or only the failed tests never wait.
 
 If your suite does not use every core, allow more at once with `max_concurrent_test_suites = 2` on
 the adapter, or `max_concurrent_suites = 2` under `[test]` in a scaffolded `profile.toml`. When

@@ -182,6 +182,21 @@ def _new_stage_map() -> dict[Stage, StageRecord]:
     return {s: StageRecord() for s in Stage}
 
 
+class BaselineRefreshRequest(_StatusModel):
+    """The task's base moved after INTAKE, so its recorded baselines are older than the code
+    in its worktree (#671).
+
+    Written by the pre-DELIVER base sync, which runs on the scheduler's thread and must not
+    run a suite there. The runner of the next TEST or ENGINE-lane DELIVER does the measuring
+    and reports a ``BaselineRefresh``; the fold clears each half once it is settled.
+    ``base_ref``/``base_tip`` are the remote ref the sync compared with and its commit."""
+
+    base_ref: str
+    base_tip: str
+    lint_due: bool = True
+    tests_due: bool = True
+
+
 class Task(_StatusModel):
     """Per-task document (status-<run>-<task>.json)."""
 
@@ -321,7 +336,10 @@ class Task(_StatusModel):
     # ``base_sha``, as location-free fingerprints (``orchestrator.policy_gate``). REVIEW blocks
     # only on findings not listed here. Empty means none, or never captured; either way every
     # finding reads as new, so a missing baseline blocks exactly as it did before #591.
+    # INTAKE records it, and a base merged in later adds what that base reports (#671).
+    # ``baseline_refresh`` is that second measurement while it is still due, else None.
     baseline_lint: list[str] = Field(default_factory=list)
+    baseline_refresh: BaselineRefreshRequest | None = None
     scope_files: list[str] = Field(default_factory=list)
     scope_file_modes: dict[str, str] = Field(default_factory=dict)
     scope_files_inferred: bool = False

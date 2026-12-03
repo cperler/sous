@@ -23,6 +23,7 @@ in-flight wire traffic rather than an archive — exactly one wire version is su
 from __future__ import annotations
 
 import hashlib
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -417,6 +418,35 @@ class WorkItem(BaseModel):
         )
 
 
+class RefreshedHalf(BaseModel):
+    """How one half (lint or tests) of a baseline refresh ended (#671).
+
+    ``measured``: taken at the synced base. ``not_needed``: the merged tree has nothing the
+    recorded baseline does not already explain, so the base was not measured. ``not_measured``:
+    it should have been and could not be, with the ``reason``; the half stays due."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    outcome: Literal["measured", "not_needed", "not_measured"]
+    reason: str = ""
+
+
+class BaselineRefresh(BaseModel):
+    """What a runner found at the base a sync merged in (#671), for the fold to add to the
+    task's baselines. A half that is None was not decided by this stage and stays due."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_tip: str  # echoes the request this answers
+    base_sha: str  # the trunk commit measured: ``base_tip``, or a later one the branch contains
+    lint: RefreshedHalf | None = None
+    tests: RefreshedHalf | None = None
+    # A red lint leg that was read is listed even when the other leg could not be measured.
+    lint_entries: tuple[str, ...] = ()
+    failures: tuple[str, ...] = ()
+    flaky: tuple[str, ...] = ()
+
+
 class StageResult(BaseModel):
     """Runner -> engine. The engine advances a task only after recording one."""
 
@@ -498,6 +528,10 @@ class StageResult(BaseModel):
     # engine-owned-I/O boundary.  Used first by worktree-origin verification (#381), but
     # intentionally generic so adapters never need to smuggle warnings through prose.
     execution_notices: tuple[dict[str, object], ...] = ()
+    # #671: the baselines at a base merged in after INTAKE, measured by the in-process runner
+    # of a TEST or ENGINE-lane DELIVER. A field of its own, never read from
+    # ``structured_output``: a model must not be able to excuse its own errors.
+    baseline_refresh: BaselineRefresh | None = None
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     # Did ``token_usage`` come from a usage report the PROVIDER actually returned (#319)?
     # False means the call ran but its usage could not be read (killed before the terminal

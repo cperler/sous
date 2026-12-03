@@ -51,6 +51,10 @@ timing-sensitive tests its change never touched; one failing run is not proof. A
 already in intake's ``baseline_flaky`` (failed at base, passed on INTAKE's re-run, #607) is
 recorded the same way without a re-run and does not use up the re-run cap; its notice carries
 its own reason, ``known_flaky_at_base``, because TEST never re-ran it.
+
+A base merged in after INTAKE (#671): when the task still owes a measurement of it, unit
+failures that survive the re-run are compared with what is red on that base before any of them
+counts as caused (``baseline_refresh``).
 """
 
 from __future__ import annotations
@@ -59,6 +63,7 @@ import subprocess
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from orchestrator.failure_classifier import Failure
 from orchestrator.host_slots import EventSink, SlotUser, resolve_suite_limit, suite_slot
@@ -68,6 +73,9 @@ from orchestrator.test_selection import TestSelection, changed_files, select_tes
 
 from .transport import RawResult, _tag_head, subprocess_env, to_stage_result
 from .worktree_origin import verify_worktree_origin
+
+if TYPE_CHECKING:  # it imports the setup runner, which imports this module
+    from .baseline_refresh import BaselineRefresher
 
 _MAX_TAIL = 4000  # bounded output tail kept in validation_notes (per command)
 # More caused unit failures than this is treated as a real break, not flakiness — no re-run.
@@ -151,6 +159,24 @@ def _class_of(files: list[str] | None) -> str | None:
 
 
 @dataclass(frozen=True)
+class _Rerun:
+    """The one re-run of a few failed unit tests. ``parsed`` is None when it did not run."""
+
+    how: str
+    returncode: int
+    parsed: tuple[str, ...] | None
+
+    def cleared(self, baseline: set[str]) -> bool:
+        """Exit 0, or a non-zero exit where at least one failure parsed and all of them are in
+        ``baseline`` (#618). Stricter than "no failed id came back": a collection error parses
+        as a new id (``ERROR tests/x.py``) and has not shown the failed tests passing, so
+        nothing outside the baseline may clear them."""
+        if self.parsed is None:
+            return False
+        return self.returncode == 0 or (bool(self.parsed) and set(self.parsed) <= baseline)
+
+
+@dataclass(frozen=True)
 class TestRun:
     """One evaluation of the declared test commands (see ``DeterministicTestRunner.evaluate``)."""
 
@@ -193,8 +219,10 @@ class DeterministicTestRunner:
         self._suite_limit, self._limit_notice = resolve_suite_limit(project)
         self._on_event = on_event
 
-    def dispatch(self, work: WorkItem) -> StageResult:
-        run = self.evaluate(work)
+    def dispatch(
+        self, work: WorkItem, refresh: BaselineRefresher | None = None
+    ) -> StageResult:
+        run = self.evaluate(work, refresh)
         # A TEST stage is checkpointed (StageSpec.checkpoint) — anchor HEAD on success so a
         # later stage's reset has an anchor even when the deterministic run made no commit.
         checkpoint = (
@@ -210,7 +238,20 @@ class DeterministicTestRunner:
         return to_stage_result(work, raw, status,
                                mode=ExecutionMode.ENGINE, provider=Provider.NONE)
 
-    def evaluate(self, work: WorkItem) -> TestRun:
+    def evaluate(
+        self, work: WorkItem, refresh: BaselineRefresher | None = None
+    ) -> TestRun:
+        """:meth:`_evaluate`, plus the lint half of a due baseline refresh (#671). Here, so it
+        also covers a docs-only change and a model TEST whose verdict this run decides."""
+        run = self._evaluate(work, refresh)
+        if refresh is not None:
+            if run.refused:
+                refresh.refuse(f"TEST refused to run anything in this worktree: {run.error}")
+            else:
+                refresh.refresh_lint()
+        return run
+
+    def _evaluate(self, work: WorkItem, refresh: BaselineRefresher | None) -> TestRun:
         """Run the project's declared test commands over ``work.cwd`` and return the verdict
         without building a StageResult or touching git refs. Shared by :meth:`dispatch` and
         by the model lanes' verdict check (``test_verdict``), so a model TEST stage and the
@@ -238,7 +279,7 @@ class DeterministicTestRunner:
             return TestRun(None, "worktree toolchain origin mismatch; refusing to trust test "
                                  "results", False, notices=origin.notices, refused=True)
         try:
-            out, error, ok = self._run_tests(work)
+            out, error, ok = self._run_tests(work, refresh)
         except Exception as exc:  # noqa: BLE001 - every dispatch MUST yield a StageResult,
             # never an escaped exception (which would leave the dispatch lease held with no
             # path to clear it). Mirror deterministic_setup's convert-to-FAILURE contract.
@@ -248,10 +289,14 @@ class DeterministicTestRunner:
             n for n in (self._timeout_notice, self._limit_notice) if n is not None
         )
         known_flaky = set(_as_ids((work.context or {}).get("baseline_flaky")))
+        if refresh is not None:
+            known_flaky |= refresh.flaky_at_base
         notices = notices + _flaky_notices(_as_ids(out.get("flaky_failures")), known_flaky)
         return TestRun(out, error, ok, notices=notices)
 
-    def _run_tests(self, work: WorkItem) -> tuple[dict, str | None, bool]:
+    def _run_tests(
+        self, work: WorkItem, refresh: BaselineRefresher | None = None
+    ) -> tuple[dict, str | None, bool]:
         baseline = set(_as_ids((work.context or {}).get("baseline_failures")))
         # #607: tests INTAKE saw fail at base and then pass on a re-run. A failure here is
         # the same flakiness again, so it is recorded as flaky, never counted as caused.
@@ -295,6 +340,8 @@ class DeterministicTestRunner:
         # impacted set here always means "no mapping" (→ full), never "nothing to test".
         commands, selection = self._commands(select_tests(self._project, changed, cwd=work.cwd))
 
+        if refresh is not None and not any(label == "unit" for label, _ in commands):
+            refresh.tests_green()  # INTAKE's baseline covers the unit command only
         if not commands:
             out = {
                 "passed": True,
@@ -333,32 +380,57 @@ class DeterministicTestRunner:
                 continue
             if proc.returncode == 0:
                 notes.append(f"{label}: green")
+                if refresh is not None and label == "unit" and whole_suite:
+                    refresh.tests_green()  # a green subset says nothing about the rest
                 continue
             combined = f"{proc.stdout}\n{proc.stderr}"
             failures = self._classify(combined)
             new = [f for f in failures if f.test not in baseline]
             inherited = [f for f in failures if f.test in baseline]
-            inherited_count += len(inherited)
             if label == "unit" and (base_flaky := [f.test for f in new
                                                    if f.test in known_flaky]):
                 flaky.extend(base_flaky)
                 new = [f for f in new if f.test not in known_flaky]
                 notes.append(f"{label}: {len(base_flaky)} failure(s) already known flaky at "
                              "base (baseline_flaky), not counted: " + ", ".join(base_flaky))
-                if not new and not inherited:
-                    continue
-            if new and label == "unit" and len(new) <= _MAX_FLAKY_RERUN:
+            rerun: _Rerun | None = None
+            rerun_ids: list[str] = []
+            cleared = False
+            while new and label == "unit":  # at most twice: the base is measured once
                 ids = [f.test for f in new]
-                cleared, how, also_failed = self._rerun_cleared(
-                    argv, ids, baseline, work, proc_env, whole_suite=whole_suite
-                )
-                if cleared:
+                if rerun is None and len(new) <= _MAX_FLAKY_RERUN:
+                    rerun_ids = ids
+                    rerun = self._rerun_once(argv, ids, work, proc_env, whole_suite=whole_suite)
+                if rerun is not None and rerun.cleared(baseline):
+                    cleared = True
                     flaky.extend(ids)
                     notes.append(f"{label}: rc={proc.returncode}, but {len(ids)} failure(s) "
-                                 f"passed when {how} was re-run once — flaky, not counted: "
-                                 + ", ".join(ids))
-                    continue
-                notes.append(f"{label}: re-ran {how} once; still red")
+                                 f"passed when {rerun.how} was re-run once — flaky, not "
+                                 "counted: " + ", ".join(ids))
+                    break
+                # #671: is it the base merged in since INTAKE that is red?
+                at_base = refresh.measure_tests() if refresh is not None else None
+                if at_base is None:
+                    break
+                baseline |= at_base.failures
+                known_flaky |= at_base.flaky
+                from_base = [f for f in new if f.test in at_base.failures]
+                flaky_there = [f.test for f in new
+                               if f.test in at_base.flaky and f.test not in at_base.failures]
+                inherited += from_base
+                flaky.extend(flaky_there)
+                new = [f for f in new if f.test not in baseline | known_flaky]
+                notes.append(
+                    f"{label}: measured the base merged in since intake: {len(from_base)} "
+                    f"failure(s) already red there, {len(flaky_there)} flaky there"
+                )
+            inherited_count += len(inherited)
+            if cleared or (failures and not new and not inherited):
+                continue  # nothing is left but flaky tests (and inherited ones)
+            if rerun is not None:
+                notes.append(f"{label}: re-ran {rerun.how} once; still red")
+                also_failed = [t for t in rerun.parsed or ()
+                               if t not in baseline and t not in rerun_ids]
                 if also_failed:
                     notes.append(f"{label}: the re-run also failed, outside the baseline: "
                                  + ", ".join(also_failed[:10]))
@@ -375,6 +447,8 @@ class DeterministicTestRunner:
             else:
                 # Nonzero exit the classifier couldn't parse — honest: treat as a caused red
                 # so the engine retries rather than silently shipping an unexplained failure.
+                if refresh is not None and label == "unit":
+                    refresh.tests_unreadable()
                 caused.append(f"<{label} rc={proc.returncode}>")
                 caused_kinds.add("unknown")
                 notes.append(f"{label}: FAILED rc={proc.returncode}; failures unparsed")
@@ -416,25 +490,17 @@ class DeterministicTestRunner:
                 timeout=self._timeout_s, env=env,
             )
 
-    def _rerun_cleared(
+    def _rerun_once(
         self,
         argv: list[str],
         failed: list[str],
-        baseline: set[str],
         work: WorkItem,
         env: dict[str, str] | None,
         *,
         whole_suite: bool,
-    ) -> tuple[bool, str, list[str]]:
+    ) -> _Rerun:
         """Re-run once the unit tests that just failed. Uses ``test_unit_cmd(failed)`` when
-        the adapter narrows on it, else ``argv`` again (``whole_suite`` says what that runs). Returns whether the failures cleared,
-        what was re-run, and any failure the re-run showed that is neither in ``failed`` nor
-        in ``baseline``.
-
-        Cleared means exit 0, or a non-zero exit where at least one failure parsed and all of
-        them are in ``baseline`` (#618). This is stricter than "no id from ``failed`` came
-        back": a collection error parses as a new id (``ERROR tests/x.py``) and has not shown
-        the failed tests passing, so nothing outside the baseline may clear them."""
+        the adapter narrows on it, else ``argv`` again (``whole_suite`` says what that runs)."""
         unit = getattr(self._project, "test_unit_cmd", None)
         narrowed = _argv_of(unit, failed)
         if narrowed and narrowed != _argv_of(unit):
@@ -445,14 +511,11 @@ class DeterministicTestRunner:
             proc = self._run_command(rerun, work, env, label="unit re-run",
                                      whole_suite=whole_suite)
         except (OSError, subprocess.SubprocessError):
-            return False, how, []
+            return _Rerun(how, -1, None)
         if proc.returncode == 0:
-            return True, how, []
-        parsed = [f.test for f in self._classify(f"{proc.stdout}\n{proc.stderr}")]
-        outside_baseline = [test for test in parsed if test not in baseline]
-        if parsed and not outside_baseline:
-            return True, how, []
-        return False, how, [test for test in outside_baseline if test not in failed]
+            return _Rerun(how, 0, ())
+        parsed = tuple(f.test for f in self._classify(f"{proc.stdout}\n{proc.stderr}"))
+        return _Rerun(how, proc.returncode, parsed)
 
     def _commands(
         self, selection: TestSelection

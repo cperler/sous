@@ -156,7 +156,8 @@ def fetch_base(cwd: str, project_base: str | None = None) -> FetchedBase:
     return FetchedBase(ref, sha, problem)
 
 
-def _is_ancestor(cwd: str, older: str, newer: str) -> bool | None:
+def is_ancestor(cwd: str, older: str, newer: str) -> bool | None:
+    """Whether ``newer`` contains ``older``, or None when git could not say."""
     proc = _git(cwd, "merge-base", "--is-ancestor", older, newer)
     if proc is None or proc.returncode not in (0, 1):
         return None
@@ -166,7 +167,7 @@ def _is_ancestor(cwd: str, older: str, newer: str) -> bool | None:
 def _advance(cwd: str, base_sha: str | None, base_tip: str) -> str | None:
     if not base_sha or base_sha == base_tip:
         return None
-    return base_tip if _is_ancestor(cwd, base_sha, base_tip) else None
+    return base_tip if is_ancestor(cwd, base_sha, base_tip) else None
 
 
 def sync_base(
@@ -191,7 +192,7 @@ def sync_base(
     head = _rev(worktree, "HEAD")
     if base_tip is None or head is None:
         return BaseSyncOutcome(SKIPPED, base_ref=base_ref, reason="could not read HEAD or base")
-    contained = _is_ancestor(worktree, base_tip, head)
+    contained = is_ancestor(worktree, base_tip, head)
     if contained is None:
         return BaseSyncOutcome(
             SKIPPED, base_ref=base_ref, base_tip=base_tip, head_before=head,

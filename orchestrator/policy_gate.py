@@ -5,7 +5,8 @@ their results mean, so a later fix reaches every adapter without regenerating on
 Two independent halves:
 
 * **Lint/typecheck against base.** INTAKE records what the declared tools already report at
-  ``base_sha`` (``Task.baseline_lint``, mirroring ``baseline_failures`` for tests). At REVIEW
+  ``base_sha`` (``Task.baseline_lint``, mirroring ``baseline_failures`` for tests), and a base
+  merged in before DELIVER adds what it reports (#671, ``union_baselines``). At REVIEW
   ``apply_lint_baseline`` blocks only on what that record does not contain. Everything here
   fails closed: output that cannot be read, or a baseline that was never captured, leaves the
   adapter's blocking finding exactly as it was.
@@ -154,6 +155,20 @@ def split_against_baseline(
     return new, inherited
 
 
+def union_baselines(newer: Iterable[str], older: Iterable[str]) -> list[str]:
+    """Both baselines as one, ``newer`` first (#671). An entry is kept as many times as the
+    side that has more of it. Adding the two lists would count an error present at both bases
+    twice, and so excuse a second copy that the task itself wrote."""
+    out = list(newer)
+    spare = Counter(out)
+    for entry in older:
+        if spare[entry] > 0:
+            spare[entry] -= 1
+        else:
+            out.append(entry)
+    return out
+
+
 def _capped_listing(diagnostics: list[Diagnostic]) -> str:
     lines: list[str] = []
     used = 0
@@ -169,7 +184,7 @@ def _capped_listing(diagnostics: list[Diagnostic]) -> str:
 def apply_lint_baseline(
     findings: Iterable[Mapping[str, object]], baseline: Iterable[str], cwd: str | None
 ) -> list[dict]:
-    """Split each blocking finding that carries ``gate_output`` against the INTAKE baseline.
+    """Split each blocking finding that carries ``gate_output`` against the task's baseline.
 
     A finding keeps its original text unless at least one of its diagnostics was already at
     base: no output, unreadable output, and all-new output all leave it as the adapter wrote

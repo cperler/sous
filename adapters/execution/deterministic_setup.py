@@ -16,6 +16,8 @@ are scripts, not model calls. This runner serves the whole
     measured from where it left trunk, not from its own tip (#643): ``base_sha`` and both
     baselines come from a scratch checkout of that point.
     Ports ``run_setup_stage`` from the reference bash system.
+    A base merged in later is measured again, in a scratch checkout of it, while TEST or
+    DELIVER runs (#671, ``baseline_refresh``).
   - TEST    → ``deterministic_test.DeterministicTestRunner`` (#33): run the project's test
     commands, classify failures, split inherited baseline red from caused (``test``).
   - DELIVER → ``deterministic_deliver.DeterministicDeliverRunner`` (#33): push the branch
@@ -42,8 +44,8 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -272,6 +274,29 @@ class _SetupError(Exception):
         self.notices = notices
 
 
+# The baseline note for a red suite whose output named no test. ``baseline_refresh`` reads it.
+UNPARSED_BASELINE = "failures unparsed"
+
+
+@contextmanager
+def scratch_checkout(repo: Path, sha: str, *, prefix: str) -> Iterator[Path]:
+    """A temporary detached worktree of ``repo`` at ``sha``, removed again on exit (#643).
+    ``repo`` may itself be a worktree."""
+    with tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True) as temp_root:
+        # Resolved: macOS temp paths are symlinks, and origin probes and lint output
+        # report the real path.
+        scratch = Path(temp_root).resolve() / "worktree"
+        try:
+            add = _git(str(repo), "worktree", "add", "--detach", str(scratch), sha)
+            if add.returncode != 0:
+                raise _SetupError(f"git worktree add failed: {add.stderr.strip()[:200]}")
+            yield scratch
+        finally:
+            for args in (("remove", "--force", str(scratch)), ("prune",)):
+                with suppress(OSError, subprocess.SubprocessError):
+                    _git(str(repo), "worktree", *args)
+
+
 class DeterministicSetupRunner:
     """In-process runner for the deterministic ENGINE lane (currently: intake setup)."""
 
@@ -308,14 +333,8 @@ class DeterministicSetupRunner:
         # The ENGINE cell serves every deterministic stage; delegate the non-intake ones to
         # their focused runners (#33). Local imports keep the adapter modules decoupled and
         # avoid pulling test/deliver in when only intake runs.
-        if work.stage is Stage.TEST:
-            from .deterministic_test import DeterministicTestRunner
-
-            return DeterministicTestRunner(self._project, on_event=self._on_event).dispatch(work)
-        if work.stage is Stage.DELIVER:
-            from .deterministic_deliver import DeterministicDeliverRunner
-
-            return DeterministicDeliverRunner(self._project).dispatch(work)
+        if work.stage in (Stage.TEST, Stage.DELIVER):
+            return self._dispatch_after_setup(work)
         # #5: allocate this task's per-task port block AT INTAKE (where the worktree is
         # created), so every later stage's dev/test server binds a slice unique to the task.
         # Best-effort and opt-in: a project without port needs (no port_env/needs_ports)
@@ -389,6 +408,31 @@ class DeterministicSetupRunner:
         )
         return to_stage_result(work, raw, ResultStatus.SUCCESS,
                                mode=ExecutionMode.ENGINE, provider=Provider.NONE)
+
+    def _dispatch_after_setup(self, work: WorkItem) -> StageResult:
+        """TEST or DELIVER, measuring the baselines at a base merged in since INTAKE when the
+        task still owes that (#671). DELIVER covers the lanes that have no TEST stage."""
+        from .baseline_refresh import refresher_for
+
+        with refresher_for(
+            self._project, work,
+            baseline_cache_dir=self._baseline_cache_dir, on_event=self._on_event,
+        ) as refresh:
+            if work.stage is Stage.TEST:
+                from .deterministic_test import DeterministicTestRunner
+
+                result = DeterministicTestRunner(
+                    self._project, on_event=self._on_event
+                ).dispatch(work, refresh)
+            else:
+                from .deterministic_deliver import DeterministicDeliverRunner
+
+                if refresh is not None:
+                    refresh.refresh_lint()
+                result = DeterministicDeliverRunner(self._project).dispatch(work)
+            if refresh is None:
+                return result
+            return result.model_copy(update={"baseline_refresh": refresh.result()})
 
     def _allocate_ports(self, work: WorkItem) -> tuple[int, int] | None:
         """Reserve this task's contiguous port block (#5), returning ``(base, count)`` or
@@ -632,18 +676,8 @@ class DeterministicSetupRunner:
         base_sha = carried.fork_point
         problem = ""
         notices: tuple[dict[str, object], ...] = ()
-        with tempfile.TemporaryDirectory(
-            prefix="sous-intake-base-", ignore_cleanup_errors=True
-        ) as temp_root:
-            # Resolved: macOS temp paths are symlinks, and origin probes and lint output
-            # report the real path.
-            scratch = Path(temp_root).resolve() / "worktree"
-            try:
-                add = _git(
-                    str(repo_root), "worktree", "add", "--detach", str(scratch), base_sha
-                )
-                if add.returncode != 0:
-                    raise _SetupError(f"git worktree add failed: {add.stderr.strip()[:200]}")
+        try:
+            with scratch_checkout(repo_root, base_sha, prefix="sous-intake-base-") as scratch:
                 try:
                     self._compose_dep_branches(scratch, work)
                 except _SetupError as exc:
@@ -660,30 +694,32 @@ class DeterministicSetupRunner:
                     if composed is None:
                         raise _SetupError(why)
                     base_sha = composed
-                inherited, _ = _inherited_changes(scratch)
-                install_note, _, notices = self._install_and_verify(
-                    scratch, fresh_provisioning=True
-                )
-                if install_note.startswith(("rc=", "error")):
-                    raise _SetupError(f"install failed ({install_note})")
+                inherited, notices = self._install_scratch(scratch)
                 baseline = self._capture_baseline(scratch, port_env, work=work)
                 lint_fields, lint_notices = self._capture_lint_baseline(
                     scratch, inherited, task_id=work.task_id
                 )
-            except SuiteSlotCancelled:
-                raise  # the driver stopped: end the stage, do not record a missing baseline
-            except Exception as exc:  # noqa: BLE001 - a missing baseline must not fail setup
-                reason = f"scratch checkout of the base unusable: {exc}"
-                missed = self._unmeasured(
-                    base_sha, f"{problem}; {reason}" if problem else reason
-                )
-                missed.notices = notices + getattr(exc, "notices", ()) + missed.notices
-                return missed
-            finally:
-                for args in (("remove", "--force", str(scratch)), ("prune",)):
-                    with suppress(OSError, subprocess.SubprocessError):
-                        _git(str(repo_root), "worktree", *args)
+        except SuiteSlotCancelled:
+            raise  # the driver stopped: end the stage, do not record a missing baseline
+        except Exception as exc:  # noqa: BLE001 - a missing baseline must not fail setup
+            reason = f"scratch checkout of the base unusable: {exc}"
+            missed = self._unmeasured(
+                base_sha, f"{problem}; {reason}" if problem else reason
+            )
+            missed.notices = notices + getattr(exc, "notices", ()) + missed.notices
+            return missed
         return _BaseMeasurement(base_sha, baseline, lint_fields, notices + lint_notices, problem)
+
+    def _install_scratch(
+        self, scratch: Path
+    ) -> tuple[dict[str, object], tuple[dict[str, object], ...]]:
+        """Install into a scratch checkout, refusing one that cannot give a true baseline.
+        Returns ``(its uncommitted state before the install, notices)``."""
+        inherited, _ = _inherited_changes(scratch)
+        install_note, _, notices = self._install_and_verify(scratch, fresh_provisioning=True)
+        if install_note.startswith(("rc=", "error")):
+            raise _SetupError(f"install failed ({install_note})", notices=notices)
+        return inherited, notices
 
     def _unmeasured(self, base_sha: str, reason: str) -> _BaseMeasurement:
         """A base whose baselines could not be captured: empty, and saying why."""
@@ -886,7 +922,7 @@ class DeterministicSetupRunner:
         note = (
             f"RED at base (rc={proc.returncode}): {len(failures)} known-failing test(s)"
             if failures
-            else f"RED at base (rc={proc.returncode}); failures unparsed — "
+            else f"RED at base (rc={proc.returncode}); {UNPARSED_BASELINE} — "
                  f"regression diff unavailable"
         )
         flaky: list[str] = []

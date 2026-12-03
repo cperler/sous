@@ -16,6 +16,7 @@ from typing import NamedTuple
 from pydantic import ValidationError
 
 from .file_contention import normalize_claims, relax_claims
+from .policy_gate import union_baselines
 from .schemas.enums import (
     STAGE_ORDER,
     Effort,
@@ -115,6 +116,8 @@ class FoldNotices(NamedTuple):
       ``append``, #628); a change rather than a drop, but never silent either
     * ``budgets`` → ``implementation_budget_set`` (SCOPE sized the task's IMPLEMENT limit,
       #615); ``applied`` is false when a per-task pin, or an unknown value, kept it out
+    * ``baseline_refreshes`` → ``baseline_refreshed`` or ``baseline_refresh_failed`` (#671),
+      named by each notice's ``type``
 
     Kept as separate lists rather than one, so the call site needs no per-notice branching
     and each event's payload stays a flat, self-describing shape."""
@@ -125,13 +128,14 @@ class FoldNotices(NamedTuple):
     file_claims: list[dict[str, object]]
     relaxed_claims: list[dict[str, object]]
     budgets: list[dict[str, object]]
+    baseline_refreshes: list[dict[str, object]]
 
 
 def _no_notices() -> FoldNotices:
     """An empty FoldNotices (fresh lists — never a shared mutable default)."""
     return FoldNotices(
         pr_fields=[], truncations=[], evictions=[], file_claims=[], relaxed_claims=[],
-        budgets=[],
+        budgets=[], baseline_refreshes=[],
     )
 
 
@@ -155,8 +159,8 @@ def apply_result(
     ``parallel_safe_paths`` is the project adapter's glob list (#628), passed in so the fold
     stays pure; only a SCOPE result reads it.
 
-    Returns the drop notices produced by ``_absorb_outputs`` (all empty on the
-    non-SUCCESS branch, which folds nothing) so the engine can emit the warning-grade
+    Returns the drop notices produced by ``_absorb_outputs`` (a non-SUCCESS result folds only
+    its baseline refresh, #671) so the engine can emit the warning-grade
     audit events — the fold itself stays a pure, sink-free function and the caller owns
     the I/O (#201/#289, honouring the 'never silent' convention)."""
     rec: StageRecord = task.stages[result.stage]
@@ -177,6 +181,7 @@ def apply_result(
     if iteration is not None:
         rec.iteration = iteration
 
+    refreshed = _absorb_baseline_refresh(task, result)
     notices = _no_notices()
     if result.status is ResultStatus.SUCCESS:
         rec.status = StageStatus.COMPLETED
@@ -186,6 +191,10 @@ def apply_result(
         rec.status = StageStatus.FAILED
         rec.error = result.error or result.status.value
         task.last_error = rec.error
+
+    notices.truncations.extend(refreshed.truncations)
+    notices.evictions.extend(refreshed.evictions)
+    notices.baseline_refreshes.extend(refreshed.baseline_refreshes)
 
     task.current_stage = result.stage
     task.updated_at = now
@@ -486,14 +495,7 @@ def _absorb_outputs(
         entries = (
             [e for e in raw_lint if isinstance(e, str)] if isinstance(raw_lint, list) else []
         )
-        task.baseline_lint = entries[:_MAX_BASELINE_LINT]
-        if len(entries) > _MAX_BASELINE_LINT:
-            truncations.append({
-                "field": "baseline_lint",
-                "part": "list_tail",
-                "kept_items": _MAX_BASELINE_LINT,
-                "dropped_items": len(entries) - _MAX_BASELINE_LINT,
-            })
+        truncations.extend(_store_baseline_lint(task, entries))
     budgets: list[dict[str, object]] = []
     if result.stage is Stage.SCOPE and "implementation_budget" in out:
         budgets = _absorb_scope_budget(task, out["implementation_budget"])
@@ -501,7 +503,107 @@ def _absorb_outputs(
     return FoldNotices(
         pr_fields=dropped, truncations=truncations, evictions=evictions,
         file_claims=file_claims, relaxed_claims=relaxed_claims, budgets=budgets,
+        baseline_refreshes=[],
     )
+
+
+def _tail_notice(field: str, total: int, kept: int) -> list[dict[str, object]]:
+    if total <= kept:
+        return []
+    return [{"field": field, "part": "list_tail", "kept_items": kept,
+             "dropped_items": total - kept}]
+
+
+def _store_baseline_lint(task: Task, entries: list[str]) -> list[dict[str, object]]:
+    task.baseline_lint = entries[:_MAX_BASELINE_LINT]
+    return _tail_notice("baseline_lint", len(entries), _MAX_BASELINE_LINT)
+
+
+def _absorb_baseline_refresh(task: Task, result: StageResult) -> FoldNotices:
+    """Add what a runner measured at the synced base to the task's baselines (#671).
+
+    Runs for a failed stage too: a TEST that is red because of the task can still have
+    measured the base, and the fix cycle it opens needs that. Entries are added, never
+    removed, because INTAKE's baseline also covers composed dependencies that are not on
+    trunk. The new base's entries go first so that a cap drops old ones. Folding the same
+    result twice gives the same baselines.
+
+    A half that could not be measured stays due and comes back as a failure notice. So does a
+    successful stage that reported nothing at all, since its lane does not measure."""
+    notices = _no_notices()
+    due = task.baseline_refresh
+    if due is None or result.stage not in (Stage.TEST, Stage.DELIVER):
+        return notices
+    common: dict[str, object] = {"base_ref": due.base_ref, "base_tip": due.base_tip}
+
+    def failed(half: str, reason: str) -> None:
+        notices.baseline_refreshes.append({
+            "type": "baseline_refresh_failed", "level": "warning", **common,
+            "half": half, "reason": reason,
+            "detail": f"the {half} baseline does not cover {due.base_ref} at "
+                      f"{due.base_tip[:12]}, which was merged into this task; anything red "
+                      "there can be charged to the task",
+        })
+
+    refresh = result.baseline_refresh
+    lane = result.lane_used
+    if (
+        refresh is None
+        or refresh.base_tip != due.base_tip
+        # An external lane's result is written outside this process, where a model could.
+        or lane.execution_mode is ExecutionMode.INTERACTIVE
+    ):
+        if result.status is ResultStatus.SUCCESS:
+            reason = (f"{result.stage.value} ran on {lane.execution_mode.value}:"
+                      f"{lane.provider.value} and reported no measurement of the base")
+            if due.lint_due:
+                failed("lint", reason)
+            if due.tests_due and result.stage is Stage.TEST:
+                failed("tests", reason)
+        return notices
+
+    added: dict[str, int] = {}
+    if due.lint_due:
+        merged = union_baselines(refresh.lint_entries, task.baseline_lint)
+        added["lint_added"] = len(merged) - len(task.baseline_lint)
+        notices.truncations.extend(_store_baseline_lint(task, merged))
+    if due.tests_due:
+        for key, found in (("baseline_failures", refresh.failures),
+                           ("baseline_flaky", refresh.flaky)):
+            if not found:
+                continue
+            value, cap_notices = _cap_value(key, list(found[:_MAX_LIST]))
+            newer = value if isinstance(value, list) else []
+            known = task.context.get(key)
+            older = known if isinstance(known, list) else []
+            names = list(dict.fromkeys([*newer, *older]))
+            added[f"{key.removeprefix('baseline_')}_added"] = len(set(newer) - set(older))
+            task.context[key] = names[:_MAX_LIST]
+            notices.truncations.extend(cap_notices)
+            notices.truncations.extend(_tail_notice(key, len(names), _MAX_LIST))
+        notices.evictions.extend(_enforce_context_ceiling(task))
+
+    settled: dict[str, object] = {}
+    for half, done in (("lint", refresh.lint if due.lint_due else None),
+                       ("tests", refresh.tests if due.tests_due else None)):
+        if done is None:
+            continue
+        if done.outcome == "not_measured":
+            failed(half, done.reason)
+        else:
+            settled[half] = done.outcome
+    if settled or any(added.values()):
+        notices.baseline_refreshes.append({
+            "type": "baseline_refreshed", **common, "base_sha": refresh.base_sha,
+            **settled, **added,
+        })
+    lint_due = due.lint_due and "lint" not in settled
+    tests_due = due.tests_due and "tests" not in settled
+    task.baseline_refresh = (
+        due.model_copy(update={"lint_due": lint_due, "tests_due": tests_due})
+        if lint_due or tests_due else None
+    )
+    return notices
 
 
 # What SCOPE may say about an undecomposed task's IMPLEMENT limit. ``short`` stays a
