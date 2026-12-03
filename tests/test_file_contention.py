@@ -1207,3 +1207,6 @@ def test_a_chain_of_waits_is_judged_by_the_task_at_its_end() -> None:
     # Nothing in a cycle can release the rest, and a blocker missing from the run never will.
     assert _healthy_file_waits({"b": ["c"], "c": ["b"]}, tasks, stale_after_s=1800) == set()
     assert _healthy_file_waits({"b": ["gone"]}, tasks, stale_after_s=1800) == set()
+    # One stale blocker is enough, however fresh the others are.
+    tasks = {"a": block(False), "b": block(True), "c": block(True)}
+    assert _healthy_file_waits({"c": ["a", "b"]}, tasks, stale_after_s=1800) == set()
