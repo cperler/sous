@@ -101,6 +101,16 @@ def _resolve_base_ref(cwd: str, project_base: str | None) -> str | None:
     return None
 
 
+def base_branch_name(worktree: str, project_base: str | None = None) -> str | None:
+    """The branch a task's PR must target (``main``): the same base :func:`sync_base` merges
+    into the task branch, without its ``origin/`` prefix (#667). Reads local refs only, and
+    returns None when the worktree is missing or has no base ref. Never raises."""
+    if not worktree or not Path(worktree).is_dir():
+        return None
+    ref = _resolve_base_ref(worktree, project_base)
+    return ref.removeprefix("origin/") if ref else None
+
+
 def project_base_branch(project: object) -> str | None:
     """The project's declared base branch (an optional ``base_branch`` attribute or
     zero-argument method), or None to read ``origin/HEAD``. Not part of the versioned

@@ -25,6 +25,22 @@ _DELIVER_CLOSES_SENTENCE = (
 )
 
 
+# DELIVER's base-branch instruction when the engine could not resolve the branch's name;
+# otherwise ``_deliver_base_sentence`` takes its place (#667).
+_DELIVER_BASE_SENTENCE = (
+    "Open it against the repository's default branch, never another task's branch. "
+)
+
+
+def _deliver_base_sentence(base: str) -> str:
+    """DELIVER's instruction naming the branch the PR must target (#667)."""
+    return (
+        f"Open it with `gh pr create --base {base}`, even when this branch was built on "
+        "another task's branch: the engine reads the PR's base back and fails this stage if "
+        "it is anything else. "
+    )
+
+
 def _deliver_keep_open_sentence(issue: int) -> str:
     """DELIVER's instruction when merging this PR must not close issue ``issue`` (#613)."""
     return (
@@ -272,13 +288,13 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
         effort=Effort.LOW,  # mechanical prose + `gh pr create` — the cheap stage (#96)
         template=(
             "Add/refresh docstrings for changed source, then open a pull request for "
-            f"the task branch. {_DELIVER_CLOSES_SENTENCE}If the context above "
+            f"the task branch. {_DELIVER_BASE_SENTENCE}{_DELIVER_CLOSES_SENTENCE}If the context above "
             "already shows a pr_url for this task (a review fix cycle), treat it only "
             "as a selector: run `gh pr view <url> --json state,headRefName,baseRefName` "
             "and reuse it only when it is OPEN and its head is the task branch. If it "
             "is CLOSED/MERGED or names another head, look for another OPEN PR for the "
-            "task branch; otherwise open a replacement against the recorded current "
-            "base. Before this stage the engine merges the current base into the task "
+            "task branch; otherwise open a replacement against the same base named "
+            "above. Before this stage the engine merges the current base into the task "
             "branch and re-runs its tests (#585), so do not merge or rebase here. "
             "Never open a duplicate.\n"
             "Return: pr_number, pr_url."
@@ -978,6 +994,7 @@ def render_prompt(
     impacted_tests: Sequence[str] | None = None,
     test_verdict_verified: bool = False,
     keep_open_issue: int | None = None,
+    pr_base: str | None = None,
     denied_unit_suite: str | None = None,
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
@@ -1053,6 +1070,10 @@ def render_prompt(
       ``Part of``, so the stage gets the right keyword rather than a rule to remember.
       Default None, so every other task's prompt is byte-identical.
 
+    - DELIVER + ``pr_base`` (#667): the branch the PR must target, as the engine resolved it.
+      Swaps the template's generic sentence for one with the exact ``--base`` argument.
+      Default None keeps the generic sentence.
+
     - IMPLEMENT + ``denied_unit_suite`` (#626): names the project's whole-suite command, which
       this dispatch's ``tool_policy`` denies, and says TEST runs it next. Default None, so a
       project with no declared unit command gets a byte-identical prompt.
@@ -1075,6 +1096,8 @@ def render_prompt(
         template = template.replace(
             _DELIVER_CLOSES_SENTENCE, _deliver_keep_open_sentence(keep_open_issue)
         )
+    if stage is Stage.DELIVER and pr_base:
+        template = template.replace(_DELIVER_BASE_SENTENCE, _deliver_base_sentence(pr_base))
     instruction = f"## {stage.value.upper()}\n{template}"
     if stage is Stage.IMPLEMENT and denied_unit_suite:
         instruction += _unit_suite_denied_directive(denied_unit_suite)

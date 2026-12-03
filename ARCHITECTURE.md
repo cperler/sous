@@ -255,6 +255,18 @@ so its cost and failures are visible without restoring the old opaque quality lo
   completion-time PR check (`completion_pr_invalid`) stays as the backstop for what
   this cannot see, such as a PR closed or retargeted after DELIVER.
 
+- **DELIVER's PR must target the project's base branch (#667).** A dependent task's worktree is
+  cut from its dependency's branch, and a PR opened against that branch merges nowhere useful and
+  closes no issue. `base_sync.base_branch_name` resolves the base the engine already syncs the
+  task with (the adapter's `base_branch`, else `origin/HEAD`, else `main`/`master`). The model
+  prompt names it, and the engine-lane runner passes it as `--base` and retargets a reused PR.
+  For every lane the engine then reads the PR's base through the task source's `describe_pr`
+  before absorbing a SUCCESS DELIVER. Any other base fails the stage (warning-grade
+  `deliver_base_mismatch`), so the ordinary retry re-dispatches DELIVER with the fix as learnings.
+  A match emits `deliver_base_verified`; a check that cannot run leaves the stage green with a
+  warning-grade `deliver_base_unverified`. Completion checks again and reports a wrong base
+  through `completion_pr_invalid`, for a PR retargeted after DELIVER.
+
 - **IMPLEMENT's limit follows the task's budget (#615).** `Task.implementation_budget` is pinned
   by a plan field or `add-task --implementation-budget`, set by a decomposition child, or raised
   to `long` by SCOPE's own sizing when nothing pinned it (the pure fold returns a notice; the

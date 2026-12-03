@@ -146,9 +146,12 @@ class DeterministicDeliverRunner:
         ctx = work.context or {}
         branch = self._branch(cwd)
         existing, stale = self._existing_pr(cwd, branch, ctx)
+        # #667: the engine names the project's base branch. Absent when it could not resolve
+        # one, which leaves the choice to ``gh`` (the repository's default branch).
+        pr_base = str(ctx.get("pr_base") or "") or None
         replacement_base: str | None = None
         if stale is not None and existing is None:
-            replacement_base = self._replacement_base(cwd, stale)
+            replacement_base = pr_base or self._replacement_base(cwd, stale)
             self._require_current_base(cwd, branch, replacement_base)
         if not self._has_commits(cwd, replacement_base):
             # #168: a fix cycle can re-run DELIVER on a branch whose diff is unchanged (the
@@ -158,6 +161,7 @@ class DeterministicDeliverRunner:
             # AND no existing PR is a genuine empty-PR refusal. Do NOT push or leave a re-pushed
             # comment on the no-commit path: nothing changed, so there is nothing to re-push.
             if existing:
+                self._retarget(cwd, existing, pr_base)
                 out = {"pr_number": existing["number"], "pr_url": existing["url"],
                        "reused": True}
                 return out, self._transition_notices(stale, out)
@@ -180,17 +184,31 @@ class DeterministicDeliverRunner:
                 stale = newly_stale
             if existing is None:
                 assert stale is not None  # _existing_pr only drops a selected PR as stale
-                replacement_base = self._replacement_base(cwd, stale)
+                replacement_base = pr_base or self._replacement_base(cwd, stale)
                 self._require_current_base(cwd, branch, replacement_base)
                 out = self._open_pr(cwd, branch, work, ctx, base=replacement_base)
                 return out, self._transition_notices(stale, out)
             # Fix cycle: the branch was already pushed above, so the PR now reflects the new
             # commits. Reuse it — never open a duplicate.
+            self._retarget(cwd, existing, pr_base)
             self._comment_fix_cycle(cwd, branch, existing, ctx)
             out = {"pr_number": existing["number"], "pr_url": existing["url"], "reused": True}
             return out, self._transition_notices(stale, out)
-        out = self._open_pr(cwd, branch, work, ctx, base=replacement_base)
+        out = self._open_pr(cwd, branch, work, ctx, base=replacement_base or pr_base)
         return out, self._transition_notices(stale, out)
+
+    def _retarget(self, cwd: str, existing: dict, pr_base: str | None) -> None:
+        """Point a REUSED PR at the project's base branch, or fail the stage (#667). An
+        earlier attempt or a person may have opened it against another task's branch."""
+        current = existing["baseRefName"]
+        if not pr_base or not current or current == pr_base:
+            return
+        proc = self._run(["gh", "pr", "edit", existing["url"], "--base", pr_base], cwd)
+        if proc.returncode != 0:
+            raise _DeliverError(
+                f"could not retarget {existing['url']} from {current} to {pr_base}: "
+                f"{(proc.stderr or '').strip()[:200]}"
+            )
 
     def _comment_fix_cycle(self, cwd: str, branch: str, existing: dict, ctx: dict) -> None:
         """Best-effort note on a REUSED PR that a review fix cycle re-pushed the branch (#68 —
