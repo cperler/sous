@@ -54,8 +54,9 @@ undiagnosably. `tail <run dir>/driver.jsonl` (or `status`'s `driver` block) answ
 - **when it started, as what** — `driver_start` carries pid, ppid, full argv and the
   RESOLVED settings (`max_concurrent`, `drain_wait_s`, `stale_after_s`, util mode/value);
 - **what it was doing** — the last `driver_heartbeat` names the tick, the state
-  (`dispatching` / `waiting_on_capacity` / `waiting_on_cooldown`), the utilization, the
-  computed `dispatch_limit`, and — while sleeping — the wait reason and how much is left;
+  (`dispatching` / `running_engine_stage` / `waiting_on_capacity` / `waiting_on_cooldown`),
+  the utilization, the computed `dispatch_limit`, and either the `running` stages (task,
+  stage, lane; #600) or, while sleeping, the wait reason and how much is left;
 - **how it ended** — a `driver_exit` record for every catchable termination: an exit reason,
   an `exception:<Type>`, or `signal:SIGTERM`/`SIGINT`/`SIGHUP` (trapped, recorded, then
   re-raised unchanged). **No exit record at all means an uncatchable kill** (SIGKILL, OOM,
@@ -63,8 +64,9 @@ undiagnosably. `tail <run dir>/driver.jsonl` (or `status`'s `driver` block) answ
 
 `status`'s `driver` block merges this with the #313 pid claim: `alive` is false once the
 process is gone, an exit was recorded, or the driver missed its own promised next heartbeat.
-A `dispatching` heartbeat promises nothing (a stage may legitimately take an hour), so
-quiet there is never reported as stale — use `watch --activity` for that half.
+While stages run the driver beats every `--heartbeat-interval` seconds (#600), so a small
+`heartbeat_age_s` means busy. Those beats prove the driver process is up, not that a stage is
+progressing, and a late one is never reported as stale — use `watch --activity` for that half.
 
 ## Genuine crash resume (no orphaned leases)
 

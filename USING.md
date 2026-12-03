@@ -463,8 +463,8 @@ uv run orchestrator --root runs --shared-root --run RUN --project PROJECT watch 
 ```
 
 The driver also narrates itself to `runs/<run>/driver.jsonl` and stderr: a start record, a
-heartbeat per tick carrying utilization and dispatch limit (and while sleeping, the wait
-reason), and an exit record. `status`'s `driver` block merges the pid claim with the last
+heartbeat per tick and every `--heartbeat-interval` seconds carrying utilization and dispatch
+limit (plus the running stages, or the wait reason while sleeping), and an exit record. `status`'s `driver` block merges the pid claim with the last
 heartbeat — `alive`, `heartbeat_age_s`, `last_state` — so "sleeping out a capacity stall" and
 "died forty minutes ago" no longer look alike. A long silence is a stalled or dead driver,
 not a quiet one.

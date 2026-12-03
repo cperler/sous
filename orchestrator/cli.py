@@ -569,8 +569,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="sleep through capacity stalls / rate-limit cooldowns instead of "
                          "returning (the old capacity_wait_loop)")
     rh.add_argument("--heartbeat-interval", type=int, default=DEFAULT_HEARTBEAT_INTERVAL_S,
-                    help="seconds between driver heartbeats while WAITING out a capacity "
-                         "stall or cooldown (#323); each is a line in runs/<run>/driver.jsonl "
+                    help="seconds between driver heartbeats while stages run or while "
+                         "WAITING out a capacity stall or cooldown (#323, #600); each is a "
+                         "line in runs/<run>/driver.jsonl "
                          f"and on stderr (default {DEFAULT_HEARTBEAT_INTERVAL_S})")
     eq = sub.add_parser("enqueue", help="append one batch entry to a queue file for the "
                                         "unattended run-queue loop (#1); no engine needed")

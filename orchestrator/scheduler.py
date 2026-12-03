@@ -27,31 +27,33 @@ before the first tick (#313). See ``Scheduler.run`` for the limits of that guara
 
 The loop is also the run's DRIVER process, and it says so out loud: ``run()`` narrates
 itself into ``runs/<run>/driver.jsonl`` via ``driver_log`` (#323) — start, a heartbeat per
-tick and per sleep slice, and an exit record for every catchable termination — so a driver
-that dies can be dated and a driver that is merely sleeping can be told apart from one that
-is wedged. ``tick()`` (the per-tick supervisor entry point) writes nothing: it is one call
-by a caller who already knows what it asked for.
+tick, per sleep slice, and per interval while blocked on running stages (#600), and an exit
+record for every catchable termination — so a driver that dies can be dated and a driver
+that is merely sleeping or busy can be told apart from one that is wedged. ``tick()`` (the
+per-tick supervisor entry point) writes nothing: it is one call by a caller who already
+knows what it asked for.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from datetime import UTC, datetime
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .alerting import NOTIFY_RUN_BLOCKED, stale_notifications
 from .driver_log import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
     STATE_DISPATCHING,
     STATE_PLANNING,
+    STATE_RUNNING_ENGINE_STAGE,
     STATE_WAITING_CAPACITY,
     STATE_WAITING_COOLDOWN,
     DriverLog,
 )
 from .engine import Engine
 from .errors import CapacityExhausted, ContractError, StaleResultError
-from .schemas.enums import TERMINAL_TASK_STATES, RunState
+from .schemas.enums import TERMINAL_TASK_STATES, ExecutionMode, RunState
 from .schemas.work import StageResult, WorkItem
 
 Runner = Callable[[list[WorkItem]], list[StageResult]]
@@ -245,8 +247,10 @@ class Scheduler:
                 work.append(w)
 
         if work:
-            pool.submit(work)
+            # Before the submit, because a list runner runs the whole batch inside it and
+            # the heartbeats written meanwhile read the running stages from here (#600).
             outstanding.update({w.id: w for w in work})
+            pool.submit(work)
         return {"dispatched": len(work), "ready": len(ready), "limit": limit}
 
     def _harvest(
@@ -265,7 +269,7 @@ class Scheduler:
         """
         outcomes: list[str] = []
         for result in pool.harvest(block=True):
-            if outstanding.pop(result.work_item_id, None) is None:
+            if result.work_item_id not in outstanding:
                 # Recording is irreversible, so an unrecognized (or already-harvested)
                 # result is refused before it reaches the engine.
                 raise ContractError(
@@ -276,6 +280,10 @@ class Scheduler:
                 outcomes.append(self.engine.record(run_id, result)["outcome"])
             except StaleResultError:
                 outcomes.append(OUTCOME_RESULT_REJECTED)
+            finally:
+                # Only now: recording can itself run for minutes (policy gate, integration
+                # gate), and a heartbeat written then must still name this stage (#600).
+                del outstanding[result.work_item_id]
         # The runner contract is one StageResult per dispatched WorkItem. A missing
         # result would leave the task RUNNING with an outstanding dispatch and re-
         # dispatch forever — fail fast instead of silently looping. Under as-completed
@@ -295,6 +303,39 @@ class Scheduler:
         instead of abandoning their leases for the next driver to reclaim."""
         while outstanding:
             self._harvest(run_id, pool, outstanding)
+
+    def _beating(
+        self,
+        log: DriverLog,
+        outstanding: dict[str, WorkItem],
+        *,
+        interval_s: int,
+        **fields: Any,
+    ) -> AbstractContextManager[None]:
+        """Keep the driver heartbeating while it blocks on ``outstanding`` (#600).
+
+        Each beat names the stages in flight at that moment. ``fields`` are the tick's own
+        readings (utilization, dispatch limit, dispatchable count), repeated as probed.
+        """
+
+        def describe() -> dict[str, Any]:
+            # One-step copy: the driver thread changes this dict while we read it.
+            running = list(outstanding.values())
+            on_engine = any(
+                w.lane_policy.execution_mode is ExecutionMode.ENGINE for w in running
+            )
+            return {
+                "state": STATE_RUNNING_ENGINE_STAGE if on_engine else STATE_DISPATCHING,
+                "in_flight": len(running),
+                "running": [
+                    {"task_id": w.task_id, "stage": w.stage.value,
+                     "lane": w.lane_policy.execution_mode.value}
+                    for w in running
+                ],
+                **fields,
+            }
+
+        return log.beat_while_blocked(describe, interval_s=max(1, interval_s))
 
     def run(
         self,
@@ -344,10 +385,11 @@ class Scheduler:
         Telemetry (#323): the whole loop writes to ``runs/<run>/driver.jsonl`` — a start
         record with pid/ppid/argv and the RESOLVED settings, a heartbeat per tick BEFORE
         the dispatch it is about to block on, a heartbeat every ``heartbeat_interval_s``
-        while sleeping (naming the reason and the utilization that gated it), and an exit
-        record for every catchable termination including a trapped SIGTERM/SIGINT/SIGHUP.
-        A SIGKILL leaves no exit record by definition, which is what the heartbeats are
-        for: the last one bounds the time of death and names the state.
+        while blocked on running stages (naming them, #600) or sleeping (naming the reason
+        and the utilization that gated it), and an exit record for every catchable
+        termination including a trapped SIGTERM/SIGINT/SIGHUP. A SIGKILL leaves no exit
+        record by definition, which is what the heartbeats are for: the last one bounds the
+        time of death and names the state.
 
         Returns the final engine status with an added ``scheduler`` block: why the loop
         stopped (``exit_reason``, one of the ``EXIT_*`` constants), what was reclaimed at
@@ -423,9 +465,9 @@ class Scheduler:
                     state=STATE_DISPATCHING if about_to_dispatch else STATE_PLANNING,
                     util_pct=util, dispatch_limit=limit,
                     dispatchable=len(ready), in_flight=len(outstanding),
-                    # No promise: the next beat lands when the lane hands this stage back,
-                    # which is the stage's own duration. Quiet here is normal, so no reader
-                    # may call it stale (`watch --activity` covers a frozen stream).
+                    # No promise: `_beating` speaks for the blocked loop from here, but a
+                    # loaded machine can delay it, so no reader may call a gap here stale
+                    # (`watch --activity` covers a frozen stream).
                     next_heartbeat_within_s=None,
                 )
                 if not ready and not outstanding:
@@ -449,9 +491,15 @@ class Scheduler:
                         EXIT_BLOCKED_ORPHANED if self.engine.in_flight(run_id) else EXIT_DONE
                     )
                     break
-                res = self._dispatch(run_id, pool, outstanding, util_pct=util,
-                                     plan=(ready, limit))
-                outcomes = self._harvest(run_id, pool, outstanding) if outstanding else []
+                with self._beating(
+                    log, outstanding, interval_s=heartbeat_interval_s, util_pct=util,
+                    dispatch_limit=limit, dispatchable=len(ready),
+                ):
+                    res = self._dispatch(run_id, pool, outstanding, util_pct=util,
+                                         plan=(ready, limit))
+                    outcomes = (
+                        self._harvest(run_id, pool, outstanding) if outstanding else []
+                    )
                 # CONSTRAINT (#53): only a genuine EXECUTION failure may advance the breaker.
                 # A human closing a task as infeasible (Engine.reject → CLOSED_INFEASIBLE) is
                 # a deliberate decision, not a system failure — and it is an OUT-OF-BAND
@@ -504,7 +552,8 @@ class Scheduler:
                     break  # caller retries later
             # Bank anything still in flight (a paused/breaker/capacity exit may leave work
             # out) so no finished stage is dropped on the way out.
-            self._drain(run_id, pool, outstanding)
+            with self._beating(log, outstanding, interval_s=heartbeat_interval_s):
+                self._drain(run_id, pool, outstanding)
         except BaseException as exc:
             # Every catchable death gets a record (#323), including the ones nobody was
             # watching for: an unhandled exception, and the KeyboardInterrupt a Ctrl-C

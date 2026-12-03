@@ -206,8 +206,8 @@ block; a dispatch predating #314 counts as `unknown`, never a false 0%).
 The driver owns the run for its whole duration: Ctrl-C kills the `claude -p` children via the
 process group. Monitor from a second terminal. **The driver is no longer silent (#323):** it
 writes `runs/<run>/driver.jsonl` (start record with pid/ppid/argv/resolved settings, a
-heartbeat per tick and per sleep slice, an exit record for every catchable termination
-including a trapped SIGTERM/SIGINT/SIGHUP) and mirrors each line to stderr, while stdout
+heartbeat per tick, per sleep slice and per interval while stages run (#600), an exit
+record for every catchable termination including a trapped SIGTERM/SIGINT/SIGHUP) and mirrors each line to stderr, while stdout
 stays one JSON status document. `status`'s `driver` block merges the pid claim with the last
 heartbeat (`alive`, `heartbeat_age_s`, `last_state`), so "sleeping out a capacity stall" and
 "died 40 minutes ago" no longer look identical — and after an uncatchable SIGKILL the last

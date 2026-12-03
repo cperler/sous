@@ -785,8 +785,9 @@ deletes or overwrites) and leaves the legacy KB in place with a note about its n
     events.jsonl                                   append-only audit sidecar
     driver.jsonl                                   the DRIVER's own telemetry (#323):
                                                    start (pid/ppid/argv/settings),
-                                                   a heartbeat per tick + per sleep
-                                                   slice, and an exit record
+                                                   a heartbeat per tick + per interval
+                                                   while blocked or sleeping, and an
+                                                   exit record
     stage-costs.jsonl                              per-call cost ledger rows
     batch-integration-gate.json                    pre-merge composite gate detail (#370)
     approval-<run>-<task>.json                     human gate decision
@@ -831,9 +832,10 @@ than overwriting the earlier pass's.
 - **Driver telemetry** (`orchestrator/driver_log.py`, #323): `Scheduler.run` — the
   long-lived foreground process that owns a run — writes `driver.jsonl` and mirrors it to
   stderr. A heartbeat precedes each tick's dispatch and repeats every
-  `--heartbeat-interval` seconds while sleeping (naming the wait reason and the
-  utilization that gated it), so a driver waiting out a capacity stall is distinguishable
-  from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped for a last-gasp exit record and
+  `--heartbeat-interval` seconds while stages run (from a background thread, naming them in
+  `running`; state `running_engine_stage` when one is on the ENGINE lane, #600) and while
+  sleeping (naming the wait reason and the utilization that gated it), so a driver that is
+  busy or waiting out a capacity stall is distinguishable from a wedged one; SIGTERM/SIGINT/SIGHUP are trapped for a last-gasp exit record and
   then re-raised unchanged. `status`'s `driver` block merges the #313 pid claim with the
   log's last heartbeat (`alive`, `heartbeat_age_s`, `last_state`), so a dead driver does
   not present identically to a working one. "Same host" for that claim, and for a queue

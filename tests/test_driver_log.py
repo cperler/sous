@@ -25,6 +25,7 @@ import os
 import signal
 import socket
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -36,6 +37,7 @@ from orchestrator.driver_log import (
     REC_START,
     STATE_DISPATCHING,
     STATE_PLANNING,
+    STATE_RUNNING_ENGINE_STAGE,
     STATE_WAITING_CAPACITY,
     STATE_WAITING_COOLDOWN,
     DriverLog,
@@ -46,6 +48,7 @@ from orchestrator.driver_log import (
 )
 from orchestrator.engine import Engine
 from orchestrator.scheduler import EXIT_DONE, Scheduler
+from orchestrator.schemas.enums import ExecutionMode, Stage
 from orchestrator.status_store import StatusStore, file_lock
 from tests.conftest import make_result
 
@@ -147,6 +150,102 @@ def test_exception_termination_is_recorded(tmp_path, project) -> None:
     assert exit_rec["reason"] == "exception:RuntimeError"
     assert "lane exploded" in exit_rec["error"]
     assert exit_rec["last_state"] == STATE_DISPATCHING and exit_rec["tick"] == 1
+
+
+# --- a driver blocked on a stage keeps talking (#600) ---------------------------
+
+
+def _await_beat(root, stage: Stage) -> dict:
+    """Block, as a slow stage would, until a heartbeat naming ``stage`` is on disk."""
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        for beat in _records(root, kind=REC_HEARTBEAT):
+            if any(r["stage"] == stage.value for r in beat.get("running", [])):
+                return beat
+        time.sleep(0.02)
+    pytest.fail(f"no heartbeat named {stage.value} while it ran")
+
+
+def test_a_driver_blocked_on_a_stage_keeps_beating_and_names_it(tmp_path, project) -> None:
+    """`ff-v1-b47` ran a 14-minute INTAKE baseline without one heartbeat, so `status` showed
+    the climbing `heartbeat_age_s` of a dead driver. The stage here does not return until
+    the driver has spoken."""
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+    eng.add_task("r1", "t1")
+    seen: dict[Stage, dict] = {}
+    ages: list[float] = []
+
+    def runner(workitems):
+        (work,) = workitems
+        if work.stage in (Stage.INTAKE, Stage.SCOPE):
+            seen[work.stage] = _await_beat(tmp_path, work.stage)
+            driver = eng.status("r1")["driver"]
+            assert driver["alive"] is True and driver["last_state"] == seen[work.stage]["state"]
+            ages.append(driver["heartbeat_age_s"])
+        return [make_result(work)]
+
+    Scheduler(eng, max_concurrent=1).run("r1", runner, util_pct=12.5, heartbeat_interval_s=1)
+
+    intake, scope = seen[Stage.INTAKE], seen[Stage.SCOPE]
+    assert intake["state"] == STATE_RUNNING_ENGINE_STAGE
+    assert intake["running"] == [
+        {"task_id": "t1", "stage": "intake", "lane": ExecutionMode.ENGINE.value}
+    ]
+    # The tick's own readings are carried, not blanked, so the last beat before a kill still
+    # says what the driver was gated by.
+    assert intake["tick"] == 1 and intake["util_pct"] == 12.5
+    assert intake["dispatch_limit"] == 1 and intake["dispatchable"] == 1
+    assert intake["in_flight"] == 1
+    # A model stage blocks the loop the same way, but is not an engine stage.
+    assert scope["state"] == STATE_DISPATCHING
+    assert [(r["task_id"], r["stage"]) for r in scope["running"]] == [("t1", "scope")]
+    assert len(ages) == 2 and max(ages) < 15
+
+
+def test_recording_a_result_keeps_beating_and_still_names_the_stage(
+    tmp_path, project, monkeypatch
+) -> None:
+    # `record` runs the policy gate and the integration gate in this process, for minutes.
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1")
+    eng.add_task("r1", "t1")
+    record = eng.record
+    beats: list[dict] = []
+
+    def slow_record(run_id, result):
+        if result.stage is Stage.INTAKE:
+            beats.append(_await_beat(tmp_path, Stage.INTAKE))
+        return record(run_id, result)
+
+    monkeypatch.setattr(eng, "record", slow_record)
+    Scheduler(eng, max_concurrent=1).run("r1", SimRunner(), heartbeat_interval_s=1)
+
+    assert len(beats) == 1 and beats[0]["in_flight"] == 1
+
+
+def test_background_beats_stop_with_the_block_and_after_an_exit_record(tmp_path) -> None:
+    log = DriverLog(tmp_path, "r1")
+    log.start(settings={})
+
+    def describe() -> dict:
+        return {"state": STATE_DISPATCHING}
+
+    with log.beat_while_blocked(describe, interval_s=0.01):
+        deadline = time.monotonic() + 10
+        while not _records(tmp_path, kind=REC_HEARTBEAT) and time.monotonic() < deadline:
+            time.sleep(0.01)
+    count = len(_records(tmp_path, kind=REC_HEARTBEAT))
+    assert count >= 1
+    time.sleep(0.1)
+    assert len(_records(tmp_path, kind=REC_HEARTBEAT)) == count  # joined, not just signalled
+
+    # A trapped signal writes the exit while the body is still blocked; a beat after it
+    # would make the log read as a driver that outlived its own exit.
+    log.exit("signal:SIGTERM")
+    with log.beat_while_blocked(describe, interval_s=0.01):
+        time.sleep(0.1)
+    assert last_record(tmp_path, run_id="r1")["type"] == REC_EXIT
 
 
 # --- a sleeping driver keeps talking ------------------------------------------

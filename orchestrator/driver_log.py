@@ -16,9 +16,10 @@ Three record types, all appended as JSON lines under the same file lock the stat
 uses for ``events.jsonl``:
 
 * ``driver_start`` — pid/ppid/host/argv and the RESOLVED loop settings, once at launch;
-* ``driver_heartbeat`` — one per tick before the dispatch it is about to make, plus one
-  per sleep slice while waiting, carrying tick number, state, utilization, the computed
-  dispatch limit, and the dispatchable/in-flight counts;
+* ``driver_heartbeat`` — one per tick before the dispatch it is about to make, one per
+  interval while that tick is blocked on running stages (#600, naming them in ``running``),
+  and one per sleep slice while waiting, carrying tick number, state, utilization, the
+  computed dispatch limit, and the dispatchable/in-flight counts;
 * ``driver_exit`` — every catchable termination: an ordinary exit reason, an exception, or
   a trapped signal. SIGKILL cannot be caught, which is exactly why heartbeats carry
   ``next_heartbeat_within_s``: a stale heartbeat bounds the time of death and names the
@@ -54,9 +55,8 @@ REC_HEARTBEAT = "driver_heartbeat"
 REC_EXIT = "driver_exit"
 
 # Wall-clock cadence for heartbeats emitted while the driver is SLEEPING (a capacity stall
-# or a rate-limit cooldown). A tick's own heartbeat is emitted before its dispatch, so the
-# gap between heartbeats while work is in flight is the stage's own duration — see
-# ``next_heartbeat_within_s`` below for how staleness is judged without lying about that.
+# or a rate-limit cooldown) or BLOCKED on running stages (#600). A tick's own heartbeat is
+# emitted before its dispatch, whatever this interval is.
 DEFAULT_HEARTBEAT_INTERVAL_S = 60
 
 # Grace applied to a heartbeat's own ``next_heartbeat_within_s`` before the driver is
@@ -65,10 +65,14 @@ DEFAULT_HEARTBEAT_INTERVAL_S = 60
 _STALE_GRACE_FACTOR = 2.0
 _STALE_GRACE_FLOOR_S = 15.0
 
-# States a heartbeat can report. ``dispatching`` is the only one that makes NO promise
-# about the next beat: the driver is blocked in the execution lane for as long as the
-# stage takes, so a long quiet gap there is normal and must not be reported as stale.
+# States a heartbeat can report. Only the two sleeping states promise a next beat. A driver
+# blocked on stages keeps beating too (``DriverLog.beat_while_blocked``), but from a
+# background thread a loaded machine can starve, so a late beat there must not be reported
+# as a dead driver.
 STATE_DISPATCHING = "dispatching"
+# Blocked with at least one deterministic ENGINE-lane stage in flight (#600): an INTAKE
+# baseline or a TEST run, with no provider stream to show that it is still working.
+STATE_RUNNING_ENGINE_STAGE = "running_engine_stage"
 STATE_PLANNING = "planning"  # capacity probed, nothing to hand to the lane this pass
 STATE_WAITING_CAPACITY = "waiting_on_capacity"
 STATE_WAITING_COOLDOWN = "waiting_on_cooldown"
@@ -195,6 +199,33 @@ class DriverLog:
             **extra,
         })
 
+    @contextmanager
+    def beat_while_blocked(
+        self, describe: Callable[[], dict[str, Any]], *, interval_s: float
+    ) -> Iterator[None]:
+        """Heartbeat every ``interval_s`` from a background thread while the body runs (#600).
+
+        The body blocks the driver's own thread for as long as a stage takes, so nothing
+        else can speak for it. ``describe`` is called on the background thread for each
+        beat and returns the ``heartbeat`` arguments as they are at that moment. The thread
+        is joined on the way out, so no beat can land after the caller's next record.
+        """
+        stop = threading.Event()
+
+        def _beat() -> None:
+            while not stop.wait(interval_s):
+                if self._exit_written:  # a trapped signal has already recorded the end
+                    return
+                self.heartbeat(**describe())
+
+        beater = threading.Thread(target=_beat, name="driver-heartbeat", daemon=True)
+        beater.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            beater.join()
+
     def exit(self, reason: str, *, lock: bool = True, **extra: object) -> dict | None:
         """The termination record. Idempotent BY DESIGN: a trapped SIGINT writes its
         last-gasp record and then re-raises, so the KeyboardInterrupt unwinding the loop
@@ -317,8 +348,8 @@ def liveness_from_log(
 
     * the claim answers "does that pid still exist" — but a pid that exists says nothing
       about a loop that has stopped looping;
-    * the log answers "when did the driver last speak, and what was it doing" — but a
-      quiet log is normal while a stage is dispatching.
+    * the log answers "when did the driver last speak, and what was it doing" — but only
+      a sleeping driver promises when it will speak next.
 
     ``alive`` is the merged verdict for an operator: True only when the process exists,
     has not recorded an exit, and has not broken its own ``next_heartbeat_within_s``
