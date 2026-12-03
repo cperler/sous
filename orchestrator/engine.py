@@ -745,6 +745,32 @@ def _hold_tests_for_quiet(live: list[Task], eligible: list[str]) -> list[str]:
     return [task_id for task_id in eligible if task_id not in held]
 
 
+def _healthy_file_waits(
+    waiting: Mapping[str, Sequence[str]], tasks: Mapping[str, dict], *, stale_after_s: int
+) -> set[str]:
+    """The tasks in ``waiting`` (task id -> blocker ids) whose same-file wait is healthy (#696).
+
+    A wait does not update the waiter's doc, so its age says nothing; its blockers' does.
+    The wait is unhealthy when any blocker is hung: flagged ``stale`` and not itself in a
+    healthy wait, or finished more than ``stale_after_s`` ago, because the next dispatch pass
+    should have released the waiter. An unknown blocker, or a cycle of waits, is unhealthy
+    too: no task in it will ever release the others. Pure over ``status()``'s task blocks.
+    """
+    def healthy(task_id: str, path: frozenset[str]) -> bool:
+        return all(not hung(b, path | {task_id}) for b in waiting[task_id])
+
+    def hung(task_id: str, path: frozenset[str]) -> bool:
+        block = tasks.get(task_id)
+        if block is None or task_id in path:
+            return True
+        if TaskState(block["state"]) in TERMINAL_TASK_STATES:
+            age_s = block["seconds_since_update"]
+            return age_s is None or age_s > stale_after_s
+        return block["stale"] and not (task_id in waiting and healthy(task_id, path))
+
+    return {task_id for task_id in waiting if healthy(task_id, frozenset())}
+
+
 def _load_avg_1m() -> float | None:
     """The host's 1-minute load average, or None where the platform cannot report it."""
     try:
@@ -8313,7 +8339,11 @@ class Engine:
         resolves each non-terminal task's spec from the task source and flags one whose
         upstream has diverged from the snapshot its prompts render from. Default-off because
         it costs one source round-trip per task — the cheap poll path stays offline and its
-        output byte-for-byte unchanged."""
+        output byte-for-byte unchanged.
+
+        ``stale`` means no doc update for ``stale_after_s``, except for a task waiting at the
+        same-file gate (#696): that one is flagged only when a blocker is hung
+        (``_healthy_file_waits``) or the run's driver is dead."""
         run = self.store.load_run(run_id)
         progress = run.progress()
         now = datetime.now(UTC)
@@ -8324,6 +8354,7 @@ class Engine:
         slot_events = latest_slot_events(events)
         driver = self.driver_liveness(run_id, run=run)
         tasks = {}
+        file_waits: dict[str, list[str]] = {}
         for ref in run.task_refs:
             task = self.store.load_task(run_id, ref.task_id)
             # Liveness: how long since this task last moved. A non-terminal task that
@@ -8406,6 +8437,9 @@ class Engine:
                     # append-only waiter is being held by a rewriter, not by another appender.
                     "modes": _claim_modes(task, task.scope_files),
                 }
+                # A leased task is past the gate, whatever its last recorded wait says.
+                if task.pending_work_item_id is None:
+                    file_waits[ref.task_id] = list(task.file_contention_deferred_on)
             elif task.scope_files and task.file_claim_acquired_at is not None:
                 task_status["file_claim"] = {
                     "acquired_at": task.file_claim_acquired_at,
@@ -8460,6 +8494,13 @@ class Engine:
             if check_spec and task.state not in TERMINAL_TASK_STATES:
                 task_status["spec"] = self.spec_staleness(run_id, ref.task_id, task=task)
             tasks[ref.task_id] = task_status
+        # #696: after the loop, because a wait is judged by its blockers' blocks. An unclaimed
+        # run (driven task by task through the CLI) has no driver to be dead, and a foreign
+        # host's is unknowable (``alive`` None); there the blockers alone decide.
+        driver = self.driver_liveness(run_id, run=run)
+        if driver["state"] == "unclaimed" or driver["alive"] is not False:
+            for tid in _healthy_file_waits(file_waits, tasks, stale_after_s=stale_after_s):
+                tasks[tid]["stale"] = False
         # One ledger read shared by the summary, the audit, and the cost-summary.md
         # refresh (status() used to read the ledger twice) — filtered to THIS run's rows
         # (#281 defense in depth), so a shared/legacy ledger can't inflate the report.
