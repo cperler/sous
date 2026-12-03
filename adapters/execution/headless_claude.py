@@ -14,6 +14,7 @@ and verifier sub-calls over this same transport and returns one StageResult.
 
 from __future__ import annotations
 
+from orchestrator.host_slots import EventSink
 from orchestrator.ports.execution import SUPPORTED, CapabilityDescriptor
 from orchestrator.ports.project import ProjectConfig
 from orchestrator.schemas.enums import ExecutionMode, Provider
@@ -34,7 +35,8 @@ from .transport import (
 
 class HeadlessClaudeRunner:
     def __init__(
-        self, transport: Transport | None = None, *, review_project: ProjectConfig | None = None
+        self, transport: Transport | None = None, *, review_project: ProjectConfig | None = None,
+        on_event: EventSink | None = None,
     ) -> None:
         # The real transport gets the checkpoint protocol (design pass §3); an
         # injected transport is the caller's choice (tests wrap explicitly).
@@ -42,6 +44,7 @@ class HeadlessClaudeRunner:
         self._review_isolation = ReviewIsolation(review_project)
         # The project whose declared test commands decide a TEST stage's verdict.
         self._project = review_project
+        self._on_event = on_event  # test-slot wait events of that verdict run (#593)
 
     def capabilities(self) -> list[CapabilityDescriptor]:
         return [
@@ -75,5 +78,7 @@ class HeadlessClaudeRunner:
                 return run_review_panel(work, transport)
             raw: RawResult = transport(work)
         status = classify_raw(raw)  # engine retries RATE_LIMITED on a cheaper model
-        raw, status = verify_test_verdict(work, raw, status, self._project)
+        raw, status = verify_test_verdict(
+            work, raw, status, self._project, on_event=self._on_event
+        )
         return to_stage_result(work, raw, status, mode=ExecutionMode.HEADLESS, provider=Provider.CLAUDE)

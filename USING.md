@@ -339,6 +339,19 @@ a mutation and recording which tests failed on it. To use a model TEST anyway, p
 Optional per-task pins: `model` (e.g. `fable` for architecture-heavy design work) and
 `effort`.
 
+### Running several batches on one machine
+
+Only one full test suite runs at a time on a machine, counting every run and driver on it (#593).
+A second one waits for the first to finish. The wait does not count toward `test_timeout_s` and
+does not use up an attempt, and `status`, `watch --activity` and the dashboards say who holds the
+slot. This covers TEST, INTAKE's baseline, and the integration and trunk gates. Runs of only the
+impacted or only the failed tests never wait.
+
+If your suite does not use every core, allow more at once with `max_concurrent_test_suites = 2` on
+the adapter, or `max_concurrent_suites = 2` under `[test]` in a scaffolded `profile.toml`. When
+projects on one machine declare different limits, the largest is the ceiling. A waiting task still
+counts toward its run's `--max-concurrent`.
+
 ### Giving a large task more IMPLEMENT time
 
 IMPLEMENT stops after 30 minutes by default. Set `"implementation_budget": "long"` on a plan task

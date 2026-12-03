@@ -54,6 +54,7 @@ from .driver_log import (
     STATE_WAITING_CAPACITY,
     STATE_WAITING_COOLDOWN,
 )
+from .host_slots import EV_ACQUIRED, EV_WAIT_STARTED, describe_wait
 from .runs_layout import iter_run_dirs
 from .schemas.enums import TERMINAL_RUN_STATES, TERMINAL_TASK_STATES, Stage
 from .stream_probe import find_current_stream
@@ -646,12 +647,21 @@ def _stream_activity(
     ts: dict, *, stall_after_s: int, blockers: list[str], shared_files: list[str]
 ) -> dict:
     """The live-stream verdict for one task: ``active`` (grew within ``stall_after_s``),
-    ``stalled`` (a stream exists but has not grown for that long), ``waiting`` (#538: no
-    stage is running because ``blockers`` hold files this task also needs; ``line`` says so),
+    ``stalled`` (a stream exists but has not grown for that long), ``waiting`` (``line`` says
+    for what: #538, no stage is running because ``blockers`` hold files this task also needs;
+    or #593, the running stage's suite waits for a machine test slot, marked ``test_slot``),
     or ``none`` (no provider stream — an interactive/ENGINE-lane stage, or a task not in
     flight). Reuses the ``activity`` block ``status(include_activity=True)`` already computes,
     which exists only while a dispatch is leased. A stream with no readable timestamp counts
     as active: a stall alarm must rest on evidence."""
+    wait = ts.get("test_slot_wait")
+    if wait and not wait.get("waiter_gone"):
+        return {
+            "state": "waiting",
+            "seconds_since_event": None,
+            "line": describe_wait(wait.get("holder")),
+            "test_slot": True,
+        }
     act = ts.get("activity")
     if not act and blockers:
         line = "waiting on " + ", ".join(blockers)
@@ -867,6 +877,12 @@ def event_sentence(ev: dict) -> str:
     if etype == "stage_rerouted_to_engine_lane":
         reason = f" ({ev['reason']})" if ev.get("reason") else ""
         return f"{who}{stage_s} moved to the deterministic engine lane{reason}"
+    if etype == EV_WAIT_STARTED:
+        return f"{who or 'merge gate: '}{describe_wait(ev.get('holder'))}"
+    if etype == EV_ACQUIRED:
+        waited = ev.get("waited_s")
+        after = f" after {waited:.0f}s" if isinstance(waited, (int, float)) else ""
+        return f"{who or 'merge gate: '}got this machine's test slot{after}"
     if etype.startswith("batch_integration_gate"):
         failing = ", ".join(str(f) for f in ev.get("failing") or [])
         if etype == "batch_integration_gate_red" or (
@@ -1164,7 +1180,7 @@ def _run_row(
 #   task line                 runs[].tasks[].{task_id, title, issue_url, pr_url, state,
 #                             current_stage, stage_age_s, model, activity.{state,
 #                             seconds_since_event, line, and when waiting blocked_by,
-#                             files}, depends_on, waiting_on}
+#                             files or test_slot}, depends_on, waiting_on}
 #   stage strip               runs[].tasks[].stages[].{stage, status, attempt, cost_usd,
 #                             metered, unmetered_calls, duration_s, error}
 #   cost band                 runs[].cost_breakdown.{cost_usd, calls, unmetered_calls,

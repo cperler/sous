@@ -212,6 +212,14 @@ def _isolate_runs_root(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCHESTRATOR_RUNS_ROOT", str(tmp_path / "default-runs-root"))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_test_slots(tmp_path, monkeypatch):
+    """Give each test its own machine test slots (#593). Required, not just tidy: this suite
+    itself runs while a driver holds the real slot, so a test that runs a suite command
+    against the real directory would wait for its own suite to finish."""
+    monkeypatch.setenv("ORCHESTRATOR_TEST_SLOT_DIR", str(tmp_path / "test-slots"))
+
+
 def make_result(
     work: WorkItem,
     *,

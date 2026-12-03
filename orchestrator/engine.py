@@ -22,6 +22,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple, cast
 
@@ -80,6 +81,13 @@ from .file_contention import (
 )
 from .gitcmd import run_git
 from .host_identity import is_this_machine, machine_id
+from .host_slots import (
+    EV_WAIT_STARTED,
+    SlotUser,
+    latest_slot_events,
+    resolve_suite_limit,
+    suite_slot,
+)
 from .learnings_kb import (
     append_learnings as append_kb_learnings,
 )
@@ -8127,6 +8135,39 @@ class Engine:
                 rejections[t.task_id] = {"title": t.title, "reason": record.get("reason")}
         return build_retrospective(run, tasks, events, stage_logs, rejections=rejections)
 
+    @staticmethod
+    def _slot_wait(
+        task: Task, slot_events: Mapping[str, dict], driver: Mapping[str, object],
+        age_s: float | None, *, now: datetime,
+    ) -> tuple[dict | None, float | None]:
+        """``task``'s wait for a machine test slot (#593) and its idle seconds for staleness.
+
+        The wait is None unless the newest slot event opened one for the dispatch the task is
+        on now: a killed driver never closes its wait, and the re-dispatch must not inherit it.
+        ``waiter_gone`` marks a wait whose process died before the lease was reclaimed. Idle
+        time is ``age_s``, counted from the slot's acquisition when that came later."""
+        ev = slot_events.get(task.task_id)
+        if (
+            ev is None
+            or task.pending_work_item_id is None
+            or ev.get("work_item_id") != task.pending_work_item_id
+        ):
+            return None, age_s
+        if ev["type"] == EV_WAIT_STARTED:
+            # A per-task CLI run has no driver claim, so there the waiting pid itself answers.
+            pid = ev.get("pid")
+            gone = (
+                isinstance(pid, int) and not _pid_alive(pid)
+                if driver.get("state") == "unclaimed" else driver.get("alive") is False
+            )
+            return {"since": ev.get("ts"), "command": ev.get("command"),
+                    "holder": ev.get("holder"), "waiter_gone": gone}, age_s
+        try:
+            held_s = max(0.0, (now - datetime.fromisoformat(str(ev.get("ts")))).total_seconds())
+        except (ValueError, TypeError):
+            return None, age_s
+        return None, held_s if age_s is None else min(age_s, held_s)
+
     def status(
         self,
         run_id: str,
@@ -8143,6 +8184,12 @@ class Engine:
         run = self.store.load_run(run_id)
         progress = run.progress()
         now = datetime.now(UTC)
+        # ONE events.jsonl read shared by the test-slot waits, the lease audit and the panel
+        # block (#285) — the same discipline as the single ledger read below; status() is the
+        # cheap poll path.
+        events = self.store.read_events(run_id)
+        slot_events = latest_slot_events(events)
+        driver = self.driver_liveness(run_id, run=run)
         tasks = {}
         for ref in run.task_refs:
             task = self.store.load_task(run_id, ref.task_id)
@@ -8155,6 +8202,10 @@ class Engine:
                 age_s = max(0.0, (now - datetime.fromisoformat(task.updated_at)).total_seconds())
             except (ValueError, TypeError):
                 age_s = None
+            # #593: the suite's own time is what may go stale, so a wait for a test slot (which
+            # can be long, and during which the task doc does not change) is left out of it.
+            slot_wait, idle_s = self._slot_wait(task, slot_events, driver, age_s, now=now)
+            waiting_for_slot = slot_wait is not None and not slot_wait["waiter_gone"]
             task_status: dict = {
                 "state": task.state.value,
                 "current_stage": task.current_stage.value if task.current_stage else None,
@@ -8162,13 +8213,16 @@ class Engine:
                 "pr_url": task.pr_url,
                 "seconds_since_update": round(age_s, 1) if age_s is not None else None,
                 "stale": bool(
-                    age_s is not None
-                    and age_s > stale_after_s
+                    idle_s is not None
+                    and idle_s > stale_after_s
+                    and not waiting_for_slot
                     and task.state not in TERMINAL_TASK_STATES
                     and task.state is not TaskState.BLOCKED_ON_HUMAN
                     and run.state is not RunState.PARKED
                 ),
             }
+            if slot_wait is not None:
+                task_status["test_slot_wait"] = slot_wait
             # #558: which tests TEST actually ran, so a green on an impacted subset never
             # reads as a full-suite green. Present only once a TEST result recorded a scope.
             test_rec = task.stages.get(Stage.TEST)
@@ -8289,9 +8343,6 @@ class Engine:
         # (safe only because the run is terminal — a mid-run poll leaves live locks alone).
         if run.state in TERMINAL_RUN_STATES:
             self.store.sweep_locks()
-        # ONE events.jsonl read shared by the lease audit and the panel block (#285) — the
-        # same discipline as the single ledger read above; status() is the cheap poll path.
-        events = self.store.read_events(run_id)
         return {
             "run_id": run_id,
             "run_state": run.state.value,
@@ -8324,7 +8375,7 @@ class Engine:
                  "retired_by": run.retired_by, "at": run.superseded_at}
                 if run.state is RunState.SUPERSEDED else None
             ),
-            "driver": self.driver_liveness(run_id, run=run),
+            "driver": driver,
             "lane_audit": self.lane_audit(run_id, rows=rows),
             # #175: dispatch/record balance — flags orphaned leases (the #142 failure mode)
             # automatically at every poll / batch completion instead of by hand-count.
@@ -9457,7 +9508,7 @@ class Engine:
         return [*filed, *deduped]
 
     def _run_verification_commands(
-        self, cwd: str | Path, *, timeout_s: int
+        self, cwd: str | Path, *, timeout_s: int, run_id: str | None = None
     ) -> tuple[list[dict], list[dict]]:
         """Run every non-noop verification command declared by the project adapter.
 
@@ -9465,9 +9516,15 @@ class Engine:
         the two integrity checks cannot drift onto different command sets. A missing,
         raising, or no-op command getter is returned in ``skipped`` rather than silently
         disappearing; an invocation error is a red command result, never an exception.
+
+        Each test command holds one of this machine's test slots, as TEST's do (#593); its
+        ``timeout_s`` starts once it has one. ``run_id`` is the run whose events.jsonl records
+        a wait; without it the limit applies unrecorded.
         """
         commands: list[dict] = []
         skipped: list[dict] = []
+        suite_limit, _ = resolve_suite_limit(self.project)  # TEST reports an unusable one
+        on_event = partial(self.store.append_event, run_id) if run_id is not None else None
         for name, getter in (
             ("test_unit", self.project.test_unit_cmd),
             ("test_e2e", getattr(self.project, "test_e2e_cmd", None)),
@@ -9486,10 +9543,16 @@ class Engine:
             if not argv or argv == ["true"]:
                 skipped.append({"name": name, "reason": "noop"})
                 continue
+            slot = (
+                suite_slot(suite_limit, SlotUser(run_id=run_id), command=name,
+                           on_event=on_event)
+                if name.startswith("test_") else contextlib.nullcontext()
+            )
             try:
-                proc = subprocess.run(  # noqa: S603
-                    argv, cwd=str(cwd), capture_output=True, text=True, timeout=timeout_s
-                )
+                with slot:
+                    proc = subprocess.run(  # noqa: S603
+                        argv, cwd=str(cwd), capture_output=True, text=True, timeout=timeout_s
+                    )
                 rc = proc.returncode
                 tail, truncated = _tail((proc.stdout or "") + (proc.stderr or ""))
             except (OSError, subprocess.SubprocessError) as exc:
@@ -9619,7 +9682,7 @@ class Engine:
         return cleanup
 
     def _compose_batch_branches(
-        self, entries: list[dict], *, timeout_s: int
+        self, entries: list[dict], *, timeout_s: int, run_id: str
     ) -> tuple[list[dict], list[dict], dict]:
         """Compose ``entries`` over current trunk and verify the disposable worktree."""
         commands: list[dict] = []
@@ -9704,7 +9767,7 @@ class Engine:
                         commands.append(install)
                     if install is None or install["rc"] == 0:
                         verification, verification_skips = self._run_verification_commands(
-                            scratch, timeout_s=timeout_s
+                            scratch, timeout_s=timeout_s, run_id=run_id
                         )
                         commands.extend(verification)
                         skipped.extend(verification_skips)
@@ -9825,7 +9888,7 @@ class Engine:
                 return result
 
             commands, skipped, cleanup = self._compose_batch_branches(
-                entries, timeout_s=timeout_s
+                entries, timeout_s=timeout_s, run_id=run_id
             )
             failing = [command["name"] for command in commands if command["rc"] != 0]
             green = not failing
@@ -10030,7 +10093,9 @@ class Engine:
                 "failing": ["cwd_check"], "file_fix": file_fix, "filed": None,
                 "deduped": False,
             }
-        commands, skipped = self._run_verification_commands(cwd_path, timeout_s=timeout_s)
+        commands, skipped = self._run_verification_commands(
+            cwd_path, timeout_s=timeout_s, run_id=run_id
+        )
 
         # `all([])` is True: a gate with nothing to run is not "red" — auto-filing on an
         # empty command set would be a false alarm, so an empty gate reports green.

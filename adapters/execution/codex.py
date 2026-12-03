@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 from jsonschema import Draft202012Validator
 
+from orchestrator.host_slots import EventSink
 from orchestrator.ports.execution import EXPLICIT_EMPTY, SUPPORTED, CapabilityDescriptor
 from orchestrator.ports.project import ProjectConfig
 from orchestrator.schemas.enums import ExecutionMode, Provider, ResultStatus
@@ -38,7 +39,7 @@ SchemaProvider = Callable[[str], dict | None]
 class CodexRunner:
     def __init__(
         self, transport: Transport | None = None, schema_provider: SchemaProvider | None = None,
-        *, review_project: ProjectConfig | None = None,
+        *, review_project: ProjectConfig | None = None, on_event: EventSink | None = None,
     ) -> None:
         # The real transport gets the checkpoint protocol (design pass §3); an
         # injected transport is the caller's choice (tests wrap explicitly).
@@ -47,6 +48,7 @@ class CodexRunner:
         self._review_isolation = ReviewIsolation(review_project)
         # The project whose declared test commands decide a TEST stage's verdict.
         self._project = review_project
+        self._on_event = on_event  # test-slot wait events of that verdict run (#593)
 
     def capabilities(self) -> list[CapabilityDescriptor]:
         return [
@@ -80,7 +82,9 @@ class CodexRunner:
         with self._review_isolation.session(work, self._transport) as transport:
             raw: RawResult = transport(work)
         status = self._verdict(work, raw)
-        raw, status = verify_test_verdict(work, raw, status, self._project)
+        raw, status = verify_test_verdict(
+            work, raw, status, self._project, on_event=self._on_event
+        )
         return to_stage_result(work, raw, status, mode=ExecutionMode.HEADLESS, provider=Provider.CODEX)
 
     def _verdict(self, work: WorkItem, raw: RawResult) -> ResultStatus:

@@ -778,8 +778,9 @@ INDEX_HTML = """<!doctype html>
     var t = item.task;
     var key = el.dataset.key;
     // #538: parked at the same-file gate. current_stage is the one that already finished, so
-    // there is no time in stage to show and no live stream to offer.
-    var parked = (t.activity || {}).state === "waiting";
+    // there is no time in stage to show and no live stream to offer. A test-slot wait (#593)
+    // is inside its running stage, so it keeps both.
+    var parked = (t.activity || {}).state === "waiting" && !t.activity.test_slot;
     fill(part(el, "rt-info"),
       taskTitle(t), "  ", parked ? "finished " : null,
       h("span", "stage-name", String(t.current_stage || "?").toUpperCase()),

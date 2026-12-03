@@ -32,6 +32,11 @@ is reported as ``failure_kinds: ["infra"]``, which the engine re-runs without sp
 attempt (``Engine._handle_failure``); a worktree-origin probe that only timed out is
 reported the same way.
 
+Test slot (#593): a command that runs a whole suite holds one of this machine's slots
+(``orchestrator.host_slots``), so overlapping TEST stages run one after the other. The wait
+comes before the command's timeout starts and costs no attempt. An impacted-only unit run and
+a re-run narrowed to the failed tests are small and take no slot.
+
 Flaky failures: when the UNIT command fails on a few named tests, those tests are re-run
 once — narrowed via ``test_unit_cmd(failed)`` when the adapter honors it, else the whole
 unit command again. The re-run clears them when it exits 0, or when it exits non-zero and every
@@ -51,10 +56,12 @@ its own reason, ``known_flaky_at_base``, because TEST never re-ran it.
 from __future__ import annotations
 
 import subprocess
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from orchestrator.failure_classifier import Failure
+from orchestrator.host_slots import EventSink, SlotUser, resolve_suite_limit, suite_slot
 from orchestrator.schemas.enums import ExecutionMode, Provider, ResultStatus
 from orchestrator.schemas.work import StageResult, WorkItem
 from orchestrator.test_selection import TestSelection, changed_files, select_tests
@@ -169,15 +176,22 @@ class DeterministicTestRunner:
     ``timeout_s`` caps each declared command. ``None`` (the default) defers to the
     project's ``test_timeout_s`` and then to ``DEFAULT_TEST_TIMEOUT_S``; an explicit value
     wins over both. An unusable project declaration is reported as a
-    ``test_timeout_invalid`` notice on every ``TestRun`` this runner returns."""
+    ``test_timeout_invalid`` notice on every ``TestRun`` this runner returns, and an unusable
+    ``max_concurrent_test_suites`` as ``test_suite_limit_invalid``. ``on_event`` receives the
+    test-slot wait events as they happen (#593); without one the limit still applies."""
 
-    def __init__(self, project: object, *, timeout_s: int | None = None) -> None:
+    def __init__(
+        self, project: object, *, timeout_s: int | None = None,
+        on_event: EventSink | None = None,
+    ) -> None:
         self._project = project  # ProjectConfig: test_*_cmd surfaces + optional classifier
         # #642: an explicit value wins, else the project's ``test_timeout_s``, else 900 s.
         self._timeout_notice: dict[str, object] | None = None
         if timeout_s is None:
             timeout_s, self._timeout_notice = resolve_test_timeout(project)
         self._timeout_s = timeout_s
+        self._suite_limit, self._limit_notice = resolve_suite_limit(project)
+        self._on_event = on_event
 
     def dispatch(self, work: WorkItem) -> StageResult:
         run = self.evaluate(work)
@@ -230,8 +244,9 @@ class DeterministicTestRunner:
             # path to clear it). Mirror deterministic_setup's convert-to-FAILURE contract.
             return TestRun(None, str(exc), False, notices=origin.notices, refused=True)
         notices = origin.notices
-        if self._timeout_notice is not None:
-            notices = notices + (self._timeout_notice,)
+        notices += tuple(
+            n for n in (self._timeout_notice, self._limit_notice) if n is not None
+        )
         known_flaky = set(_as_ids((work.context or {}).get("baseline_flaky")))
         notices = notices + _flaky_notices(_as_ids(out.get("flaky_failures")), known_flaky)
         return TestRun(out, error, ok, notices=notices)
@@ -302,11 +317,10 @@ class DeterministicTestRunner:
             notes.append(f"unit: full suite ({selection.reason})")
 
         for label, argv in commands:
+            whole_suite = label != "unit" or selection.scope == "full"
             try:
-                proc = subprocess.run(  # noqa: S603
-                    argv, cwd=work.cwd, capture_output=True, text=True,
-                    timeout=self._timeout_s, env=proc_env,
-                )
+                proc = self._run_command(argv, work, proc_env, label=label,
+                                         whole_suite=whole_suite)
             except subprocess.TimeoutExpired:
                 caused.append(f"<{label} timeout>")
                 caused_kinds.add("infra")
@@ -336,7 +350,7 @@ class DeterministicTestRunner:
             if new and label == "unit" and len(new) <= _MAX_FLAKY_RERUN:
                 ids = [f.test for f in new]
                 cleared, how, also_failed = self._rerun_cleared(
-                    argv, ids, baseline, work.cwd, proc_env
+                    argv, ids, baseline, work, proc_env, whole_suite=whole_suite
                 )
                 if cleared:
                     flaky.extend(ids)
@@ -385,16 +399,35 @@ class DeterministicTestRunner:
         )
         return out, error, passed
 
+    def _run_command(
+        self, argv: list[str], work: WorkItem, env: dict[str, str] | None,
+        *, label: str, whole_suite: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run one test command, holding a machine test slot when it runs a whole suite
+        (#593). The timeout starts once the slot is held, so a wait never counts toward it."""
+        slot = (
+            suite_slot(self._suite_limit, SlotUser.of(work), command=label,
+                       on_event=self._on_event)
+            if whole_suite else nullcontext()
+        )
+        with slot:
+            return subprocess.run(  # noqa: S603
+                argv, cwd=work.cwd, capture_output=True, text=True,
+                timeout=self._timeout_s, env=env,
+            )
+
     def _rerun_cleared(
         self,
         argv: list[str],
         failed: list[str],
         baseline: set[str],
-        cwd: str | None,
+        work: WorkItem,
         env: dict[str, str] | None,
+        *,
+        whole_suite: bool,
     ) -> tuple[bool, str, list[str]]:
         """Re-run once the unit tests that just failed. Uses ``test_unit_cmd(failed)`` when
-        the adapter narrows on it, else ``argv`` again. Returns whether the failures cleared,
+        the adapter narrows on it, else ``argv`` again (``whole_suite`` says what that runs). Returns whether the failures cleared,
         what was re-run, and any failure the re-run showed that is neither in ``failed`` nor
         in ``baseline``.
 
@@ -405,14 +438,12 @@ class DeterministicTestRunner:
         unit = getattr(self._project, "test_unit_cmd", None)
         narrowed = _argv_of(unit, failed)
         if narrowed and narrowed != _argv_of(unit):
-            rerun, how = narrowed, "the failed test(s)"
+            rerun, how, whole_suite = narrowed, "the failed test(s)", False
         else:
             rerun, how = argv, "the unit command"
         try:
-            proc = subprocess.run(  # noqa: S603
-                rerun, cwd=cwd, capture_output=True, text=True,
-                timeout=self._timeout_s, env=env,
-            )
+            proc = self._run_command(rerun, work, env, label="unit re-run",
+                                     whole_suite=whole_suite)
         except (OSError, subprocess.SubprocessError):
             return False, how, []
         if proc.returncode == 0:
