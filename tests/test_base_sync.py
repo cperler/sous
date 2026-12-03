@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.base_sync import sync_base
+from orchestrator import base_sync
+from orchestrator.base_sync import FetchedBase, fetch_base, project_base_branch, sync_base
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.engine import Engine
 from orchestrator.schemas.enums import ExecutionLane, Stage, StageStatus, TaskState
@@ -60,6 +61,92 @@ def _move_trunk(seed: Path, *, conflicting: bool, msg: str = "trunk moved") -> s
     sha = _commit(seed, name, text, msg)
     _git(seed, "push", "-q", "origin", "main")
     return sha
+
+
+# --- fetch_base (#592) -------------------------------------------------------------------
+
+
+def _count_fetches(monkeypatch, *, fail_first: int) -> list[tuple[str, ...]]:
+    """Make the first ``fail_first`` fetches fail the way a ref-lock collision does."""
+    fetches: list[tuple[str, ...]] = []
+    real = base_sync.run_git
+
+    def run(cwd: str, *args: str):
+        if args[0] == "fetch":
+            fetches.append(args)
+            if len(fetches) <= fail_first:
+                return subprocess.CompletedProcess(args, 1, "", "error: cannot lock ref")
+        return real(cwd, *args)
+
+    monkeypatch.setattr(base_sync, "run_git", run)
+    return fetches
+
+
+def test_fetch_base_reads_a_commit_that_was_not_fetched_yet(repos) -> None:
+    seed, work, _ = repos
+    moved = _move_trunk(seed, conflicting=False)
+    assert fetch_base(str(work)) == FetchedBase("origin/main", moved)
+
+
+def test_fetch_base_without_an_origin_is_not_a_problem(repos) -> None:
+    _, work, _ = repos
+    _git(work, "remote", "remove", "origin")
+    assert fetch_base(str(work)) == FetchedBase()
+
+
+def test_fetch_base_retries_a_ref_lock_collision_once(repos, monkeypatch) -> None:
+    seed, work, _ = repos
+    moved = _move_trunk(seed, conflicting=False)
+    fetches = _count_fetches(monkeypatch, fail_first=1)
+    assert fetch_base(str(work)) == FetchedBase("origin/main", moved)
+    assert len(fetches) == 2
+
+
+def test_fetch_base_falls_back_to_the_last_fetched_ref(repos, monkeypatch) -> None:
+    seed, work, base = repos
+    _move_trunk(seed, conflicting=False)
+    fetches = _count_fetches(monkeypatch, fail_first=9)
+    out = fetch_base(str(work))
+    assert (out.ref, out.sha) == ("origin/main", base)
+    assert "cannot lock ref" in out.problem and len(fetches) == 2
+
+
+def test_fetch_base_does_not_retry_a_timeout(repos, monkeypatch) -> None:
+    _, work, base = repos
+    real, fetches = base_sync.run_git, []
+
+    def run(cwd: str, *args: str):
+        if args[0] == "fetch":
+            fetches.append(args)
+            raise subprocess.TimeoutExpired("git", 60)
+        return real(cwd, *args)
+
+    monkeypatch.setattr(base_sync, "run_git", run)
+    out = fetch_base(str(work))
+    assert out.sha == base and "timeout" in out.problem and len(fetches) == 1
+
+
+def test_fetch_base_reports_an_origin_with_no_branches(tmp_path, repos) -> None:
+    _, work, _ = repos
+    _git(tmp_path, "init", "-q", "--bare", str(tmp_path / "empty.git"))
+    _git(work, "remote", "set-url", "origin", str(tmp_path / "empty.git"))
+    assert fetch_base(str(work)) == FetchedBase(problem="no base ref found on origin")
+
+
+def test_project_base_branch_accepts_an_attribute_or_a_method() -> None:
+    class Attr:
+        base_branch = " release "
+
+    class Method:
+        def base_branch(self) -> str:
+            return "release"
+
+    class Raises:
+        def base_branch(self) -> str:
+            raise RuntimeError("no")
+
+    assert project_base_branch(Attr()) == project_base_branch(Method()) == "release"
+    assert project_base_branch(Raises()) is None and project_base_branch(object()) is None
 
 
 # --- sync_base -------------------------------------------------------------------------

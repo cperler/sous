@@ -34,7 +34,7 @@ from .alerting import (
 )
 from .base_sync import CONFLICT as BASE_SYNC_CONFLICT
 from .base_sync import SYNCED as BASE_SYNC_SYNCED
-from .base_sync import BaseSyncOutcome, sync_base
+from .base_sync import BaseSyncOutcome, project_base_branch, sync_base
 from .benchmark_gate import (
     DEFAULT_BENCHMARK_TOLERANCE,
     compare_benchmarks,
@@ -3009,17 +3009,6 @@ class Engine:
             return False
         return True
 
-    def _project_base_branch(self) -> str | None:
-        """The project's declared base branch (an optional ``base_branch`` attribute or
-        zero-argument method), or None to let the sync read ``origin/HEAD``. Not part of the
-        versioned contract: an adapter without it, or one whose hook raises, gets None."""
-        value = getattr(self.project, "base_branch", None)
-        try:
-            value = value() if callable(value) else value
-        except Exception:  # noqa: BLE001 - an optional hook must never break a dispatch
-            return None
-        return value.strip() if isinstance(value, str) and value.strip() else None
-
     def _sync_base_before_deliver(self, run_id: str, task: Task) -> tuple[str, Task]:
         """Merge the task's moved base into its worktree before DELIVER (#585), and return
         ``(action, task)``.
@@ -3041,7 +3030,7 @@ class Engine:
         worktree = str(task.context.get("worktree") or "")
         old_base = str(task.context.get("base_sha") or "") or None
         sync: BaseSyncOutcome = sync_base(
-            worktree, base_sha=old_base, project_base=self._project_base_branch()
+            worktree, base_sha=old_base, project_base=project_base_branch(self.project)
         )
         conflict = sync.outcome == BASE_SYNC_CONFLICT
         if conflict and (

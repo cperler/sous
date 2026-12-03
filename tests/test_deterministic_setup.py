@@ -3,6 +3,7 @@ shell, no model call. Real-git-in-tmp coverage (mirrors tests/test_checkpoint.py
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1073,3 +1074,247 @@ def test_carried_commits_are_reported_when_intake_fails(tmp_path, monkeypatch) -
     assert notice["base_sha"] == _head(repo)
     assert notice["count"] == 22 and len(notice["commits"]) == 21  # 20 listed, then "more"
     assert notice["commits"][-1] == "… (2 more)"
+
+
+# --- #592: the base a task starts from, and leftover task branches ------------------------
+
+
+@pytest.fixture
+def remote(tmp_path, monkeypatch):
+    """``(checkout, push)``: a checkout of a bare origin, and a function that commits to the
+    origin from another clone, so the checkout is behind and has not fetched it."""
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text("[user]\n\tname = t\n\temail = t@t\n[init]\n\tdefaultBranch = main\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    origin, other, repo = tmp_path / "origin.git", tmp_path / "other", tmp_path / "repo"
+    _run_git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    _run_git(tmp_path, "clone", "-q", str(origin), str(other))
+
+    def push(name: str, branch: str = "main") -> str:
+        _run_git(other, "checkout", "-q", "-B", branch)
+        _commit(other, name, "", f"add {name}")
+        _run_git(other, "push", "-q", "origin", branch)
+        return _head(other)
+
+    push("seed.txt")
+    _run_git(tmp_path, "clone", "-q", str(origin), str(repo))
+    (repo / ".git" / "info" / "exclude").write_text(".worktrees/\n")
+    monkeypatch.chdir(repo)
+    return repo, push
+
+
+def _setup(project=None, context: dict | None = None):
+    return DeterministicSetupRunner(project or _Proj()).dispatch(_wi(context=context))
+
+
+def _notices(res) -> list[str]:
+    """Setup's own notices, without the toolchain-origin ones these projects also raise."""
+    return [n["notice"] for n in res.execution_notices if n["notice"].startswith("setup_")]
+
+
+def _leftover(res) -> dict:
+    (notice,) = [n for n in res.execution_notices if n["notice"] == "setup_leftover_branch"]
+    return notice
+
+
+def test_task_starts_from_the_remote_tip_not_the_stale_checkout(remote, tmp_path) -> None:
+    repo, push = remote
+    stale = _head(repo)
+    tip = push("new.bad")
+
+    res = _setup(_ContentProj(tmp_path / "runs"))
+
+    out, wt = res.structured_output, repo / ".worktrees" / "7"
+    assert out["base_sha"] == tip == _head(wt) and _branch(wt) == "task/7"
+    assert out["baseline_failures"] == ["new.bad"]  # measured on the remote's code
+    assert f"isolated worktree off {tip[:12]} (origin/main)" in out["baseline"]
+    assert _notices(res) == []
+    assert _head(repo) == stale and _branch(repo) == "main"  # the checkout is not touched
+    # An upstream of origin/main would be DELIVER's first choice of base.
+    assert _run_git(repo, "for-each-ref", "--format=%(upstream)", "refs/heads/task/7") == ""
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_base_branch_other_than_main(remote, declared) -> None:
+    repo, push = remote
+    tip = push("release.txt", "release")
+
+    class P(_Proj):
+        base_branch = "release" if declared else None
+
+    if not declared:
+        _run_git(repo, "fetch", "-q")
+        _run_git(repo, "remote", "set-head", "origin", "release")
+
+    out = _setup(P()).structured_output
+    assert out["base_sha"] == tip and "(origin/release)" in out["baseline"]
+
+
+def test_explicit_base_ref_is_used_without_a_fetch(remote) -> None:
+    repo, push = remote
+    push("new.txt")
+    res = DeterministicSetupRunner(_Proj(), base_ref="HEAD").dispatch(_wi())
+    assert res.structured_output["base_sha"] == _head(repo) == _run_git(
+        repo, "rev-parse", "origin/main"
+    )
+
+
+def test_without_a_remote_the_checkout_head_is_used_quietly(remote) -> None:
+    repo, _ = remote
+    _run_git(repo, "remote", "remove", "origin")
+    _commit(repo, "local.txt", "", "local only")
+    res = _setup()
+    assert res.structured_output["base_sha"] == _head(repo)
+    assert "(local HEAD)" in res.structured_output["baseline"] and _notices(res) == []
+
+
+@pytest.mark.parametrize("fetched_before", [True, False])
+def test_failed_fetch_is_reported(remote, tmp_path, fetched_before) -> None:
+    repo, push = remote
+    cached = _head(repo)
+    push("new.txt")
+    _run_git(repo, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+    _commit(repo, "local.txt", "", "local only")
+    if not fetched_before:
+        _run_git(repo, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+        _run_git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+
+    res = _setup()
+
+    assert res.status is ResultStatus.SUCCESS
+    assert res.structured_output["base_sha"] == (cached if fetched_before else _head(repo))
+    notice = next(n for n in res.execution_notices if n["notice"] == "setup_base_not_fetched")
+    assert notice["base_ref"] == ("origin/main" if fetched_before else "HEAD")
+    assert "git fetch failed" in notice["reason"]
+
+
+def test_unpushed_local_commits_are_left_out_and_reported(remote) -> None:
+    repo, push = remote
+    tip = push("new.txt")
+    _commit(repo, "a.txt", "", "local one")
+    _commit(repo, "b.txt", "", "local two")
+    res = _setup()
+    assert res.structured_output["base_sha"] == tip
+    assert _notices(res) == ["setup_local_commits_excluded"]
+    assert res.execution_notices[0]["count"] == 2
+
+
+def test_base_notices_survive_a_failed_intake(remote) -> None:
+    repo, push = remote
+    _run_git(repo, "branch", "task/7")
+    push("new.txt")
+    _commit(repo, "local.txt", "", "local only")
+    res = _setup(context={"dep_branches": ["task/missing"]})
+    assert res.status is ResultStatus.FAILURE and "task/missing" in res.error
+    assert _notices(res) == ["setup_local_commits_excluded", "setup_leftover_branch"]
+
+
+@pytest.mark.parametrize("leftover", ["branch only", "deleted worktree", "clean worktree"])
+def test_merged_leftover_branch_is_moved_up_to_the_base(remote, leftover) -> None:
+    repo, push = remote
+    old, wt = _head(repo), repo / ".worktrees" / "7"
+    if leftover == "branch only":
+        _run_git(repo, "branch", "task/7")
+    else:
+        _run_git(repo, "worktree", "add", "-q", "-b", "task/7", str(wt))
+    if leftover == "deleted worktree":  # git still has it registered
+        shutil.rmtree(wt)
+    tip = push("new.txt")
+
+    res = _setup()
+
+    assert res.status is ResultStatus.SUCCESS, res.error
+    assert res.structured_output["base_sha"] == tip == _head(wt) and _branch(wt) == "task/7"
+    assert (wt / "new.txt").exists()
+    assert _notices(res) == ["setup_leftover_branch"]
+    notice = _leftover(res)
+    assert notice["action"] == "moved_up"
+    assert (notice["old_tip"], notice["base_sha"]) == (old, tip)
+    assert _notices(_setup()) == []  # already at the base: nothing to report
+
+
+@pytest.mark.parametrize("worktree_exists", [False, True])
+def test_merged_branch_checked_out_elsewhere_is_moved_aside(
+    remote, tmp_path, worktree_exists
+) -> None:
+    repo, push = remote
+    old, held, wt = _head(repo), tmp_path / "held", repo / ".worktrees" / "7"
+    _run_git(repo, "worktree", "add", "-q", "-b", "task/7", str(held))
+    _run_git(repo, "branch", f"task/7-merged-{old[:8]}")  # the first name is taken
+    if worktree_exists:
+        _run_git(repo, "worktree", "add", "-q", "--detach", str(wt))
+    tip = push("new.txt")
+
+    res = _setup()
+
+    assert res.status is ResultStatus.SUCCESS, res.error
+    assert _head(wt) == tip and _branch(wt) == "task/7"
+    aside = [n for n in res.execution_notices if n.get("action") == "moved_aside"]
+    assert aside[0]["renamed_to"] == f"task/7-merged-{old[:8]}-2"
+    assert _head(held) == old and _branch(held) == aside[0]["renamed_to"]
+
+
+def test_dirty_worktree_on_a_merged_branch_is_left_behind(remote) -> None:
+    repo, push = remote
+    old, wt = _head(repo), repo / ".worktrees" / "7"
+    _run_git(repo, "worktree", "add", "-q", "-b", "task/7", str(wt))
+    (wt / "seed.txt").write_text("half an edit\n")
+    tip = push("new.txt")
+
+    res = _setup()
+
+    assert _head(wt) == old and (wt / "seed.txt").read_text() == "half an edit\n"
+    assert res.structured_output["base_sha"] == old
+    assert f"off {old[:12]} (base: origin/main at {tip[:12]})" in (
+        res.structured_output["baseline"]
+    )
+    notice = _leftover(res)
+    assert notice["action"] == "left_behind" and "uncommitted" in notice["reason"]
+
+
+def test_unmerged_branch_checked_out_elsewhere_fails_and_keeps_its_commits(
+    remote, tmp_path
+) -> None:
+    repo, push = remote
+    held = tmp_path / "held"
+    _run_git(repo, "worktree", "add", "-q", "-b", "task/7", str(held))
+    _commit(held, "own.txt", "", "unmerged work")
+    own = _head(held)
+    push("new.txt")
+
+    res = _setup()
+
+    assert res.status is ResultStatus.FAILURE
+    assert "task/7" in res.error and str(held.resolve()) in res.error
+    assert _run_git(repo, "rev-parse", "task/7") == own and _branch(held) == "task/7"
+
+
+def test_unmerged_leftover_branch_is_reused_and_measured_against_the_remote(remote) -> None:
+    repo, push = remote
+    fork = push("new.txt")  # the branch was cut from here; the local main never was
+    _run_git(repo, "fetch", "-q")
+    wt = repo / ".worktrees" / "7"
+    _run_git(repo, "worktree", "add", "-q", "--no-track", "-b", "task/7", str(wt), "origin/main")
+    _commit(wt, "own.txt", "", "own work")
+    own = _head(wt)
+    _run_git(repo, "worktree", "remove", "--force", str(wt))
+    push("later.txt")
+
+    res = _setup()
+
+    assert _head(wt) == own and res.structured_output["base_sha"] == fork
+    assert _notices(res) == ["setup_reused_branch"]
+    assert _reuse_notice(res)["commits"] == [f"{own} own work"]
+
+
+def test_commits_in_a_worktree_without_a_branch_are_kept(remote) -> None:
+    repo, push = remote
+    wt = repo / ".worktrees" / "7"
+    _run_git(repo, "worktree", "add", "-q", "--detach", str(wt))
+    _commit(wt, "own.txt", "", "own work")
+    own = _head(wt)
+    push("new.txt")
+    res = _setup()
+    assert _head(wt) == own and _branch(wt) == "task/7"
+    assert _notices(res) == ["setup_reused_branch"]

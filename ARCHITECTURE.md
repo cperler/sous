@@ -303,7 +303,14 @@ so its cost and failures are visible without restoring the old opaque quality lo
   `Task.pipeline`, never the constant. Lane presets `full | lite | micro` (`LANE_STAGES`)
   resolve to a concrete pipeline at `add_task`; e.g. `micro` drops scope and test.
 - **Deterministic stage executors** run on the `engine×none` lane — no model, $0. Intake
-  (`deterministic_setup.py`) creates the worktree/branch, reports any uncommitted work a
+  (`deterministic_setup.py`) creates the worktree/branch from the remote's base branch, which
+  it fetches first (#592, `base_sync.fetch_base`: the adapter's `base_branch`, else
+  `origin/HEAD`, else `origin/main` or `origin/master`). The checkout's own `HEAD` is used only
+  when there is no remote base; a failed fetch (`setup_base_not_fetched`) and local commits the
+  remote lacks (`setup_local_commits_excluded`) are reported. A leftover `task/<N>` the base
+  already contains is moved up to it, renamed aside when another checkout holds it, or left
+  alone when its worktree is dirty, with a `setup_leftover_branch` notice each time; unmerged
+  commits are never discarded. Intake reports any uncommitted work a
   REUSED worktree inherited from a previous, dead run (#385 — report-only: never reset,
   never adopted), and captures the test baseline — once per run for every task that starts
   from the same clean tree, keyed on (HEAD tree after #216 dep composition, `test_unit_cmd`

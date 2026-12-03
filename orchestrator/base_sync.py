@@ -8,6 +8,9 @@ task worktree. It reports what happened and never raises. The engine decides wha
 outcome means for the task (re-run TEST, re-open IMPLEMENT, or dispatch DELIVER) and
 emits the event.
 
+INTAKE reads the same base through :func:`fetch_base` (#592), so a task branch starts from
+the ref it will later be synced with, not from whatever the checkout has at ``HEAD``.
+
 Merge, not rebase: a rebase rewrites commits that DELIVER may already have pushed (a
 review fix cycle's PR), while a merge only adds one commit on top.
 """
@@ -15,6 +18,7 @@ review fix cycle's PR), while a merge only adds one commit on top.
 from __future__ import annotations
 
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +33,9 @@ SKIPPED = "skipped"
 # with the count, so a long list never bloats the task doc or the IMPLEMENT prompt.
 _CONFLICT_PATHS_CAP = 50
 _STDERR_TAIL = 300
+
+# Task worktrees share one repository, so two fetches at once fight over the same ref locks.
+_FETCH_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -94,6 +101,61 @@ def _resolve_base_ref(cwd: str, project_base: str | None) -> str | None:
     return None
 
 
+def project_base_branch(project: object) -> str | None:
+    """The project's declared base branch (an optional ``base_branch`` attribute or
+    zero-argument method), or None to read ``origin/HEAD``. Not part of the versioned
+    contract: an adapter without it, or one whose hook raises, gets None."""
+    value = getattr(project, "base_branch", None)
+    try:
+        value = value() if callable(value) else value
+    except Exception:  # noqa: BLE001 - an optional hook must never break a dispatch
+        return None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _has_origin(cwd: str) -> bool:
+    remote = _git(cwd, "remote", "get-url", "origin")
+    return remote is not None and remote.returncode == 0
+
+
+def _fetch_origin(cwd: str) -> str:
+    """Fetch ``origin``; return ``""`` or why it failed. One retry, because another process
+    fetching the same repository makes git fail with ``cannot lock ref``. A fetch that timed
+    out is not retried."""
+    with _FETCH_LOCK:
+        fetch = _git(cwd, "fetch", "--prune", "origin")
+        if fetch is not None and fetch.returncode != 0:
+            fetch = _git(cwd, "fetch", "--prune", "origin")
+    if fetch is None or fetch.returncode != 0:
+        return f"git fetch failed: {_tail(fetch)}"
+    return ""
+
+
+@dataclass(frozen=True)
+class FetchedBase:
+    """The remote base a new task starts from (#592).
+
+    ``ref`` and ``sha`` are None when there is no remote base to use. ``problem`` says what
+    went wrong; with a ``ref`` set it means the ref is the last one fetched and may be old.
+    A repository without an ``origin`` remote has neither, which is not a problem."""
+
+    ref: str | None = None
+    sha: str | None = None
+    problem: str = ""
+
+
+def fetch_base(cwd: str, project_base: str | None = None) -> FetchedBase:
+    """Fetch ``origin`` and resolve its base branch to a commit. Never raises."""
+    if not _has_origin(cwd):
+        return FetchedBase()
+    problem = _fetch_origin(cwd)
+    ref = _resolve_base_ref(cwd, project_base)
+    sha = _rev(cwd, ref) if ref else None
+    if sha is None:
+        return FetchedBase(problem=problem or "no base ref found on origin")
+    return FetchedBase(ref, sha, problem)
+
+
 def _is_ancestor(cwd: str, older: str, newer: str) -> bool | None:
     proc = _git(cwd, "merge-base", "--is-ancestor", older, newer)
     if proc is None or proc.returncode not in (0, 1):
@@ -117,12 +179,11 @@ def sync_base(
     ``reason``. A conflicting merge is aborted, so the tree is left as it was."""
     if not worktree or not Path(worktree).is_dir():
         return BaseSyncOutcome(SKIPPED, reason="task worktree missing")
-    remote = _git(worktree, "remote", "get-url", "origin")
-    if remote is None or remote.returncode != 0:
+    if not _has_origin(worktree):
         return BaseSyncOutcome(SKIPPED, reason="no origin remote")
-    fetch = _git(worktree, "fetch", "--prune", "origin")
-    if fetch is None or fetch.returncode != 0:
-        return BaseSyncOutcome(SKIPPED, reason=f"git fetch failed: {_tail(fetch)}")
+    fetch_problem = _fetch_origin(worktree)
+    if fetch_problem:
+        return BaseSyncOutcome(SKIPPED, reason=fetch_problem)
     base_ref = _resolve_base_ref(worktree, project_base)
     if base_ref is None:
         return BaseSyncOutcome(SKIPPED, reason="no base ref found on origin")
