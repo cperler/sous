@@ -2,8 +2,8 @@
 
 Tasks live in a JSON file: {"<id>": {"title", "body", "comments": [...],
 "depends_on": [...], "labels": [...]}}. Comments may be strings or GitHub-shaped objects
-with ``body``, ``author``, and created/updated timestamps; ``resolve`` appends the same
-bounded discussion section as the GitHub source.
+with ``body``, ``author``, and created/updated timestamps; ``resolve`` and
+``list_tasks`` append the same bounded discussion section as the GitHub source.
 ``labels`` is not decoration — engine policies read it (e.g. the #71 meta-authoring
 delivery gate), so a task file that omits it silently opts out of those policies.
 ``mark_complete`` appends to a sibling ``completed.log``; the optional evidence-out
@@ -25,6 +25,13 @@ from orchestrator.ports.project import TaskSpec
 from orchestrator.status_store import file_lock
 
 
+def _body_with_discussion(task: dict) -> str:
+    comments = task.get("comments")
+    return append_discussion(
+        task.get("body", ""), comments if isinstance(comments, list) else []
+    )
+
+
 class LocalFileTaskSource:
     def __init__(self, tasks_path: str | Path) -> None:
         self.tasks_path = Path(tasks_path)
@@ -43,12 +50,10 @@ class LocalFileTaskSource:
         if task_id not in data:
             raise OrchestratorError(f"unknown task {task_id!r} in {self.tasks_path}")
         t = data[task_id]
-        raw_comments = t.get("comments", []) or []
-        comments = raw_comments if isinstance(raw_comments, list) else []
         return TaskSpec(
             task_id=task_id,
             title=t.get("title", ""),
-            body=append_discussion(t.get("body", ""), comments),
+            body=_body_with_discussion(t),
             depends_on=list(t.get("depends_on", [])),
             labels=list(t.get("labels", [])),
             provider_tag=t.get("provider_tag"),
@@ -75,7 +80,7 @@ class LocalFileTaskSource:
                 TaskSpec(
                     task_id=task_id,
                     title=raw.get("title", ""),
-                    body=raw.get("body", ""),
+                    body=_body_with_discussion(raw),
                     depends_on=list(raw.get("depends_on", [])),
                     labels=labels,
                     provider_tag=raw.get("provider_tag"),
