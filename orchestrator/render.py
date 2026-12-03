@@ -987,6 +987,7 @@ def render_completion_note(
     cost_total: dict | None = None,
     *,
     carried_improvements: list[dict] | None = None,
+    unmet_pr_ask: str | None = None,
 ) -> str:
     """Render a run's completion evidence as Markdown — the note the engine publishes
     back to the task source (PR/issue comment) so the pipeline's reasoning outlives the
@@ -1000,7 +1001,9 @@ def render_completion_note(
     task's ledger cost roll-up (#524) for the Total line under the stage table; see
     ``_total_cost_line``. ``carried_improvements`` is ``[{"title", "ref"}]`` for each
     improvement idea an earlier review pass marked ``file`` before a fix cycle replaced
-    that review (#546), rendered in the self-improvement section.
+    that review (#546), rendered in the self-improvement section. ``unmet_pr_ask`` is the line
+    of the task text that asks the PR to state something when the implementer wrote no PR notes
+    (#661); it is put at the top because it has to be checked before the merge.
 
     This note is the single source for the review verdict, per-stage model/effort/tokens/
     cost, and findings: the ``task_completed`` alert embeds it verbatim rather than
@@ -1032,6 +1035,10 @@ def render_completion_note(
         f"- **Task:** {task.title or '(no title)'}",
         f"- **PR:** {task.pr_url or '(none)'}",
         f"- **Review:** {verdict}",
+        *([
+            "- **⚠️ Check the PR description before merging:** the task asks the PR to state "
+            f"something, and the implementer wrote no PR notes. The task says: “{unmet_pr_ask}”"
+        ] if unmet_pr_ask else []),
         "",
         "| # | Stage | Status | Model | Effort | In | Out | Cost |",
         "|---:|---|---|---|---|---:|---:|---:|",

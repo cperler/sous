@@ -260,6 +260,8 @@ _MAX_STR = 2000  # a single string value
 _MAX_ITEM_STR = 500  # a string element inside a list value (the default per-item cap)
 _MAX_LIST = 40  # elements kept from a list value
 _MAX_CONTEXT_BYTES = 16_384  # whole-context ceiling
+# #661: Task.pr_notes. Well under GitHub's 65,536-character PR body, which the issue text shares.
+_MAX_PR_NOTES = 8000
 _MAX_DROPPED_VALUE = 200  # a dropped pr_* value / its reason, in a drop notice (#201)
 # #591: Task.baseline_lint entries kept. Generous because a repo can carry hundreds of old lint
 # errors, and bounded because the task doc is rewritten on every update. An entry past the cap
@@ -453,6 +455,8 @@ def _absorb_outputs(
                         "value": _bound_dropped_value(out[field]),
                         "reason": _short_validation_reason(exc),
                     })
+    if result.stage is Stage.IMPLEMENT:
+        _absorb_pr_notes(task, out, dropped, truncations)
     # Generalized fold: every whitelisted key present in the result, bounded.
     engine_lane = result.lane_used.execution_mode is ExecutionMode.ENGINE
     for key in CONTEXT_KEYS.get(result.stage, ()):
@@ -505,6 +509,35 @@ def _absorb_outputs(
         file_claims=file_claims, relaxed_claims=relaxed_claims, budgets=budgets,
         baseline_refreshes=[],
     )
+
+
+def _absorb_pr_notes(
+    task: Task,
+    out: dict,
+    dropped: list[dict[str, str]],
+    truncations: list[dict[str, object]],
+) -> None:
+    """Fold IMPLEMENT's ``pr_notes`` onto the task (#661), adding to the caller's notices.
+
+    A non-blank value replaces what an earlier pass recorded. Null, blank or absent keeps it: a
+    fix cycle that only changes code has nothing new to say, and codex must send null for a field
+    it does not use. An attempt that reported itself blocked made no change to describe."""
+    notes = out.get("pr_notes")
+    blocked = out.get("blocked_reason")
+    if notes is None or (isinstance(blocked, str) and blocked.strip()):
+        return
+    if not isinstance(notes, str):
+        dropped.append({"field": "pr_notes", "value": _bound_dropped_value(notes),
+                        "reason": "not a string"})
+        return
+    notes = notes.strip()
+    if not notes:
+        return
+    if len(notes) > _MAX_PR_NOTES:
+        truncations.append({"field": "pr_notes", "part": "value", "kept_chars": _MAX_PR_NOTES,
+                            "dropped_chars": len(notes) - _MAX_PR_NOTES})
+        notes = notes[:_MAX_PR_NOTES] + " … [truncated]"
+    task.pr_notes = notes
 
 
 def _tail_notice(field: str, total: int, kept: int) -> list[dict[str, object]]:

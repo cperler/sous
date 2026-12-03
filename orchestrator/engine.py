@@ -146,6 +146,7 @@ from .port_registry import (
 )
 from .ports.execution import Registry, default_registry
 from .ports.project import ProjectConfig, TaskSource
+from .pr_notes import find_pr_ask, resolve_ask_pattern
 from .project_loader import normalize_project_ref
 from .render import (
     format_review_issue,
@@ -2499,6 +2500,7 @@ class Engine:
             open_mutants=task.open_mutants if stage is Stage.REVIEW else None,
             # #624: a REVIEW after a timed-out one continues from what that attempt ran.
             review_progress=task.review_progress if stage is Stage.REVIEW else None,
+            pr_notes=task.pr_notes,  # #661: rendered for IMPLEMENT and DELIVER only
         )
         role = task.agent_role if stage is Stage.IMPLEMENT and task.agent_role else spec.agent_role
         agent = self.project.agent_for(stage, role)
@@ -3861,6 +3863,11 @@ class Engine:
                 run_id, task, effective, task.issue_number
             )
             events.append(keep_open_event)
+        # #661: the task text asks the PR to state something and IMPLEMENT wrote nothing for it.
+        # Reported, not failed: the pattern is a guess about prose, and re-running DELIVER could
+        # not supply the text.
+        if effective.stage is Stage.DELIVER and effective.status is ResultStatus.SUCCESS:
+            events.extend(self._pr_notes_events(run_id, task, effective))
         # #682: an IMPLEMENT that says it committed nothing ends the task here when git
         # agrees, instead of failing at DELIVER's empty-PR refusal. Read before the task lock,
         # since it shells git. #707: one that says it is BLOCKED is never a no-change claim,
@@ -5217,6 +5224,33 @@ class Engine:
             return [int(number) for number in hook(pr_url)], None
         except Exception as exc:  # noqa: BLE001 - a failed read is reported, never fatal
             return None, f"{type(exc).__name__}: {exc}"[:300]
+
+    def _unmet_pr_ask(self, task: Task) -> tuple[str | None, str | None]:
+        """(the line of the task text that asks the PR to state something IMPLEMENT wrote no
+        notes for, or None; why the project's ``pr_notes_pattern`` was rejected, or None) (#661)."""
+        pattern, rejected = resolve_ask_pattern(getattr(self.project, "pr_notes_pattern", None))
+        if task.pr_notes:
+            return None, rejected
+        return find_pr_ask(f"{task.title}\n{task.body}", pattern), rejected
+
+    def _pr_notes_events(self, run_id: str, task: Task, result: StageResult) -> list[dict]:
+        """The audit events for a delivered PR's notes (#661): warning-grade
+        ``pr_notes_missing`` for an unmet ask, and ``pr_notes_pattern_rejected`` for a project
+        pattern the check had to replace with the default."""
+        ask, rejected = self._unmet_pr_ask(task)
+        base = {"ts": _now(), "level": "warning", "run_id": run_id, "task_id": task.task_id,
+                "stage": result.stage.value, "attempt": result.attempt}
+        events: list[dict] = []
+        if rejected is not None:
+            events.append({**base, "type": "pr_notes_pattern_rejected", "reason": rejected})
+        if ask is not None:
+            events.append({
+                **base, "type": "pr_notes_missing", "ask": ask,
+                "pr_url": (result.structured_output or {}).get("pr_url"),
+                "reason": "the task text asks the PR to state something, but IMPLEMENT returned "
+                          "no pr_notes",
+            })
+        return events
 
     def _scope_not_feasible(self, result: StageResult) -> str | None:
         """Feasibility gate over a completed SCOPE stage (issue #45); returns the
@@ -9226,6 +9260,9 @@ class Engine:
         # #667: the branch the deterministic DELIVER runner opens, or retargets, the PR against.
         if stage is Stage.DELIVER and (pr_base := self._expected_pr_base(task)):
             ctx["pr_base"] = pr_base
+        # #661: the text the deterministic DELIVER runner puts in the PR description.
+        if stage is Stage.DELIVER and task.pr_notes:
+            ctx["pr_notes"] = task.pr_notes
         # #216: at INTAKE, compose the tree of every COMPLETED DAG dependency into the
         # dependent's worktree. The edge only ORDERS execution; without this the dependent
         # is branched off the run base and its per-PR gate never sees a sibling's shared
@@ -9447,6 +9484,7 @@ class Engine:
             note_md = render_completion_note(
                 task, followups, improvement_ref, optimize_refs, cost_total,
                 carried_improvements=carried_improvements,
+                unmet_pr_ask=self._unmet_pr_ask(task)[0] if task.pr_url else None,
             )
             self._publish_completion_note(run_id, task, ts, note_md, followups)
         except Exception as exc:  # noqa: BLE001 - evidence-out must never crash finalize

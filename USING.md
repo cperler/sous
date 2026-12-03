@@ -390,6 +390,15 @@ A commit message containing a closing keyword (`Fixes #N`) is not covered: GitHu
 merge, and the runner only repairs the PR description. If a keep-open issue closes anyway, look
 there first.
 
+### When the PR must state something
+
+Write it in the issue as "say in the PR ...". The implementer returns that text as `pr_notes` and
+DELIVER puts it in the PR description under `## Notes`. A review fix cycle can change it, and the
+open PR is updated. If the issue has the words "in the PR" and the implementer wrote no notes, the
+completion note warns you to check the PR description before merging, and the run log
+has `pr_notes_missing`. Set `pr_notes_pattern` on the project adapter to a regex to change the
+words, or to `""` to turn the check off (#661).
+
 ### Two rules learned the hard way
 
 **Don't add an edge just because two things *could* run in sequence.** An unnecessary edge
