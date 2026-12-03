@@ -435,7 +435,7 @@ def test_synthesized_rejection_records_identically_to_a_hand_written_review(
     assert out_a["task_state"] == out_b["task_state"] == "retrying"
     assert out_a["next_stage"] == out_b["next_stage"] == "implement"
     task_a, task_b = eng_a.store.load_task("r1", "t1"), eng_b.store.load_task("r1", "t1")
-    assert task_a.learnings == task_b.learnings
+    assert task_a.learning_texts == task_b.learning_texts
     assert task_a.last_review_rejection == task_b.last_review_rejection
     assert task_a.last_review_rejection == [issue_fingerprint(CRITICAL)]
     assert task_a.review_cycles == task_b.review_cycles == 1
@@ -580,7 +580,7 @@ def test_synthesized_vacuous_tests_rejects_through_the_engine(tmp_path, project)
                     "find:tests": {"findings": [], "tests_meaningful": False}})
     out = eng.record("r1", make_result(_advance_to_review(eng), sub_results=panel))
     assert out["outcome"] == "review_rejected_fix_cycle"
-    assert "independent test-validate" in eng.store.load_task("r1", "t1").learnings[-1]
+    assert "independent test-validate" in eng.store.load_task("r1", "t1").learning_texts[-1]
 
 
 def test_policy_findings_still_override_a_synthesized_approval(tmp_path, project) -> None:

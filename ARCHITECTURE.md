@@ -551,6 +551,16 @@ never satisfy.
   execution adapter and wins when later than the fixed cooldown. It does not consume
   `rate_limit_waits`: that bounded budget counts only blind fixed-cooldown guesses. Checkpoint
   tags let a retry hard-reset the worktree to the last good state.
+  Each `Task.learnings` entry records its origin (kind, stage, attempt, review cycle), and a
+  prompt's "Prior attempts" block leaves out what is settled (#666): a `failed_attempt` once its
+  own stage succeeds, a `base_conflict` once IMPLEMENT does, a `review_rejection` or
+  `review_fixup` once the next REVIEW returns. Until then review findings go only to IMPLEMENT
+  and REVIEW, reading `applied in <sha>` after IMPLEMENT commits, and the folded `issues` context
+  key follows the same rule. `state_machine.resolve_learnings` / `render_learnings` /
+  `prompt_context` own the rules, and `stage_dispatched.learnings_withheld` counts what a prompt
+  omitted. Nothing is deleted: the KB harvest and the retrospective read `Task.learning_texts`.
+  Code that appends a learning must give it a kind, or it renders as a pre-#666 string does, in
+  every stage for the rest of the task.
 - **Capacity + cost bands.** `orchestrator/capacity.py` turns the current 5h utilization
   (`--util`, sensed by `usage_probe.py`) into the binding `dispatch_limit` (how many tasks may
   run) and a `dispatch_band` (which model a fresh dispatch runs on) — the execution adapter's

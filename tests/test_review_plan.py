@@ -329,7 +329,7 @@ def test_flag_off_dispatches_a_byte_identical_plan_less_review(tmp_path, project
     task = eng.store.load_task("r1", "t1")
     assert w.prompt == render_prompt(
         Stage.REVIEW, task_id="t1", title=task.title, body=task.body,
-        learnings="\n".join(task.learnings), context=task.context,
+        learnings="\n".join(task.learning_texts), context=task.context,
         project_commands=eng._project_commands(),
         # #302: this engine's default lane is interactive×claude, which cannot enforce
         # REVIEW's tool posture, so its prompt carries the in-band posture directive. Still

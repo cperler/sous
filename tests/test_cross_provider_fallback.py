@@ -139,7 +139,7 @@ def test_provider_unavailable_falls_through_to_claude(tmp_path, project) -> None
     assert task.rate_limit_waits == 0
     assert task.pending_fallback_model is None
     # a fallthrough learning tells the claude attempt the codex context is gone
-    assert any("codex provider was UNAVAILABLE" in ln for ln in task.learnings)
+    assert any("codex provider was UNAVAILABLE" in ln for ln in task.learning_texts)
 
     ev = _fallthrough_events(eng)
     assert len(ev) == 1

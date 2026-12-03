@@ -325,7 +325,7 @@ def test_a_conflicting_trunk_reopens_implement_with_the_paths(tmp_path, project,
     assert task.base_sync_cycles == 1 and task.base_sync_conflicts == 1
     assert task.session_ref is None
     assert task.stages[Stage.TEST].status is StageStatus.PENDING
-    assert "a.txt" in task.learnings[-1] and "git merge origin/main" in task.learnings[-1]
+    assert "a.txt" in task.learning_texts[-1] and "git merge origin/main" in task.learning_texts[-1]
     assert "a.txt" in w.prompt
     assert _git(work, "status", "--porcelain") == ""
 

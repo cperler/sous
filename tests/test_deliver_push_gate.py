@@ -88,7 +88,7 @@ def test_an_unpushed_checkpoint_fails_deliver_and_retries_with_the_mismatch(
     assert (event["expected_sha"], event["remote_sha"], event["branch"]) == (
         local, pushed, BRANCH)
     task = eng.store.load_task("r1", "t1")
-    assert any(local in entry and "ls-remote" in entry for entry in task.learnings)
+    assert any(local in entry and "ls-remote" in entry for entry in task.learning_texts)
     retry = eng.next_work("r1", "t1")
     assert (retry.stage, retry.attempt) == (Stage.DELIVER, work.attempt + 1)
     # Verify, never perform: the engine did not push on DELIVER's behalf.
