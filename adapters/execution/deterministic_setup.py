@@ -5,7 +5,10 @@ agentic work then answers in prose, failing schema validation. So the mechanical
 are scripts, not model calls. This runner serves the whole
 ``(ExecutionMode.ENGINE, Provider.NONE)`` cell and dispatches by stage:
 
-  - INTAKE  → this module: create/reuse an isolated worktree+branch, report any uncommitted
+  - INTAKE  → this module: create/reuse an isolated worktree+branch, starting from the
+    remote's base branch, fetched first (#592). The checkout's own ``HEAD`` is used only when
+    there is no remote base to read. A leftover task branch that is already merged is moved
+    up to that base, or renamed aside when it is checked out elsewhere. Report any uncommitted
     work a REUSED worktree inherited from a previous, dead run (#385 — report-only),
     best-effort install, tag the baseline, actually run the unit tests to capture the
     baseline — shared across the run's tasks that start from the same tree (#553,
@@ -44,6 +47,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from orchestrator.base_sync import fetch_base, project_base_branch
 from orchestrator.policy_gate import fingerprints
 from orchestrator.port_registry import (
     port_env_for,
@@ -204,6 +208,15 @@ class _CarriedWork:
                 "detail": f"{detail} ({problem})" if problem else detail}
 
 
+@dataclass(frozen=True)
+class _StartPoint:
+    """The commit a task starts from (#592), pinned once per dispatch so that trunk or the
+    checkout moving during setup cannot change it. ``label`` is how events name it."""
+
+    label: str
+    sha: str
+
+
 @dataclass
 class _BaseMeasurement:
     """What setup recorded about the code a task starts from."""
@@ -259,10 +272,11 @@ class DeterministicSetupRunner:
         self,
         project: ProjectConfig,
         *,
-        base_ref: str = "HEAD",
+        base_ref: str | None = None,
         baseline_cache_dir: str | Path | None = None,
     ) -> None:
         self._project = project  # ProjectConfig (install_cmd; optional setup_task override)
+        # None => the remote's base branch, fetched at each intake (#592).
         self._base_ref = base_ref
         # #553: the run dir whose ``baseline-cache/`` lets same-tree tasks share one baseline
         # run. None => every intake captures its own (the pre-#553 behavior).
@@ -390,17 +404,35 @@ class DeterministicSetupRunner:
         top = _git(base, "rev-parse", "--show-toplevel")
         if top.returncode != 0:
             raise _SetupError("not inside a git repository")
-        repo_root = Path(top.stdout.strip())
+        # #592: what setup found goes into one list as it goes, so a FAILED intake reports it
+        # too. That is when a stale base or a leftover branch matters most.
+        found: list[dict[str, object]] = []
+        try:
+            return self._provision(Path(top.stdout.strip()), work, ports, found)
+        except Exception as exc:
+            raise _SetupError(
+                str(exc), notices=(*found, *getattr(exc, "notices", ()))
+            ) from exc
 
+    def _provision(
+        self,
+        repo_root: Path,
+        work: WorkItem,
+        ports: tuple[int, int] | None,
+        found: list[dict[str, object]],
+    ) -> tuple[dict, dict | None, tuple[dict[str, object], ...]]:
+        """The built-in git setup. Appends to ``found`` what it learns before the install."""
+        start = self._resolve_start(repo_root, found)
         safe = _ref_safe(work.task_id.lstrip("#"))
         branch = f"task/{safe}"
         worktree = repo_root / ".worktrees" / safe
-        created = self._ensure_worktree(repo_root, worktree, branch)
+        created = self._ensure_worktree(repo_root, worktree, branch, start, found)
 
         # #385: read the worktree's uncommitted state FIRST — before the dep merges below
         # and before install — so neither this run's own writes nor install artifacts are
         # mistaken for work an inherited (dead-run) worktree was already carrying.
         inherited, inherited_notices = _inherited_changes(worktree)
+        found.extend(inherited_notices)
 
         # #216: compose each COMPLETED DAG dependency's branch into this worktree BEFORE
         # install/baseline, so a dependent's per-PR gate runs against the sibling's shared
@@ -410,7 +442,7 @@ class DeterministicSetupRunner:
         composed_deps = self._compose_dep_branches(worktree, work)
 
         # #643: does this branch already hold the task's own commits from an earlier attempt?
-        carried = self._carried_work(repo_root, worktree, branch, composed_deps)
+        carried = self._carried_work(worktree, branch, composed_deps, start)
 
         # Best-effort dependency install (never fatal — a later stage's `uv run`/`npm`
         # re-syncs; a broken install shouldn't block worktree readiness). #63: skip it
@@ -424,7 +456,7 @@ class DeterministicSetupRunner:
             )
         except _SetupError as exc:  # these warnings are most wanted on a FAILED intake
             reused = (carried.notice(carried.fork_point),) if carried else ()
-            exc.notices = inherited_notices + reused + exc.notices
+            exc.notices = reused + exc.notices
             raise
 
         checkpoint = _tag_head(str(worktree), work.checkpoint_tag) if work.checkpoint_tag else None
@@ -460,7 +492,11 @@ class DeterministicSetupRunner:
                 else f"reused branch carrying {len(carried.commits)} earlier commit(s)"
             )
         baseline = measured.baseline
-        notices = inherited_notices + reused_notices + origin_notices + measured.notices
+        notices = (*found, *reused_notices, *origin_notices, *measured.notices)
+        start_note = (
+            f" ({start.label})" if measured.base_sha == start.sha
+            else f" (base: {start.label} at {start.sha[:12]})"
+        )
         dep_note = (
             f"; composed deps: {', '.join(composed_deps)}" if composed_deps else ""
         )
@@ -481,7 +517,7 @@ class DeterministicSetupRunner:
             # #216: the dep branches actually merged into this worktree (audit trail).
             "composed_deps": composed_deps,
             "baseline": (
-                f"{origin_note} off {measured.base_sha[:12] or '?'}{dep_note}; "
+                f"{origin_note} off {measured.base_sha[:12] or '?'}{start_note}{dep_note}; "
                 f"install: {install_note}; "
                 f"tests: {baseline['note']}"
             ),
@@ -493,23 +529,64 @@ class DeterministicSetupRunner:
         }
         return out, checkpoint, notices
 
+    def _resolve_start(
+        self, repo_root: Path, found: list[dict[str, object]]
+    ) -> _StartPoint:
+        """Pick the commit a new task branch starts from (#592).
+
+        The remote's base branch, fetched first: a checkout whose local trunk is behind would
+        otherwise start every task on old code. Without a remote base it is the checkout's
+        ``HEAD``. Appends a notice when the fetch failed, and when the checkout has commits
+        the remote base lacks, because the task will not contain them."""
+        ref = self._base_ref
+        if ref is None:
+            base = fetch_base(str(repo_root), project_base_branch(self._project))
+            if base.problem:
+                found.append({
+                    "notice": "setup_base_not_fetched",
+                    "base_ref": base.ref or "HEAD",
+                    "base_sha": base.sha or "",
+                    "reason": base.problem,
+                    "detail": f"the task starts from {base.ref or 'the checkout HEAD'}, which "
+                              f"may be out of date: {base.problem}",
+                })
+            if base.ref and base.sha:
+                self._report_local_commits(repo_root, base.ref, base.sha, found)
+                return _StartPoint(base.ref, base.sha)
+            ref = "HEAD"
+        sha, why = _git_read(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+        if sha is None:
+            raise _SetupError(f"could not resolve the base {ref}: {why}")
+        return _StartPoint("local HEAD" if ref == "HEAD" else ref, sha)
+
+    @staticmethod
+    def _report_local_commits(
+        repo_root: Path, ref: str, sha: str, found: list[dict[str, object]]
+    ) -> None:
+        """Say how many of the checkout's commits are not in the remote base."""
+        ahead, _ = _git_read(repo_root, "rev-list", "--count", "HEAD", "--not", sha)
+        if ahead is not None and ahead != "0":
+            found.append({
+                "notice": "setup_local_commits_excluded",
+                "base_ref": ref,
+                "base_sha": sha,
+                "count": int(ahead),
+                "detail": f"the checkout's HEAD has {ahead} commit(s) that {ref} does not; the "
+                          "task starts without them",
+            })
+
     def _carried_work(
-        self, repo_root: Path, worktree: Path, branch: str, composed_deps: list[str]
+        self, worktree: Path, branch: str, composed_deps: list[str], start: _StartPoint
     ) -> _CarriedWork | None:
         """The commits ``branch`` already holds beyond trunk and its dependencies (#643), or
         None for a branch that holds none (fresh, or a retry that never committed).
 
         Decided by commits, not by whether the worktree was just created: attaching a new
         worktree to an existing branch is a reuse too. Merge commits are ignored, because a
-        dependency merge is setup's own. Trunk is resolved in ``repo_root``, since the default
-        ``HEAD`` means the task branch inside the worktree, and only now that the worktree
-        exists, so trunk advancing during setup cannot make a fresh branch look reused."""
+        dependency merge is setup's own. Trunk is the pinned commit a fresh branch is created
+        from, so a fresh branch never looks reused (#592)."""
         head, _ = _git_read(worktree, "rev-parse", "HEAD")
-        trunk, why = _git_read(
-            repo_root, "rev-parse", "--verify", f"{self._base_ref}^{{commit}}"
-        )
-        if trunk is None:
-            return _CarriedWork(branch, head or "", "", None, why)
+        trunk = start.sha
         log, why = _git_read(
             worktree, "log", "--no-merges", "--format=%H %s", "HEAD",
             "--not", trunk, *composed_deps, "--",
@@ -936,33 +1013,144 @@ class DeterministicSetupRunner:
         except Exception:  # noqa: BLE001 - classification must never fail setup
             return []
 
-    def _ensure_worktree(self, repo_root: Path, worktree: Path, branch: str) -> bool:
-        """Create the worktree+branch, or reuse an existing one (retry idempotency).
-        Ports the reference ``run_setup_stage`` create/reuse + stale-branch retry."""
-        if worktree.exists():
-            co = _git(str(worktree), "checkout", branch)
-            if co.returncode != 0:
-                co = _git(str(worktree), "checkout", "-b", branch, self._base_ref)
+    def _ensure_worktree(
+        self,
+        repo_root: Path,
+        worktree: Path,
+        branch: str,
+        start: _StartPoint,
+        found: list[dict[str, object]],
+    ) -> bool:
+        """Create the worktree+branch, or reuse an existing one (retry idempotency). Returns
+        whether the worktree was created.
+
+        A branch left over from an earlier run is kept when it holds unmerged commits. One
+        that is already part of the base (merged, or never committed to) has nothing to keep,
+        so it is brought up to the base (#592). No branch is ever deleted here."""
+        # A worktree directory deleted by hand stays registered, and git then refuses to check
+        # its branch out anywhere else.
+        _git(str(repo_root), "worktree", "prune")
+        exists = worktree.exists()
+        tip, _ = _git_read(
+            repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"
+        )
+        merged = tip is not None and self._contains(repo_root, start.sha, tip)
+        if tip is not None:
+            holder = self._checked_out_at(repo_root, worktree, branch)
+            if holder and not merged:
+                raise _SetupError(
+                    f"{branch} has commits that are not in {start.label} and is checked out at "
+                    f"{holder}; remove that worktree or switch it to another branch"
+                )
+            if holder:
+                self._move_aside(repo_root, branch, tip, holder, start, found)
+                tip, merged = None, False
+        if exists:
+            # A new branch starts at the worktree's own HEAD, so commits made there without a
+            # branch are kept; _move_up then takes it to the base when there are none.
+            co = _git(str(worktree), "checkout", *(() if tip is not None else ("-b",)), branch)
             if co.returncode != 0:
                 raise _SetupError(f"could not check out {branch} in existing worktree: "
                                   f"{co.stderr.strip()[:200]}")
+            self._move_up(worktree, branch, start, found)
             return False
         worktree.parent.mkdir(parents=True, exist_ok=True)
-        add = _git(str(repo_root), "worktree", "add", str(worktree), "-b", branch, self._base_ref)
+        if tip is not None and not merged:
+            args = [str(worktree), branch]
+        else:  # -B moves the merged branch to the base
+            args = ["-B" if merged else "-b", branch, str(worktree), start.sha]
+        add = _git(str(repo_root), "worktree", "add", *args)
         if add.returncode != 0:
-            # The branch likely already exists (prior run). Try to REUSE it (attach a
-            # worktree to the existing branch) before anything destructive — never
-            # `branch -D` first, which would discard unmerged commits on that branch.
-            reuse = _git(str(repo_root), "worktree", "add", str(worktree), branch)
-            if reuse.returncode == 0:
-                return True
-            # Last resort: the branch is checked out elsewhere / genuinely stale. Delete
-            # and recreate from base (matches the reference run_setup_stage retry).
-            _git(str(repo_root), "branch", "-D", branch)
-            add = _git(str(repo_root), "worktree", "add", str(worktree), "-b", branch, self._base_ref)
-        if add.returncode != 0:
-            raise _SetupError(f"git worktree add failed: {add.stderr.strip()[:200]}")
+            raise _SetupError(
+                f"git worktree add failed for {branch}: {add.stderr.strip()[:200]}"
+            )
+        if merged and tip is not None and tip != start.sha:
+            found.append(self._leftover_notice("moved_up", branch, tip, start))
         return True
+
+    @staticmethod
+    def _contains(cwd: Path, newer: str, older: str) -> bool:
+        """Whether ``newer`` contains ``older``. Unknown counts as no, which keeps the branch
+        as it is."""
+        return _git_read(cwd, "merge-base", "--is-ancestor", older, newer)[0] is not None
+
+    @staticmethod
+    def _checked_out_at(repo_root: Path, worktree: Path, branch: str) -> str:
+        """The path of another checkout that has ``branch`` checked out, or ``""``."""
+        listing, _ = _git_read(repo_root, "worktree", "list", "--porcelain")
+        path = ""
+        for line in (listing or "").splitlines():
+            if line.startswith("worktree "):
+                path = line.removeprefix("worktree ")
+            elif (line == f"branch refs/heads/{branch}"
+                  and Path(path).resolve() != worktree.resolve()):
+                return path
+        return ""
+
+    @staticmethod
+    def _leftover_notice(
+        action: str, branch: str, tip: str, start: _StartPoint, **extra: str
+    ) -> dict[str, object]:
+        """The engine's event for a leftover task branch that the base already contains."""
+        what = {
+            "moved_up": "was moved up to it",
+            "moved_aside": f"was renamed to {extra.get('renamed_to')} because it is checked "
+                           f"out at {extra.get('checked_out_at')}; a new {branch} starts at "
+                           "the base",
+            "left_behind": "was left where it is, so the task starts on older code: "
+                           f"{extra.get('reason')}",
+        }[action]
+        return {
+            "notice": "setup_leftover_branch", "action": action, "branch": branch,
+            "old_tip": tip, "base_ref": start.label, "base_sha": start.sha, **extra,
+            "detail": f"{branch} already existed at {tip[:12]}, which {start.label} "
+                      f"({start.sha[:12]}) contains; it {what}",
+        }
+
+    def _move_aside(
+        self,
+        repo_root: Path,
+        branch: str,
+        tip: str,
+        holder: str,
+        start: _StartPoint,
+        found: list[dict[str, object]],
+    ) -> None:
+        """Rename a merged branch another checkout is using, so its name is free. That
+        checkout stays on the same commit, under the new name."""
+        stem = f"{branch}-merged-{tip[:8]}"
+        renamed, n = stem, 1
+        while _git_read(
+            repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{renamed}"
+        )[0] is not None:
+            n += 1
+            renamed = f"{stem}-{n}"
+        move = _git(str(repo_root), "branch", "-m", branch, renamed)
+        if move.returncode != 0:
+            raise _SetupError(
+                f"could not rename {branch}, checked out at {holder}: {move.stderr.strip()[:200]}"
+            )
+        found.append(self._leftover_notice(
+            "moved_aside", branch, tip, start, renamed_to=renamed, checked_out_at=holder
+        ))
+
+    def _move_up(
+        self, worktree: Path, branch: str, start: _StartPoint, found: list[dict[str, object]]
+    ) -> None:
+        """Fast-forward a reused worktree whose branch the base already contains. A worktree
+        with uncommitted changes is not touched (#385), and the notice says it is behind."""
+        tip, _ = _git_read(worktree, "rev-parse", "HEAD")
+        if tip is None or tip == start.sha or not self._contains(worktree, start.sha, tip):
+            return
+        status, why = _git_read(worktree, "status", "--porcelain")
+        if status:
+            why = "the worktree has uncommitted changes"
+        elif status is not None:
+            _, why = _git_read(worktree, "merge", "--ff-only", start.sha)
+        if why:
+            found.append(self._leftover_notice("left_behind", branch, tip, start, reason=why))
+        else:
+            found.append(self._leftover_notice("moved_up", branch, tip, start))
 
     def _compose_dep_branches(self, worktree: Path, work: WorkItem) -> list[str]:
         """#216: merge every ``dep_branches`` entry (the engine-resolved branch names of
