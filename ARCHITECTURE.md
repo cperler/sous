@@ -308,6 +308,16 @@ so its cost and failures are visible without restoring the old opaque quality lo
   no PR names the parent's. Closing keywords in commit messages are not covered: GitHub honors them
   at merge, and only the PR description gets repaired.
 
+- **Text the task asks the PR to state (#661).** IMPLEMENT returns it as the optional `pr_notes`,
+  stored on `Task.pr_notes`. A fix cycle is shown the recorded text; a non-blank value replaces it,
+  and null or absent keeps it. DELIVER puts it in the PR description as one marked `## Notes` block
+  (`orchestrator/pr_notes.py`). The engine-lane runner also replaces that block in a PR that is
+  already open, with or without new commits, and fails the stage if it cannot; on a model lane the
+  prompt asks for the same. The keep-open keyword rewrite above covers the notes. When the task's
+  title or body matches the adapter's optional `pr_notes_pattern` (default: the words "in the PR")
+  and there are no notes, DELIVER emits a warning-grade `pr_notes_missing` and the completion note
+  says to check the PR before merging. It never fails the stage.
+
 - **Who writes which docstrings (#382).** IMPLEMENT owns design rationale (why a choice was
   made). DELIVER's `docstring` agent owns API description (contracts, and refreshing docs
   the diff made stale). This needs no prompt text: in 156 post-#381 tasks, IMPLEMENT wrote

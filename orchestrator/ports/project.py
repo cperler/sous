@@ -269,6 +269,13 @@ class ProjectConfig(Protocol):
     # contract): ``keep_open_labels = ("experiment",)`` makes a task sourced from an issue with
     # one of these labels (compared ignoring case) keep that issue open, as if it had been
     # planned with ``keep_issue_open``. A task's own explicit choice still wins.
+    # Optional PR-text pattern (#661; duck-typed via ``getattr``, NOT part of the versioned
+    # contract): ``pr_notes_pattern = r"\bin the (PR|pull request)\b"`` is the regex, matched
+    # ignoring case, that says a task's title or body asks the PR to state something. When it
+    # matches and IMPLEMENT wrote no ``pr_notes``, DELIVER emits ``pr_notes_missing`` and the
+    # completion note says so. Absent means the words "in the PR"; a blank string turns the
+    # check off. A value that is not a valid regex is evented as ``pr_notes_pattern_rejected``
+    # and the default is used.
     # Optional IMPLEMENT default (#615; duck-typed via ``getattr``, NOT part of the versioned
     # contract): ``implement_timeout_s = 2700`` replaces the 30-minute IMPLEMENT limit for this
     # project's tasks. A task budget still applies on top: ``short`` is 15 minutes and ``long``

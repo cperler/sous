@@ -347,6 +347,10 @@ class Task(_StatusModel):
     file_contention_deferred_on: list[str] = Field(default_factory=list)
     pr_number: int | None = None
     pr_url: str | None = None
+    # What IMPLEMENT wrote for the PR description (#661), which DELIVER puts there. A task field
+    # rather than a context key, because the context ceiling can evict a key and a fix cycle
+    # that says nothing new must not lose the text. Additive: older task docs load with None.
+    pr_notes: str | None = None
     # Engine-owned task context plane: well-known fields folded out of each stage's
     # structured_output (bounded + injective per the 2026-07-01 context-plane design
     # note) and threaded into downstream prompts. Derived only from durable StageResults,

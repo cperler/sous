@@ -17,6 +17,10 @@
     "blocked_reason": {
       "type": ["string", "null"],
       "description": "why the task cannot be done as specified, and what a human must decide. A non-blank value parks the task at the human gate (#707), whatever `committed` says. Null or absent when the work was done, or was already done on the base."
+    },
+    "pr_notes": {
+      "type": ["string", "null"],
+      "description": "text the task spec, or a review issue, asks the PR to state (#661), in Markdown without a heading. DELIVER puts it in the PR description under `## Notes`. A non-blank value replaces the notes an earlier pass recorded; null or absent keeps them."
     }
   },
   "additionalProperties": true

@@ -7,7 +7,8 @@ advisory comment that the branch was re-pushed, #68) — a pull request, determi
 $0, mirroring the DELIVER stage
 template in orchestrator/stages.py (PR title/body from the task id/title/issue; ``Closes #N``
 when an issue number is present, or ``Part of #N`` for a task that keeps its issue open
-(#613); never a duplicate PR).
+(#613); never a duplicate PR). The text IMPLEMENT wrote for the PR goes in its description, and
+a reused PR's description is updated to match (#661).
 
 Two things the model DELIVER did are deliberately NOT done here:
   - the docstring refresh — a model judgment; a pipeline that wants it keeps model DELIVER;
@@ -32,6 +33,7 @@ from adapters.github_closing_refs import (
     repo_of_pr_url,
     rewrite_closing_keywords,
 )
+from orchestrator.pr_notes import render_notes_section, upsert_notes_section
 from orchestrator.schemas.enums import ExecutionMode, Provider, ResultStatus
 from orchestrator.schemas.work import StageResult, WorkItem
 
@@ -90,10 +92,45 @@ class DeterministicDeliverRunner:
     def _deliver(self, work: WorkItem) -> tuple[dict, tuple[dict[str, object], ...]]:
         out, notices = self._open_or_reuse_pr(work)
         ctx = work.context or {}
+        if out.get("reused"):
+            self._update_notes(str(work.cwd), str(out["pr_url"]), ctx)
         issue = ctx.get("issue_number")
         if ctx.get("keep_issue_open") and issue is not None:
             self._enforce_keep_open(str(work.cwd), str(out["pr_url"]), _to_int(_issue_ref(issue)))
         return out, notices
+
+    def _update_notes(self, cwd: str, pr_url: str, ctx: dict) -> None:
+        """Put the task's current ``pr_notes`` in the description of a REUSED PR (#661).
+
+        Runs with or without new commits, because a fix cycle may change only the notes. Nothing
+        else puts the text in the PR, so a description that cannot be read or written fails the
+        stage.
+        """
+        notes = str(ctx.get("pr_notes") or "").strip()
+        if not notes:
+            return
+        issue = ctx.get("issue_number")
+        if ctx.get("keep_issue_open") and issue is not None:
+            notes = rewrite_closing_keywords(
+                notes, _to_int(_issue_ref(issue)), repo=repo_of_pr_url(pr_url)
+            )
+        proc = self._run(["gh", "pr", "view", pr_url, "--json", "body"], cwd)
+        try:
+            if proc.returncode != 0:
+                raise ValueError((proc.stderr or "").strip()[:200] or "gh pr view failed")
+            current = str(json.loads(proc.stdout or "")["body"] or "")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _DeliverError(
+                f"could not read the description of {pr_url} to update its notes: {exc}"
+            ) from exc
+        updated = upsert_notes_section(current, notes)
+        if updated == current:
+            return
+        proc = self._run(["gh", "pr", "edit", pr_url, "--body", updated], cwd)
+        if proc.returncode != 0:
+            raise _DeliverError(
+                f"could not update the notes in {pr_url}: {(proc.stderr or '').strip()[:200]}"
+            )
 
     def _enforce_keep_open(self, cwd: str, pr_url: str, issue: int) -> None:
         """Make the delivered PR stop closing ``issue`` on merge, or fail the stage (#613).
@@ -453,8 +490,11 @@ def _pr_body(work: WorkItem, ctx: dict) -> str:
             f"({', '.join(f'`{d}`' for d in deps)}) appear in this diff until those PRs "
             "merge. Changes beyond those commits are this task's own._",
         ]
+    notes = str(ctx.get("pr_notes") or "").strip()
+    if notes:
+        lines += ["", render_notes_section(notes)]
     text = "\n".join(lines)
-    # The body above embeds the issue's own text, which can carry the keyword too.
+    # The body above embeds the issue's own text and the notes, which can carry the keyword too.
     return rewrite_closing_keywords(text, _to_int(_issue_ref(issue))) if keep_open else text
 
 
