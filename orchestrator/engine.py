@@ -59,6 +59,7 @@ from .errors import (
     ContractError,
     NoRunnerError,
     RunExistsError,
+    StaleResultError,
     StatusNotFoundError,
     SupervisorParkDeferred,
 )
@@ -339,6 +340,17 @@ def _hash_preview(value: str | None) -> str | None:
     if value is None:
         return None
     return f"{value[:12]}...(len {len(value)})"
+
+
+# The ``_lease_mismatch`` reasons that mean the result's dispatch is no longer the task's
+# outstanding one, as opposed to a garbled answer to a dispatch that still is (#594).
+_STALE_RESULT_REASONS = frozenset({"no_dispatch_outstanding", "work_item_id_mismatch"})
+
+
+def _lease_error(mismatch: tuple[str, str]) -> ContractError:
+    """The exception ``record`` raises for a ``_lease_mismatch`` rejection."""
+    reason, message = mismatch
+    return (StaleResultError if reason in _STALE_RESULT_REASONS else ContractError)(message)
 
 
 # Cap on the completion-note prose folded into a ``task_completed`` alert payload (#359).
@@ -3387,7 +3399,8 @@ class Engine:
         not match the outstanding dispatch lease (stale/duplicate/wrong content-hash-
         stage-model-attempt-run) — of two concurrent duplicate records exactly one
         commits. Every such refusal also emits a warning-grade ``result_rejected``
-        event (#311) so it is never silent in the run's durable log.
+        event (#311) so it is never silent in the run's durable log. A result for a
+        dispatch the task no longer holds raises the ``StaleResultError`` subclass (#594).
         """
         task = self.store.load_task(run_id, result.task_id)
         # Optimistic pre-validation OUTSIDE the lock (#277): reject an ordinary stale/
@@ -3398,7 +3411,7 @@ class Engine:
         # run, not only to whoever caught the exception.
         if (mismatch := self._lease_mismatch(task, run_id, result)) is not None:
             self._emit_result_rejected(run_id, task, result, mismatch)
-            raise ContractError(mismatch[1])
+            raise _lease_error(mismatch)
         # No mismatch => result.stage IS task.current_stage (the check above binds them),
         # so this is the dispatched stage record.
         dispatched = task.stages[result.stage]
@@ -3672,7 +3685,7 @@ class Engine:
             # rejection (after the idempotent ledger call, before any task mutation).
             if (m := self._lease_mismatch(t, run_id, result)) is not None:
                 lease_rejection = (t, m)
-                raise ContractError(m[1])
+                raise _lease_error(m)
             if effective.status is ResultStatus.PROVIDER_UNAVAILABLE:
                 provider_out_reason = effective.error or "provider reported unavailable"
             elif effective.status is ResultStatus.RATE_LIMITED and fallback_model is None:
@@ -7171,6 +7184,9 @@ class Engine:
         the read-back reason, #109); on ``failed`` it emits the ``task_failed`` alert
         ``record`` fires (#107); both cascade-block dependents, release ports, harvest
         learnings, and finalize the run so it reaches terminal instead of hanging open.
+
+        It does NOT stop the provider process, which the operator must do separately. If that
+        process reports later, ``record`` refuses the result and a live driver carries on (#594).
 
         Guards (all ``ContractError``):
           - nothing to abandon: the task has no outstanding dispatch;
