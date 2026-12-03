@@ -20,8 +20,8 @@ Two halves live here:
   lock serializes them instead. Malformed content raises the typed ``QueueError``.
 * ``drive_queue`` — the unattended loop, built on a CLAIM-IN-PLACE protocol (#279): the
   head entry is never popped before the work is durably done. The consumer stamps the
-  head with ``claim = {run_id, owner, claimed_at, host, pid}`` in one atomic write — the
-  entry STAYS in the queue, so no kill window (SIGKILL, power loss) can ever remove the
+  head with ``claim = {run_id, owner, claimed_at, host, host_id, pid}`` in one atomic
+  write — the entry STAYS in the queue, so no kill window (SIGKILL, power loss) can ever remove the
   only durable representation of the batch. A process-lifetime, per-owner ``flock`` is
   held for the whole drain: a restarted owner adopts its recorded ``claim.run_id``, while
   a second live process sharing that owner is refused instead of double-driving it. A
@@ -61,6 +61,7 @@ from typing import Any
 
 from .engine import Engine
 from .errors import OrchestratorError
+from .host_identity import is_this_machine, machine_id
 from .scheduler import AnyRunner, Scheduler
 from .schemas.enums import ExecutionLane
 
@@ -113,8 +114,8 @@ def _validate_entry(entry: Any, where: str) -> dict:
     claim = entry.get("claim")
     if claim is not None:
         # An in-place consumer claim (#279): {run_id, owner, claimed_at}, all non-empty
-        # strings. New claims also carry host/pid for live-owner classification; both are
-        # optional so queue files written by older versions remain valid.
+        # strings. New claims also carry host/host_id/pid for live-owner classification; all
+        # are optional so queue files written by older versions remain valid.
         if not isinstance(claim, dict):
             raise QueueError(
                 f"{where}: `claim` must be a JSON object or absent, "
@@ -127,6 +128,12 @@ def _validate_entry(entry: Any, where: str) -> dict:
         host = claim.get("host")
         if host is not None and (not isinstance(host, str) or not host.strip()):
             raise QueueError(f"{where}: `claim.host` must be a non-empty string when present")
+        # None is legitimate here: a platform with no machine id writes null (#602).
+        host_id = claim.get("host_id")
+        if host_id is not None and (not isinstance(host_id, str) or not host_id.strip()):
+            raise QueueError(
+                f"{where}: `claim.host_id` must be a non-empty string when present"
+            )
         pid = claim.get("pid")
         if pid is not None and (
             not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
@@ -148,8 +155,8 @@ class QueueFile:
 
     The consumer side is a CLAIM-IN-PLACE protocol (#279), not pop-then-requeue: an entry
     is only ever removed AFTER its derived run reached terminal. ``claim_head`` stamps the
-    head with ``{run_id, owner, claimed_at, host, pid}`` in one atomic write (the entry
-    stays queued — no kill window between dequeue and durable run state can lose the batch),
+    head with ``{run_id, owner, claimed_at, host, host_id, pid}`` in one atomic write (the
+    entry stays queued — no kill window between dequeue and durable run state can lose the batch),
     ``complete_head`` pops the head only when its claim matches the caller, and
     ``unclaim_head`` strips a matching claim so a failed ingest is retried, and
     ``release_head_claim`` provides explicit recovery when an owner is retired. All four
@@ -255,8 +262,8 @@ class QueueFile:
             raise QueueError(f"cannot {verb}: `run_id` must be a non-empty string")
 
     def claim_head(self, owner: str, run_id: str) -> dict:
-        """Stamp the head with ``claim = {run_id, owner, claimed_at, host, pid}`` in ONE
-        atomic write and return it. The entry STAYS in the queue — claiming is in-place,
+        """Stamp the head with ``claim = {run_id, owner, claimed_at, host, host_id, pid}``
+        in ONE atomic write and return it. The entry STAYS in the queue — claiming is in-place,
         so at no instant is the batch's only durable representation gone (#279).
         New claims include the current host and pid so an administrator can distinguish a
         locally live owner from an owner that is no longer provably running. Idempotent
@@ -286,6 +293,7 @@ class QueueFile:
                     "owner": owner,
                     "claimed_at": _utc_now_iso(),
                     "host": socket.gethostname(),
+                    "host_id": machine_id(),
                     "pid": os.getpid(),
                 },
             }
@@ -349,7 +357,7 @@ class QueueFile:
             if not force and self._claim_owner_is_live(claim):
                 raise QueueError(
                     f"cannot release_head_claim: owner {claim['owner']!r} is live on "
-                    f"host {claim['host']!r}; stop it first or pass --force"
+                    f"host {claim.get('host')!r}; stop it first or pass --force"
                 )
             released = dict(claim)
             unclaimed = {key: value for key, value in head.items() if key != "claim"}
@@ -358,7 +366,7 @@ class QueueFile:
 
     def _claim_owner_is_live(self, claim: dict) -> bool:
         """Whether ``claim`` is provably held by a live consumer on this host."""
-        if not _HAVE_FCNTL or claim.get("host") != socket.gethostname():
+        if not _HAVE_FCNTL or not is_this_machine(claim.get("host"), claim.get("host_id")):
             return False
         lock_path = _consumer_lock_path(self.path.parent, claim["owner"])
         lock_path.parent.mkdir(parents=True, exist_ok=True)

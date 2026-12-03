@@ -124,6 +124,7 @@ module = [
     "orchestrator.errors",
     "orchestrator.failure_classifier",
     "orchestrator.gitcmd",
+    "orchestrator.host_identity",
     "orchestrator.lane_loader",
     "orchestrator.learnings_kb",
     "orchestrator.meta_authoring",

@@ -520,10 +520,13 @@ class RunDriver(_StatusModel):
     answerable from the run doc: a lease held by a process that no longer exists is an
     orphan the next driver may reclaim, while a lease held by a LIVE driver must never
     be touched. ``host`` scopes the pid — a pid from another machine says nothing about
-    a local process, so a foreign-host claim is never treated as dead.
+    a local process, so a foreign-host claim is never treated as dead. ``host_id`` is the
+    stable machine id that decides "same host" (#602); ``host`` is the name to display and
+    the fallback when there is no id (claims written before #602, non-macOS hosts).
     """
 
     host: str
+    host_id: str | None = None
     pid: int
     claimed_at: str
 
