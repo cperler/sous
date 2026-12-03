@@ -581,12 +581,14 @@ rule as phase 2.
 ```
 
 A run files issues as it goes — non-blocking review findings, improvement ideas from the
-evidence-out seam, and cut-scope issues a task filed for things it consciously chose not to
-do (matched by their `Source:` line). That auto-filing has no human gate by design, so
+evidence-out seam, cut-scope issues a task filed for things it consciously chose not to
+do (matched by their `Source:` line), and the one `bug` a red integration gate files for the
+whole run. That auto-filing has no human gate by design, so
 without triage the tracker fills with machine-generated noise.
 
 This is that gate. Walk them **one at a time**, each explained from its source finding and
-the code it points at, and decide: keep / close / promote / edit. Re-runnable later.
+the code it points at, and decide: keep / close / already-resolved / promote / fix-now /
+edit. Re-runnable later.
 
 ### Learn from the run
 
