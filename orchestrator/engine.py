@@ -44,7 +44,7 @@ from .benchmark_gate import (
 )
 from .capacity import DEFAULT_CAPACITY, CapacityPolicy, DispatchBand
 from .commit_attribution import scan_commits
-from .cost_ledger import CostLedger, cost_mismatch
+from .cost_ledger import CostLedger, cost_mismatch, estimated_share
 from .cost_policy import BUDGET_SOFT_FRACTION, DEFAULT_COST_ROUTER, CostRouter
 from .dag import Dag, DagError
 from .decomposition import (
@@ -199,6 +199,7 @@ from .schemas.status import (
 from .schemas.work import (
     LanePolicy,
     LaneUsed,
+    Metered,
     ReviewPlan,
     StageResult,
     TokenUsage,
@@ -3645,7 +3646,7 @@ class Engine:
         # on the task doc, the progress comment and the completion note.
         cost_row = self.ledger.record(result, duration_s=duration_s)
         cost = cost_row["cost_usd"]
-        cost_metered = bool(cost_row.get("metered", True))
+        cost_metered: Metered = cost_row.get("metered", True)  # or "estimated" (#616)
 
         # Attributed/clean iff the lane actually used is a sanctioned (registered) cell.
         lane_clean = (
@@ -7258,12 +7259,16 @@ class Engine:
         ONCE at ``budget_soft_fraction`` of metered spend, and on hard exhaustion PAUSES
         the run (distinct reason ``budget_exhausted``) and returns True so no new work is
         dispatched. No budget set -> always False. Idempotent: it won't re-pause an
-        already-PAUSED run, so repeated calls across a tick emit at most one pause."""
+        already-PAUSED run, so repeated calls across a tick emit at most one pause.
+        Estimated spend (#616) counts, and each message says how much of it there is."""
         run = self.store.load_run(run_id)
         budget = run.budget_usd
         if budget is None:
             return False
-        spent = self.ledger.metered_spend(rows=self.run_rows(run_id))
+        rows = self.run_rows(run_id)
+        spent = self.ledger.metered_spend(rows=rows)
+        estimated = estimated_share(rows)["estimated_cost_usd"]
+        incl = f" (${estimated:.4f} of it estimated)" if estimated else ""
         if spent >= self.budget_soft_fraction * budget and not run.budget_warning_sent:
             self.store.update_run(
                 run_id, lambda r: setattr(r, "budget_warning_sent", True)
@@ -7274,20 +7279,20 @@ class Engine:
                  "spent_usd": round(spent, 4), "budget_usd": budget,
                  "fraction": round(spent / budget, 4),
                  "summary": f"run {run_id} budget at {spent / budget * 100:.0f}% — "
-                            f"metered spend ${spent:.4f} of ${budget:.4f} "
+                            f"metered spend ${spent:.4f}{incl} of ${budget:.4f} "
                             f"(soft threshold {self.budget_soft_fraction * 100:.0f}%)"},
             )
         if spent >= budget:
             if run.state is not RunState.PAUSED:
                 reason = (
-                    f"budget_exhausted: metered spend ${spent:.4f} >= budget ${budget:.4f}"
+                    f"budget_exhausted: metered spend ${spent:.4f}{incl} >= budget ${budget:.4f}"
                 )
                 self.pause_run(run_id, reason)
                 self.emit_notification(
                     run_id, "run_paused",
                     {"run_id": run_id, "kind": "run_paused", "reason": reason,
                      "summary": f"run {run_id} PAUSED — budget exhausted "
-                                f"(${spent:.4f} of ${budget:.4f} metered); "
+                                f"(${spent:.4f}{incl} of ${budget:.4f} metered); "
                                 f"`orchestrator unpause` (optionally --raise-budget) to resume"},
                 )
             return True
@@ -7295,16 +7300,17 @@ class Engine:
 
     def _budget_status(self, run: Run, rows: list[dict] | None = None) -> dict | None:
         """The budget block for ``status`` output (None when no budget is set): metered
-        spend vs. budget, the remaining fraction, and the routing/warning flags."""
+        spend vs. budget, the remaining fraction, and the routing/warning flags.
+        ``estimated_usd`` is the part of ``spent_usd`` that is an estimate (#616)."""
         if run.budget_usd is None:
             return None
         budget = run.budget_usd
-        spent = self.ledger.metered_spend(
-            rows=self.run_rows(run.run_id) if rows is None else rows
-        )
+        rows = self.run_rows(run.run_id) if rows is None else rows
+        spent = self.ledger.metered_spend(rows=rows)
         return {
             "budget_usd": budget,
             "spent_usd": round(spent, 4),
+            "estimated_usd": round(estimated_share(rows)["estimated_cost_usd"], 4),
             "remaining_usd": round(budget - spent, 4),
             "fraction": round(spent / budget, 4) if budget else None,
             "soft_threshold": self.budget_soft_fraction,

@@ -27,6 +27,7 @@ from .dashboard import (
     _progress_str,
 )
 from .render import aggregate_cost_cell
+from .schemas.work import ESTIMATED
 
 #: Terminals at least this wide get the WIDE board; narrower ones the COMPACT one.
 WIDE_MIN_COLUMNS = 100
@@ -427,6 +428,8 @@ def _spend(header: dict) -> str:
         figure = f"≥${total:.4f} ({unmetered} unmetered call(s) of unknown cost excluded)"
     else:
         figure = f"${total:.4f}"
+    if estimated := header.get("estimated_calls") or 0:
+        figure += f", including {estimated} call(s) estimated from a cut-off stream (a floor)"
     return f"spend: {figure} across {header.get('shown') or 0} run(s)"
 
 
@@ -449,23 +452,29 @@ def _stage_cost(stage: dict) -> str | None:
     """One stage's cost cell, unmetered-aware; None when the stage has no cost at all."""
     if stage.get("calls"):
         return aggregate_cost_cell(
-            stage.get("cost_usd"), stage.get("unmetered_calls") or 0, stage["calls"]
+            stage.get("cost_usd"), stage.get("unmetered_calls") or 0, stage["calls"],
+            stage.get("estimated_calls") or 0,
         )
     cost = stage.get("cost_usd")
     if not isinstance(cost, (int, float)):
         return None
-    return "n/a (unmetered)" if stage.get("metered") is False else f"${cost:.4f}"
+    if stage.get("metered") is False:
+        return "n/a (unmetered)"
+    return f"≥${cost:.4f} est." if stage.get("metered") == ESTIMATED else f"${cost:.4f}"
 
 
 def _run_cost_line(row: dict, *, run_w: int, compact: bool) -> str:
-    """One run's cost line; wide adds call counts, unmetered count and token volume."""
+    """One run's cost line; wide adds call counts, unmetered and estimated counts and token
+    volume."""
     cost = row.get("cost_usd")
     unmetered = row.get("unmetered_calls") or 0
+    estimated = row.get("estimated_calls") or 0
     calls = row.get("total_invocations") or 0
     # #331: `≥$X` / `n/a (unmetered)` rather than a bare figure when this run's spend is
     # partly or wholly unknown; `$?` stays the marker for "no cost data at all".
     cell = (
-        aggregate_cost_cell(cost, unmetered, calls) if isinstance(cost, (int, float)) else "$?"
+        aggregate_cost_cell(cost, unmetered, calls, estimated)
+        if isinstance(cost, (int, float)) else "$?"
     )
     line = f"  {row['run_id']:<{run_w}}  {cell}"
     if compact:
@@ -473,6 +482,8 @@ def _run_cost_line(row: dict, *, run_w: int, compact: bool) -> str:
     detail = _plural(calls, "call")
     if unmetered:
         detail += f", {unmetered} unmetered (cost unknown)"
+    if estimated:
+        detail += f", {estimated} estimated"
     breakdown = row.get("cost_breakdown") or {}
     if breakdown.get("calls"):
         detail += (
@@ -490,7 +501,10 @@ def _task_cost_lines(row: dict, *, width: int) -> list[str]:
     lines: list[str] = []
     for tid in sorted(by_task):
         bucket = by_task[tid]
-        cell = aggregate_cost_cell(bucket["cost_usd"], bucket["unmetered_calls"], bucket["calls"])
+        cell = aggregate_cost_cell(
+            bucket["cost_usd"], bucket["unmetered_calls"], bucket["calls"],
+            bucket["estimated_calls"],
+        )
         cells = [
             f"{s['stage'].upper()} {c}" for s in stages_of.get(tid, []) if (c := _stage_cost(s))
         ]

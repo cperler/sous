@@ -28,7 +28,7 @@ from .schemas.enums import (
     StageStatus,
 )
 from .schemas.status import ResumeCursor, StageRecord, Task
-from .schemas.work import StageResult
+from .schemas.work import Metered, StageResult
 
 
 def plan_pipeline(task: Task) -> None:
@@ -145,7 +145,7 @@ def apply_result(
     *,
     now: str,
     cost_usd: float | None,
-    metered: bool = True,
+    metered: Metered = True,
     iteration: int | None = None,
     parallel_safe_paths: Sequence[str] = (),
 ) -> FoldNotices:
@@ -154,7 +154,7 @@ def apply_result(
     ``cost_usd`` and ``metered`` travel TOGETHER (#319) — they are the ledger row's own
     two fields and mean nothing apart. ``metered=False`` says the cost is an unknown, not
     a measured zero, so a consumer of the task doc can render it honestly instead of as a
-    confident ``$0.0000``. Defaulting to True keeps every existing call site's meaning.
+    confident ``$0.0000``; ``"estimated"`` (#616) says it is a floor. Defaulting to True keeps every existing call site's meaning.
 
     ``parallel_safe_paths`` is the project adapter's glob list (#628), passed in so the fold
     stays pure; only a SCOPE result reads it.
@@ -174,8 +174,8 @@ def apply_result(
     rec.lane = result.lane_used.execution_mode
     rec.cost_usd = cost_usd
     rec.metered = metered
-    rec.input_tokens = result.token_usage.input
-    rec.output_tokens = result.token_usage.output
+    rec.input_tokens = result.total_usage.input
+    rec.output_tokens = result.total_usage.output
     rec.output = result.structured_output
     rec.attempt = result.attempt
     if iteration is not None:

@@ -607,22 +607,28 @@ INDEX_HTML = """<!doctype html>
   // Aggregate cost cell — the JS twin of render.aggregate_cost_cell (#319/#331). Unmetered
   // calls sum into the total at $0, so a partly-unmetered bucket is a FLOOR ("≥$X") and a
   // wholly-unmetered one is unknown ("n/a (unmetered)") — never a bare, confident figure.
-  function costCell(cost, unmetered, invocations) {
+  // Estimated calls (#616) are in the total, as a floor, and the cell says so.
+  function costCell(cost, unmetered, invocations, estimated) {
     if (typeof cost !== "number") return "$?";
     unmetered = unmetered || 0;
     invocations = invocations || 0;
     if (unmetered && invocations && unmetered >= invocations) return "n/a (unmetered)";
+    if (estimated) return "≥$" + cost.toFixed(4) + " est.";
     if (unmetered) return "≥$" + cost.toFixed(4);
     return "$" + cost.toFixed(4);
   }
 
   function bucketCost(b) {
     if (!b) return "—";
-    return costCell(b.cost_usd, b.unmetered_calls, b.calls);
+    return costCell(b.cost_usd, b.unmetered_calls, b.calls, b.estimated_calls);
   }
 
   function unmeteredNote(n) {
     return n ? h("span", "warn", " (" + n + " unmetered, cost unknown)") : null;
+  }
+
+  function estimatedNote(n) {
+    return n ? h("span", "warn", " (" + n + " estimated from a cut-off stream)") : null;
   }
 
   var TASK_STATE = {
@@ -955,9 +961,11 @@ INDEX_HTML = """<!doctype html>
     tbl.appendChild(head);
     (t.stages || []).forEach(function (s) {
       var tr = h("tr");
-      var cost = s.calls ? costCell(s.cost_usd, s.unmetered_calls, s.calls)
+      var cost = s.calls ? costCell(s.cost_usd, s.unmetered_calls, s.calls, s.estimated_calls)
         : (typeof s.cost_usd === "number" && s.cost_usd
-          ? (s.metered === false ? "n/a (unmetered)" : "$" + s.cost_usd.toFixed(2)) : "—");
+          ? (s.metered === false ? "n/a (unmetered)"
+            : s.metered === "estimated" ? "≥$" + s.cost_usd.toFixed(2) + " est."
+            : "$" + s.cost_usd.toFixed(2)) : "—");
       [s.stage, words(s.status), s.status === "pending" ? "" : String((s.attempt || 0) + 1),
         s.model || "", s.duration_s == null ? "" : fmtAge(s.duration_s), cost
       ].forEach(function (v, i) {
@@ -1057,7 +1065,8 @@ INDEX_HTML = """<!doctype html>
       }
       tr.appendChild(cost);
       tr.appendChild(h("td", "num", b.calls + (b.unmetered_calls
-        ? " (" + b.unmetered_calls + " unmetered)" : "")));
+        ? " (" + b.unmetered_calls + " unmetered)" : "") + (b.estimated_calls
+        ? " (" + b.estimated_calls + " estimated)" : "")));
       tr.appendChild(h("td", "num", fmtTokens(b.input_tokens)));
       tr.appendChild(h("td", "num", fmtTokens(b.output_tokens)));
       tbl.appendChild(tr);
@@ -1072,8 +1081,9 @@ INDEX_HTML = """<!doctype html>
     (row.tasks || []).forEach(function (t) { if (t.title) names[t.task_id] = t.title; });
     fill(part(el, "run-head"),
       h("span", "chip", row.project || "?"), h("span", "run-id", row.run_id),
-      h("span", null, costCell(row.cost_usd, row.unmetered_calls, row.total_invocations)),
-      unmeteredNote(row.unmetered_calls),
+      h("span", null, costCell(row.cost_usd, row.unmetered_calls, row.total_invocations,
+        row.estimated_calls)),
+      unmeteredNote(row.unmetered_calls), estimatedNote(row.estimated_calls),
       h("span", "muted", (row.total_invocations || 0) + " call(s) · tokens in "
         + fmtTokens(b.input_tokens) + " / out " + fmtTokens(b.output_tokens)),
       row.legacy_accounting_rows ? h("span", "warn",
@@ -1110,6 +1120,9 @@ INDEX_HTML = """<!doctype html>
       s = "spend at least $" + (hd.total_spend_usd || 0).toFixed(2) + " (" + unmetered
         + " unmetered call(s) of unknown cost not included)";
     else s = "spend $" + (hd.total_spend_usd || 0).toFixed(2);
+    if (hd.estimated_calls)
+      s += ", including " + hd.estimated_calls
+        + " call(s) estimated from a cut-off stream (a floor),";
     s += " across " + (hd.shown || 0) + " run(s) shown";
     if (hd.legacy_accounting_runs)
       s += " · " + hd.legacy_accounting_runs

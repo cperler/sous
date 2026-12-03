@@ -101,6 +101,7 @@ class RawResult:
     # high-effort Opus stage really did spend that money — so the zeros of a call that died
     # BEFORE any terminal event must be distinguishable from a measured zero. False makes the
     # ledger row unpriced/unmetered (an honest unknown) instead of a confident $0.0000.
+    # Also True when only an ESTIMATE was recovered (``estimated_usage`` below).
     usage_recovered: bool = True
     # The claude CLI's per-model ``modelUsage`` and ``total_cost_usd`` from the call's FINAL
     # result event (#557). Both are cumulative over the provider SESSION (which ``--resume``
@@ -109,6 +110,10 @@ class RawResult:
     # not report them (older CLIs, codex).
     model_usage: dict[str, TokenUsage] | None = None
     provider_session_cost_usd: float | None = None
+    # #616: per-model tokens read off the stream's own messages, for the part of a call that
+    # no result event reported (a claude call killed at its timeout). This call's own spend,
+    # disjoint from ``usage``/``model_usage``, and a FLOOR: see ``_stream_usage_estimate``.
+    estimated_usage: dict[str, TokenUsage] | None = None
 
 
 Transport = Callable[[WorkItem], RawResult]
@@ -511,7 +516,10 @@ def _schema_retry_loop(
     ``additive_usage`` (#557) is for a provider whose ``usage`` is per-CALL (claude): each
     corrective call's tokens are added to the running total instead of replacing it, so a
     re-prompted dispatch is not billed for its last call alone. Codex reports session-
-    cumulative usage, which the ledger de-cumulates, so it keeps the replacing default."""
+    cumulative usage, which the ledger de-cumulates, so it keeps the replacing default.
+
+    A corrective call killed before its own report (#616) carries only an estimate of itself,
+    so the last per-model report the dispatch did get is kept beside it."""
     retries = 0
     chain: list[dict] = []  # superseded sub-calls' stream-file pairs, oldest first (#70)
     while True:
@@ -535,10 +543,13 @@ def _schema_retry_loop(
             errors, schema_json, raw.structured_output, continued=bool(resume_ref)
         )
         earlier_notices = raw.execution_notices
-        earlier_usage = raw.usage
+        earlier = raw
         raw = call(work.model_copy(update={"prompt": corrective}), resume_ref, retries)
         if additive_usage:
-            raw = replace(raw, usage=earlier_usage + raw.usage)
+            raw = replace(raw, usage=earlier.usage + raw.usage)
+        if raw.estimated_usage and raw.model_usage is None:
+            raw = replace(raw, model_usage=earlier.model_usage,
+                          provider_session_cost_usd=earlier.provider_session_cost_usd)
         # A superseded sub-call's execution notices (e.g. #556's terminated-after-result)
         # describe something that really happened in this dispatch — keep them.
         raw = replace(raw, schema_retries=retries,
@@ -966,6 +977,7 @@ def to_stage_result(
         usage_recovered=raw.usage_recovered,
         model_usage=raw.model_usage,
         provider_session_cost_usd=raw.provider_session_cost_usd,
+        estimated_usage=raw.estimated_usage,
         completed_at=completed_at.isoformat(),
     )
 
@@ -1056,6 +1068,61 @@ def _claude_usage_report(
     cost = final.get("total_cost_usd")
     session_cost = float(cost) if isinstance(cost, int | float) and cost >= 0 else None
     return usage, model_usage, session_cost
+
+
+# A message names its model by dated snapshot (``claude-haiku-4-5-20251001``); ``modelUsage``
+# and the price table use the undated id.
+_MODEL_SNAPSHOT_RE = re.compile(r"-\d{8}$")
+
+
+def _stream_usage_estimate(stdout: str) -> tuple[dict[str, TokenUsage] | None, str | None]:
+    """``(per-model usage, session id)`` of the messages no result event accounts for (#616).
+
+    A claude call killed at its timeout never prints its final ``result`` event, but every
+    ``assistant`` event in the stream carries its message's ``usage``. The sum over the
+    messages after the LAST result event is the spend nobody reported. Messages before it are
+    already in that event's figures: a resumed session can open with a zero-turn result that
+    re-reports the earlier stages, and everything the killed call did comes after it.
+
+    - The CLI prints one event per content block, each repeating the whole message's usage, so
+      each message id counts once.
+    - Input and cache figures match the CLI's own report. ``output_tokens`` does NOT: it is
+      captured as the message starts, so it reads far low. No correction is invented, which
+      makes the result a FLOOR on the real spend, never an upper bound.
+
+    ``(None, None)`` when no message carried usable usage: the spend stays an unknown."""
+    reported: set[str] = set()
+    pending: dict[str, tuple[str, TokenUsage]] = {}
+    session: str | None = None
+    for line in stdout.splitlines():
+        if '"assistant"' not in line and '"result"' not in line:  # cheap pre-filter
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:  # the line the kill tore
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "result":
+            reported.update(pending)
+            pending.clear()
+            continue
+        msg = ev.get("message")
+        if ev.get("type") != "assistant" or not isinstance(msg, dict):
+            continue
+        mid, model = msg.get("id"), msg.get("model")
+        if not (isinstance(mid, str) and isinstance(model, str)) or mid in reported:
+            continue
+        if not isinstance(msg.get("usage"), dict):
+            continue
+        pending[mid] = (_MODEL_SNAPSHOT_RE.sub("", model), _usage_from(msg))
+        if isinstance(ev.get("session_id"), str):
+            session = ev["session_id"]
+    by_model: dict[str, TokenUsage] = {}
+    for model, usage in pending.values():
+        if _has_tokens(usage):
+            by_model[model] = by_model.get(model, TokenUsage()) + usage
+    return (by_model, session) if by_model else (None, None)
 
 
 def _has_tokens(usage: TokenUsage) -> bool:
@@ -1645,9 +1712,10 @@ def _recover_usage(stdout: str, *, streaming: bool) -> tuple[TokenUsage, str | N
     Opus stage that had already burned $4.25). Parsing it here is what keeps a failed attempt
     billed to the ledger and its session available to warm retry (#8).
 
-    ``recovered`` is False when no envelope could be read at all (the process was killed
-    before it printed one). The caller propagates that to the ledger, which then writes the
-    row unpriced/unmetered — an honest unknown — instead of a confident $0.0000.
+    ``recovered`` is False when neither an envelope nor any message's own usage could be read
+    (the process was killed before it printed one). The caller propagates that to the ledger,
+    which then writes the row unpriced/unmetered — an honest unknown — instead of a confident
+    $0.0000.
     """
     fields = _recovered_usage_fields(stdout, streaming=streaming)
     return fields["usage"], fields["session_ref"], fields["usage_recovered"]
@@ -1656,13 +1724,17 @@ def _recover_usage(stdout: str, *, streaming: bool) -> tuple[TokenUsage, str | N
 def _recovered_usage_fields(stdout: str, *, streaming: bool) -> dict:
     """``_recover_usage`` as ``RawResult`` keyword arguments, including the per-model
     session report (#557), so a failed or timed-out attempt is priced exactly like a
-    successful one."""
+    successful one, and the estimate for whatever the stream shows past its last report
+    (#616). The estimate needs the session id as much as the report does: the CLI's next
+    cumulative figure for that session INCLUDES the killed call, so the ledger can only
+    avoid charging it twice by matching the two on session."""
     events = _result_events(stdout) if streaming else []
     if not streaming and (envelope := _json_envelope(stdout)) is not None:
         events = [envelope]
-    if not events:
+    estimated, stream_session = _stream_usage_estimate(stdout) if streaming else (None, None)
+    if not events and estimated is None:
         return {"usage": TokenUsage(), "session_ref": None, "usage_recovered": False}
-    session_id = events[-1].get("session_id")
+    session_id = events[-1].get("session_id") if events else stream_session
     usage, model_usage, session_cost = _claude_usage_report(events)
     return {
         "usage": usage,
@@ -1670,6 +1742,7 @@ def _recovered_usage_fields(stdout: str, *, streaming: bool) -> dict:
         "usage_recovered": True,
         "model_usage": model_usage,
         "provider_session_cost_usd": session_cost,
+        "estimated_usage": estimated,
     }
 
 
@@ -1803,8 +1876,9 @@ def claude_cli_transport(
         except subprocess.TimeoutExpired as exc:
             # A hung CLI must not hang the scheduler — fail the dispatch on timeout. #319: a
             # timeout is one of the costliest failures a run has, so recover whatever usage the
-            # partial stream had already reported; with no terminal event the spend is
-            # genuinely unknown and the row must say so rather than claim $0.
+            # partial stream had already reported, or estimate it from the messages' own usage
+            # when the terminal event never came (#616). With neither, the spend is genuinely
+            # unknown and the row must say so rather than claim $0.
             return RawResult(None, exit_code=124,
                              error=f"timed out after {work.timeout_s}s", invocation=invocation,
                              **_recovered_usage_fields(_timeout_stdout(exc), streaming=streaming))
@@ -1832,13 +1906,14 @@ def claude_cli_transport(
             data = events[-1] if events else None
             if data is None:
                 # Exit 0 but no result event (partial/killed stream): fail the dispatch. The
-                # stream ended before any usage report, so the spend is unknown (#319) — flag
-                # it rather than let zeros read as a metered $0.
+                # stream ended before any usage report, so the spend is estimated from its
+                # messages (#616), or flagged unknown (#319) when they carry none — never a
+                # metered $0.
                 return RawResult(None, raw_output=stream_tail_note(stdout, stream_rel),
                                  raw_stderr=stderr, exit_code=0,
                                  error="no result event in stream-json output",
                                  invocation=invocation, stream_files=stream_files,
-                                 usage_recovered=False)
+                                 **_recovered_usage_fields(stdout, streaming=True))
             raw_output_value = claude_final_text(stdout) or stream_tail_note(stdout, stream_rel)
         else:
             try:

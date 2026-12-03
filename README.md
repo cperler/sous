@@ -368,7 +368,7 @@ by meaning, and walks each group with the human to a concrete edit, a merge, or 
 costs while breaking panel yield down by finder lens, verifier verdict, and cap hits. It is
 observational: the panel replaces the single-reviewer path, so the report explicitly does
 not claim what a single reviewer would have caught on the same diff. It also flags low panel
-sample sizes and incomplete/unmetered cost data instead of presenting either as certainty.
+sample sizes and incomplete, unmetered or estimated cost data instead of presenting either as certainty.
 
 **At-a-glance utilization while supervising runs (#61).** `orchestrator statusline`
 prints one line — `⧗ 5h 87% (resets 3h0m) · 7d 41% (resets 4d9h)` — off the same
