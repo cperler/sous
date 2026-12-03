@@ -6,6 +6,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from adapters.execution.deterministic_setup import DeterministicSetupRunner
 from orchestrator.schemas.enums import ExecutionMode, Provider, ResultStatus, Stage
 from orchestrator.schemas.work import LanePolicy, WorkItem
@@ -764,3 +766,310 @@ def test_setup_task_override_on_a_non_git_directory_skips_the_lint_baseline(tmp_
 
     out = DeterministicSetupRunner(_Override(tmp_path / "n")).dispatch(_wi())
     assert out.structured_output["baseline_lint"] == []
+
+
+# --- #643/#599: a reused branch is measured from below its own commits ------------------
+
+
+class _LineClassifier:
+    def classify(self, test_output):
+        from orchestrator.failure_classifier import Failure
+
+        return [Failure(test=line.split(" ", 1)[1], kind="unit")
+                for line in test_output.splitlines() if line.startswith("FAILED ")]
+
+
+class _ContentProj(_Proj):
+    """Tests and lint read the checkout: each ``*.bad`` file is one failing test and each
+    ``*.lint`` file one lint finding. ``runs`` records the directory of every suite run."""
+
+    classifier = _LineClassifier()
+
+    def __init__(self, runs: Path) -> None:
+        self.runs = runs
+
+    def test_unit_cmd(self, files=None) -> list[str]:
+        return ["sh", "-c", f"pwd -P >> {self.runs}; rc=0; for f in *.bad; do "
+                            '[ -e "$f" ] && { echo "FAILED $f"; rc=1; }; done; exit $rc']
+
+    def typecheck_cmd(self) -> list[str]:
+        return ["sh", "-c", "rc=0; for f in *.lint; do "
+                            '[ -e "$f" ] && { echo "$f:1:1: E722 bare"; rc=1; }; done; exit $rc']
+
+
+def _run_git(path: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+        cwd=path, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _reused_repo(tmp_path: Path, monkeypatch) -> tuple[Path, Path, _ContentProj]:
+    """A repo with one commit, set up once for #7: ``(repo, task worktree, project)``."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_repo(repo)
+    _run_git(repo, "config", "user.email", "t@t")
+    _run_git(repo, "config", "user.name", "t")
+    _commit(repo, "seed.txt", "x\n", "seed")
+    monkeypatch.chdir(repo)
+    project = _ContentProj(tmp_path / "runs")
+    assert DeterministicSetupRunner(project).dispatch(_wi()).status is ResultStatus.SUCCESS
+    return repo, repo / ".worktrees" / "7", project
+
+
+def _reuse_notice(res) -> dict:
+    return next(n for n in res.execution_notices if n["notice"] == "setup_reused_branch")
+
+
+def _changed(worktree: Path, base: str) -> list[str]:
+    return _run_git(worktree, "diff", "--name-only", base).splitlines()
+
+
+@pytest.mark.parametrize("worktree_removed", [False, True])
+@pytest.mark.parametrize("trunk_advanced", [False, True])
+def test_reused_branch_is_measured_from_its_fork_point(
+    tmp_path, monkeypatch, worktree_removed, trunk_advanced
+) -> None:
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    fork = _head(repo)
+    _commit(wt, "own.bad", "", "break a test")
+    _commit(wt, "own.lint", "", "add a lint error")
+    tip = _head(wt)
+    if trunk_advanced:
+        _commit(repo, "later.txt", "", "trunk moved on")
+    if worktree_removed:  # the branch outlives its worktree, so setup re-creates one
+        _run_git(repo, "worktree", "remove", "--force", str(wt))
+    project.runs.unlink()
+
+    res = DeterministicSetupRunner(project).dispatch(_wi())
+
+    assert res.status is ResultStatus.SUCCESS
+    out = res.structured_output
+    assert out["base_sha"] == fork == _run_git(wt, "merge-base", _head(repo), "HEAD")
+    assert out["baseline_captured"] is True and out["baseline_failures"] == []
+    assert out["baseline_lint"] == [] and "lint: green" in out["baseline_lint_note"]
+    assert f"carrying 2 earlier commit(s) off {fork[:12]}" in out["baseline"]
+    notice = _reuse_notice(res)
+    assert notice["count"] == 2 and notice["base_sha"] == fork and notice["head"] == tip
+    assert notice["commits"][1].endswith(" break a test")
+    assert notice["commits"][0] == f"{tip} add a lint error"
+    # The suite ran once, outside the task worktree, and the scratch checkout is gone.
+    (ran_in,) = project.runs.read_text().splitlines()
+    assert Path(ran_in) != wt.resolve() and not Path(ran_in).exists()
+    assert _run_git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
+    # The task's own work is untouched, and the checkpoint is still its tip.
+    assert _head(wt) == tip and _run_git(wt, "status", "--porcelain") == ""
+    assert res.checkpoint["sha"] == tip
+
+
+def test_reused_branch_still_records_what_was_red_at_the_fork_point(
+    tmp_path, monkeypatch
+) -> None:
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    _run_git(repo, "worktree", "remove", "--force", str(wt))
+    _run_git(repo, "branch", "-D", "task/7")
+    _commit(repo, "old.bad", "", "already broken on trunk")
+    _commit(repo, "old.lint", "", "already a lint error on trunk")
+    runner = DeterministicSetupRunner(project)
+    runner.dispatch(_wi())
+    _commit(wt, "own.bad", "", "break another test")
+
+    out = runner.dispatch(_wi()).structured_output
+
+    assert out["baseline_failures"] == ["old.bad"]
+    assert out["baseline_lint"] == ["old.lint: E722 bare"]
+
+
+def test_reused_branch_shares_the_baseline_of_a_sibling_at_the_same_base(
+    tmp_path, monkeypatch
+) -> None:
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    _commit(wt, "own.bad", "", "break a test")
+    runner = DeterministicSetupRunner(project, baseline_cache_dir=tmp_path / "cache")
+    runner.dispatch(_wi("#8"))  # a fresh sibling, at the commit #7 forked from
+    project.runs.unlink()
+
+    out = runner.dispatch(_wi()).structured_output
+
+    assert out["baseline_reused_from"] == "#8" and out["baseline_failures"] == []
+    assert not project.runs.exists()
+
+
+@pytest.mark.parametrize("merged_earlier", [False, True])
+@pytest.mark.parametrize("trunk_advanced", [False, True])
+def test_reused_branch_base_includes_composed_deps(
+    tmp_path, monkeypatch, merged_earlier, trunk_advanced
+) -> None:
+    """#216 still holds: base_sha..worktree is the task's own change, without dep code."""
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    if trunk_advanced:  # the dep forks later than the task, so its merge is a real one
+        _commit(repo, "later.txt", "", "trunk moved on")
+    _run_git(repo, "worktree", "add", "-q", "-b", "task/dep", str(tmp_path / "dep"))
+    _commit(tmp_path / "dep", "dep.bad", "", "dependency work")
+    if merged_earlier:
+        _run_git(wt, "merge", "--no-edit", "task/dep")
+    _commit(wt, "own.bad", "", "own work")
+
+    res = DeterministicSetupRunner(project).dispatch(_wi(context={"dep_branches": ["task/dep"]}))
+
+    out = res.structured_output
+    assert _changed(wt, out["base_sha"]) == ["own.bad"]
+    assert out["baseline_failures"] == ["dep.bad"]  # the dependency's red, not the task's
+    assert out["composed_deps"] == ["task/dep"]
+    notice = _reuse_notice(res)
+    assert [c.split(" ", 1)[1] for c in notice["commits"]] == ["own work"]
+
+
+def test_hand_resolved_deps_fall_back_to_the_plain_fork_point(tmp_path, monkeypatch) -> None:
+    """Two deps that conflict with each other merge only with the branch's own resolution,
+    so the base cannot contain them. Intake goes on, and the notice says so."""
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    fork = _head(repo)
+    for name in ("a", "b"):
+        _run_git(repo, "worktree", "add", "-q", "-b", f"task/{name}", str(tmp_path / name))
+        _commit(tmp_path / name, "shared.txt", f"{name}\n", f"dep {name}")
+    _commit(tmp_path / "a", "a.bad", "", "dep a breaks a test")
+    _run_git(wt, "merge", "--no-edit", "task/a")
+    subprocess.run(["git", "merge", "task/b"], cwd=wt, capture_output=True)  # conflicts
+    (wt / "shared.txt").write_text("a and b\n")
+    _run_git(wt, "commit", "-qam", "merge b by hand")
+    _commit(wt, "own.bad", "", "own work")
+
+    res = DeterministicSetupRunner(project).dispatch(
+        _wi(context={"dep_branches": ["task/a", "task/b"]})
+    )
+
+    assert res.status is ResultStatus.SUCCESS
+    out = res.structured_output
+    assert out["base_sha"] == fork
+    # Measured at the fork point itself, not with the first dep half-composed.
+    assert out["baseline_captured"] is True and out["baseline_failures"] == []
+    detail = _reuse_notice(res)["detail"]
+    assert "dependencies not included in the base" in detail and "task/b" in detail
+
+
+def test_branch_without_own_commits_keeps_the_worktree_head_as_base(
+    tmp_path, monkeypatch
+) -> None:
+    """Fresh, retried, and dep-only branches take the ordinary path: no scratch checkout."""
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    _commit(repo, "later.txt", "", "trunk moved on")  # trunk ahead of the branch is no reuse
+    _run_git(repo, "worktree", "add", "-q", "-b", "task/dep", str(tmp_path / "dep"))
+    _commit(tmp_path / "dep", "dep.txt", "", "dependency work")
+    _run_git(repo, "commit", "--allow-empty", "-qm", "so the dep merge is a real merge")
+    runner = DeterministicSetupRunner(project)
+    deps = {"dep_branches": ["task/dep"]}
+    project.runs.unlink()
+
+    for task, context in (("#7", None), ("#8", None), ("#9", deps), ("#9", deps)):
+        res = runner.dispatch(_wi(task, context))
+        worktree = repo / ".worktrees" / task[1:]
+        assert res.structured_output["base_sha"] == _head(worktree)
+        assert res.structured_output["baseline"].startswith("isolated worktree off ")
+        assert "setup_reused_branch" not in [n["notice"] for n in res.execution_notices]
+        assert Path(project.runs.read_text().splitlines()[-1]) == worktree.resolve()
+
+
+class _ScratchInstallFails(_ContentProj):
+    """The install works in the task worktree and fails anywhere else."""
+
+    def install_cmd(self) -> list[str]:
+        return ["sh", "-c", 'case "$(pwd -P)" in */.worktrees/*) exit 0;; *) exit 3;; esac']
+
+
+class _ScratchOriginFails(_ContentProj):
+    """Outside the task worktree the toolchain resolves to someone else's directory."""
+
+    def worktree_origin_probes(self) -> list[tuple[str, list[str]]]:
+        return [("source", ["sh", "-c",
+                            'case "$(pwd -P)" in */.worktrees/*) pwd -P;; *) echo /usr;; esac'])]
+
+
+@pytest.mark.parametrize(("failing", "reason"), [
+    (_ScratchInstallFails, "install failed (rc=3)"),
+    (_ScratchOriginFails, "origin could not be verified"),
+    (None, "git worktree add failed"),
+])
+def test_unusable_scratch_checkout_records_no_baseline(
+    tmp_path, monkeypatch, failing, reason
+) -> None:
+    """Never fall back to the carried code: its failures would read as pre-existing."""
+    from adapters.execution import deterministic_setup
+
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    fork = _head(repo)
+    _commit(wt, "own.bad", "", "break a test")
+    project.runs.unlink()
+    if failing is not None:
+        project = failing(project.runs)
+    else:
+        real_git = deterministic_setup._git
+
+        def no_scratch(cwd: str, *args: str):
+            if args[:3] == ("worktree", "add", "--detach"):
+                return subprocess.CompletedProcess(args, 128, "", "disk full")
+            return real_git(cwd, *args)
+
+        monkeypatch.setattr(deterministic_setup, "_git", no_scratch)
+
+    res = DeterministicSetupRunner(project).dispatch(_wi())
+
+    assert res.status is ResultStatus.SUCCESS
+    out = res.structured_output
+    assert out["base_sha"] == fork  # the diff range is still right
+    assert out["baseline_captured"] is False and out["baseline_failures"] == []
+    assert reason in out["baseline"] and reason in _reuse_notice(res)["detail"]
+    assert out["baseline_lint"] == [] and reason in out["baseline_lint_note"]
+    assert [n["leg"] for n in res.execution_notices
+            if n["notice"] == "lint_baseline_not_captured"] == ["lint"]
+    assert not project.runs.exists()  # no suite run at all
+    assert _run_git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
+
+
+@pytest.mark.parametrize(("command", "notice_name"), [
+    ("merge-base", "setup_reused_branch"), ("log", "setup_base_unreadable"),
+])
+def test_unreadable_base_is_reported_never_guessed(
+    tmp_path, monkeypatch, command, notice_name
+) -> None:
+    from adapters.execution import deterministic_setup
+
+    _, wt, project = _reused_repo(tmp_path, monkeypatch)
+    _commit(wt, "own.bad", "", "break a test")
+    project.runs.unlink()
+    real_git = deterministic_setup._git
+
+    def failing_git(cwd: str, *args: str):
+        if args[0] == command:
+            raise subprocess.TimeoutExpired("git", 60)
+        return real_git(cwd, *args)
+
+    monkeypatch.setattr(deterministic_setup, "_git", failing_git)
+
+    res = DeterministicSetupRunner(project).dispatch(_wi())
+
+    assert res.status is ResultStatus.SUCCESS
+    out = res.structured_output
+    assert out["base_sha"] == "" and out["baseline_captured"] is False
+    assert not project.runs.exists()
+    notice = next(n for n in res.execution_notices if n["notice"] == notice_name)
+    assert "TimeoutExpired" in notice["detail"]
+
+
+def test_carried_commits_are_reported_when_intake_fails(tmp_path, monkeypatch) -> None:
+    repo, wt, project = _reused_repo(tmp_path, monkeypatch)
+    for i in range(22):
+        _commit(wt, "own.txt", f"{i}\n", f"own {i}")
+
+    class P(_ContentProj):
+        def worktree_origin_probes(self) -> list[tuple[str, list[str]]]:
+            return [("source", ["echo", "/usr"])]
+
+    res = DeterministicSetupRunner(P(project.runs)).dispatch(_wi())
+
+    assert res.status is ResultStatus.FAILURE
+    notice = _reuse_notice(res)
+    assert notice["base_sha"] == _head(repo)
+    assert notice["count"] == 22 and len(notice["commits"]) == 21  # 20 listed, then "more"
+    assert notice["commits"][-1] == "… (2 more)"

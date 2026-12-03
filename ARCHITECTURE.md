@@ -313,7 +313,11 @@ so its cost and failures are visible without restoring the old opaque quality lo
   re-runs just those ids once (#607, only when `test_unit_cmd(ids)` narrows); ones that pass
   move to `baseline_flaky`, the rest stay in `baseline_failures`, and the cached entry
   carries the split so sharers inherit it. Deterministic TEST records a failure in
-  `baseline_flaky` as flaky, never caused;
+  `baseline_flaky` as flaky, never caused. A REUSED branch that already holds commits from an
+  earlier attempt is measured from below them (#643): `base_sha` is its merge-base with trunk
+  plus the composed dependencies, the test and lint baselines run in a scratch checkout of
+  that commit (recorded as not captured when it cannot be used, never taken on the carried
+  code), and a `setup_reused_branch` notice lists the carried commits;
   `deterministic_test.py` runs the suite and
   classifies failures; `deterministic_deliver.py`
   pushes and opens/reuses the PR. Mechanical work is scripts, not model calls (an LLM asked
