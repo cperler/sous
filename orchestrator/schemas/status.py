@@ -33,6 +33,7 @@ from .enums import (
     StageStatus,
     TaskState,
 )
+from .work import Metered
 
 
 class _StatusModel(BaseModel):
@@ -119,8 +120,9 @@ class StageRecord(_StatusModel):
     # row in apply_result so the renderers (_cost_cell, render_progress' cost-to-date,
     # render_completion_note) can say ``unmetered`` instead. Additive field defaulting to
     # True: pre-#319 task docs load as metered — the same reading they already got — so no
-    # SCHEMA_VERSION bump is needed.
-    metered: bool = True
+    # SCHEMA_VERSION bump is needed. "estimated" (#616) is a floor priced from the stream of a
+    # call that died before its final usage report (see ``schemas.work.Metered``).
+    metered: Metered = True
     input_tokens: int | None = None
     output_tokens: int | None = None
     error: str | None = None

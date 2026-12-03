@@ -222,6 +222,7 @@ def _dispatch_sub(
         # #557: the per-model session report, priced per model by the ledger.
         model_usage=raw.model_usage,
         provider_session_cost_usd=raw.provider_session_cost_usd,
+        estimated_usage=raw.estimated_usage,
     )
 
 
@@ -440,7 +441,7 @@ def _panel_stream_files(sub_calls: list[SubCall]) -> dict | None:
 
 
 def _sum_usage(sub_calls: list[SubCall]) -> TokenUsage:
-    return sum((c.usage for c in sub_calls), TokenUsage())
+    return sum((c.total_usage for c in sub_calls), TokenUsage())
 
 
 def _notice(kind: str, detail: str, **extras: int) -> dict[str, object]:

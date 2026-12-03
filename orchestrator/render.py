@@ -11,6 +11,7 @@ from __future__ import annotations
 from .benchmark_gate import format_metric_rows
 from .schemas.enums import STAGE_ORDER, ExecutionMode, Stage, StageStatus
 from .schemas.status import CarriedReviewFiling, ReviewFixup, StageRecord, Task
+from .schemas.work import ESTIMATED
 from .stream_probe import looks_like_event_stream, readable_text_from_stream
 
 # Effort rows read high→low (then the effort-less '(default)' bucket, then any unknown
@@ -29,7 +30,8 @@ def _cost_cell(rec: StageRecord) -> str:
     per-stage cost in-session, so it records 0.0 — render that as ``n/a`` rather than
     ``$0.0000``. Metered lanes (headless/codex) show the real figure — UNLESS that stage's
     own usage was never recoverable (#319: an attempt killed before its provider printed a
-    usage report), in which case its 0.0 is an unknown and prints as ``n/a (unmetered)``. The
+    usage report), in which case its 0.0 is an unknown and prints as ``n/a (unmetered)``. One
+    priced from its stream instead (#616) is a floor and prints as ``≥$X est.``. The
     ENGINE lane is checked first and unconditionally: it runs no model, so its $0 is a true
     measurement no matter what the flag says."""
     if rec.lane is ExecutionMode.ENGINE:
@@ -38,25 +40,45 @@ def _cost_cell(rec: StageRecord) -> str:
         return "n/a"
     if not rec.metered:
         return "n/a (unmetered)"
-    return f"${rec.cost_usd:.4f}" if isinstance(rec.cost_usd, (int, float)) else "—"
+    if not isinstance(rec.cost_usd, (int, float)):
+        return "—"
+    return f"≥${rec.cost_usd:.4f} est." if rec.metered == ESTIMATED else f"${rec.cost_usd:.4f}"
 
 
-def aggregate_cost_cell(cost: float | None, unmetered: int, invocations: int) -> str:
+def aggregate_cost_cell(
+    cost: float | None, unmetered: int, invocations: int, estimated: int = 0
+) -> str:
     """Cost cell for an AGGREGATE of ledger rows (a by-effort group, a whole run) — the
     table-cell sibling of ``render_cost_summary``'s prose caveat (#319/#331).
 
     An unmetered row contributes ``cost_usd: 0.0`` to whatever bucket it lands in, so a bare
     ``$0.0000`` from a bucket that is all-unmetered reads as "free" and a bare ``$1.23`` from
-    a partly-unmetered bucket reads as exact when it is only a floor. Three cases:
+    a partly-unmetered bucket reads as exact when it is only a floor. Four cases:
     everything metered → the plain figure; some unmetered → ``≥$X`` (a floor); all unmetered
-    → ``n/a (unmetered)`` (unknown, NOT $0)."""
+    → ``n/a (unmetered)`` (unknown, NOT $0); some estimated (#616) → ``≥$X est.``, a
+    floor that does include those calls."""
     if not isinstance(cost, (int, float)):
         return "—"
     if unmetered and invocations and unmetered >= invocations:
         return "n/a (unmetered)"
+    if estimated:
+        return f"≥${cost:.4f} est."
     if unmetered:
         return f"≥${cost:.4f}"
     return f"${cost:.4f}"
+
+
+def _estimate_caveat(summary: dict) -> list[str]:
+    """Disclosure line when a run total includes estimated calls (#616); silent otherwise."""
+    calls = summary.get("estimated_calls") or 0
+    if not calls:
+        return []
+    return [
+        f"- ⚠️ Includes an estimate: {calls} call(s), "
+        f"**${summary.get('estimated_cost_usd') or 0.0:.4f}** of the total, ended before the "
+        f"provider's final usage report and were priced from the usage in their streams. "
+        f"Streamed output counts read low, so this is a floor.",
+    ]
 
 
 def _effort_cell(rec: StageRecord) -> str:
@@ -125,15 +147,18 @@ def render_cost_summary(run_id: str, summary: dict, budget: dict | None = None) 
         f"- Invocations: **{invocations}**",
         cost_line,
     ]
+    lines += _estimate_caveat(summary)
     lines += _accounting_caveat(summary.get("accounting") or {})
     if budget:
         b = budget.get("budget_usd") or 0.0
         spent = budget.get("spent_usd") or 0.0
         frac = budget.get("fraction") or 0.0
         state = "⛔ EXHAUSTED" if budget.get("exhausted") else "within budget"
+        estimated = budget.get("estimated_usd") or 0.0
+        incl = f"; ${estimated:.4f} of the spend is estimated" if estimated else ""
         lines.append(
             f"- Budget (metered): **${spent:.4f} / ${b:.4f}** "
-            f"({frac * 100:.0f}% used — {state}; ${budget.get('remaining_usd') or 0.0:.4f} remaining)"
+            f"({frac * 100:.0f}% used — {state}; ${budget.get('remaining_usd') or 0.0:.4f} remaining{incl})"
         )
     wall_s = summary.get("total_wall_s") or 0.0
     if wall_s:
@@ -207,6 +232,7 @@ def render_cost_report(run_id: str, analysis: dict) -> str:
         f"# Cost report — {run_id}",
         "",
         total_line,
+        *_estimate_caveat(analysis),
         *_accounting_caveat(analysis.get("accounting") or {}),
         "",
         "## Session-reuse win",
@@ -256,12 +282,14 @@ def render_by_effort(run_id: str, agg: list[dict]) -> str:
         "| Stage | Effort | Model | Calls | Cost (USD) | Avg dur (s) | Retry rate | Failure rate |",
         "|---|---|---|---:|---:|---:|---:|---:|",
     ]
-    unmetered_total = 0
+    unmetered_total = estimated_total = 0
     for g in agg:
         unmetered = int(g.get("unmetered") or 0)
         unmetered_total += unmetered
+        estimated = int(g.get("estimated") or 0)
+        estimated_total += estimated
         cost_cell = aggregate_cost_cell(
-            g.get("cost_usd") or 0.0, unmetered, int(g.get("invocations") or 0)
+            g.get("cost_usd") or 0.0, unmetered, int(g.get("invocations") or 0), estimated
         )
         lines.append(
             f"| `{g.get('stage', 'unknown')}` | `{g.get('effort', '(default)')}` | "
@@ -277,6 +305,13 @@ def render_by_effort(run_id: str, agg: list[dict]) -> str:
             f"subscription, or a call that died before reporting usage). They contribute "
             f"$0 to their group, so a `≥$` cost is a FLOOR and `n/a (unmetered)` means "
             f"unknown, not free._",
+        ]
+    if estimated_total:
+        lines += [
+            "",
+            f"_⚠️ {estimated_total} call(s) in this table are estimated: they ended before the "
+            f"provider's final usage report and were priced from their streams. Their spend IS "
+            f"in the cost, as a floor (`≥$X est.`)._",
         ]
     lines += ["", "_Priced from the single model table; raw rows in `stage-costs.jsonl`._", ""]
     return "\n".join(lines)
@@ -906,21 +941,24 @@ def _tokens_cell(value: int | None) -> str:
 def _total_cost_line(task: Task, cost_total: dict | None) -> str:
     """The note's one-line task total (#524), under the stage table.
 
-    Prefers ``cost_total`` — the ledger roll-up ``{usd, invocations, unmetered_calls}`` the
+    Prefers ``cost_total`` — the ledger roll-up (``notification_facts.cost_rollup``) the
     engine also puts in the notification payload — because the ledger sees EVERY attempt,
     while a ``StageRecord`` keeps only its latest; the note and the alert therefore quote the
     same figure. Without it (a hand-built task, a failed ledger read) the per-stage records
-    are summed instead. Either way an unmetered call makes the figure a floor and says so
-    (#319), never a confident total."""
+    are summed instead. Either way an unmetered (#319) or estimated (#616) call makes the
+    figure a floor and says so, never a confident total."""
     if isinstance(cost_total, dict) and isinstance(cost_total.get("usd"), (int, float)):
         calls = int(cost_total.get("invocations") or 0)
         unmetered = int(cost_total.get("unmetered_calls") or 0)
-        line = f"**Total:** {aggregate_cost_cell(cost_total['usd'], unmetered, calls)}"
+        estimated = int(cost_total.get("estimated_calls") or 0)
+        line = f"**Total:** {aggregate_cost_cell(cost_total['usd'], unmetered, calls, estimated)}"
         line += f" over {calls} model call(s)"
         if unmetered:
             line += f"; {unmetered} call(s) unmetered, so the total is a floor"
+        if estimated:
+            line += f"; {estimated} call(s) estimated from a cut-off stream, also a floor"
         return line
-    total, measured, unmetered_stages = 0.0, 0, 0
+    total, measured, unmetered_stages, estimated = 0.0, 0, 0, 0
     for rec in task.stages.values():
         if rec.lane is None:
             continue
@@ -929,11 +967,15 @@ def _total_cost_line(task: Task, cost_total: dict | None) -> str:
         elif isinstance(rec.cost_usd, (int, float)):
             total += rec.cost_usd
             measured += 1
+            estimated += rec.metered == ESTIMATED
     if not measured and not unmetered_stages:
         return "**Total:** —"
-    line = f"**Total:** {aggregate_cost_cell(total, unmetered_stages, measured + unmetered_stages)}"
+    cell = aggregate_cost_cell(total, unmetered_stages, measured + unmetered_stages, estimated)
+    line = f"**Total:** {cell}"
     if unmetered_stages:
         line += f"; {unmetered_stages} stage(s) unmetered, so the total is a floor"
+    if estimated:
+        line += f"; {estimated} stage(s) estimated from a cut-off stream, also a floor"
     return line
 
 
@@ -1189,7 +1231,8 @@ def render_progress(task: Task, *, now: str | None = None) -> str:
     elapsed wall time, and metered cost-to-date summed across the recorded stages. A stage
     whose usage was never recoverable (#319) is excluded from that sum and counted
     separately, so "Cost to date" reads as a floor rather than a false total when the
-    run's costliest attempt happens to be the one that failed. ``now`` (ISO) overrides the
+    run's costliest attempt happens to be the one that failed. An estimated stage (#616) IS in
+    the sum, and the line says so. ``now`` (ISO) overrides the
     elapsed clock for deterministic tests."""
     state = task.state.value.replace("_", " ")
     lines = [
@@ -1212,6 +1255,7 @@ def render_progress(task: Task, *, now: str | None = None) -> str:
     total = 0.0
     metered = False
     unmetered_stages = 0
+    estimated_stages = 0
     for stage in task.pipeline:
         rec = task.stages[stage]
         if rec.status is StageStatus.COMPLETED and rec.lane is ExecutionMode.INTERACTIVE:
@@ -1222,6 +1266,7 @@ def render_progress(task: Task, *, now: str | None = None) -> str:
         elif isinstance(rec.cost_usd, (int, float)):
             total += rec.cost_usd
             metered = True
+            estimated_stages += rec.metered == ESTIMATED
     if metered and unmetered_stages:
         cost_str = (f"${total:.4f} metered (+{unmetered_stages} unmetered stage(s) of "
                     f"UNKNOWN cost — the true total is higher)")
@@ -1231,6 +1276,8 @@ def render_progress(task: Task, *, now: str | None = None) -> str:
         cost_str = f"n/a — {unmetered_stages} unmetered stage(s), cost unknown (not $0)"
     else:
         cost_str = "—"
+    if estimated_stages:
+        cost_str += f" (includes {estimated_stages} stage(s) estimated from a cut-off stream — a floor)"
     lines.append(f"- **Cost to date:** {cost_str}")
 
     elapsed = _elapsed_min(task.created_at, now)

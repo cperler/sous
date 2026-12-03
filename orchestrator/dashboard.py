@@ -63,6 +63,7 @@ from .schemas.enums import (
     TERMINAL_TASK_STATES,
     Stage,
 )
+from .schemas.work import ESTIMATED, Metered
 from .stream_probe import find_current_stream
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -443,6 +444,7 @@ def _reduced_row(
         "progress": {},
         "cost_usd": None,
         "unmetered_calls": None,
+        "estimated_calls": None,
         "total_invocations": None,
         "budget": None,
         "last_event_age_s": None,
@@ -576,6 +578,7 @@ def _cost_bucket() -> dict:
         "cost_usd": 0.0,
         "calls": 0,
         "unmetered_calls": 0,
+        "estimated_calls": 0,
         "input_tokens": 0,
         "output_tokens": 0,
     }
@@ -586,6 +589,8 @@ def _add_row(bucket: dict, row: dict) -> None:
     bucket["calls"] += 1
     if row.get("metered") is False:
         bucket["unmetered_calls"] += 1
+    elif row.get("metered") == ESTIMATED:
+        bucket["estimated_calls"] += 1
     bucket["input_tokens"] += int(row.get("input_tokens") or 0)
     bucket["output_tokens"] += int(row.get("output_tokens") or 0)
 
@@ -600,7 +605,8 @@ def _cost_breakdown(rows: list[dict]) -> tuple[dict, dict[tuple[str, str], dict]
 
     Every bucket carries its unmetered-call count next to the dollars (#331): an unmetered
     call sums in at $0, so each level — run, task, stage — needs its own count to say
-    whether its figure is exact, a floor, or unknown. Token counts ride along because a
+    whether its figure is exact, a floor, or unknown. An estimated call (#616) is counted
+    the same way, but its spend IS in the dollars. Token counts ride along because a
     zero-dollar interactive stage can still be compared by volume."""
     total = _cost_bucket()
     by_task: dict[str, dict] = {}
@@ -717,11 +723,12 @@ def _stage_progress(task: Task, stage_costs: dict, *, now_epoch: float) -> list[
         ledger = stage_costs.get(name)
         if ledger is not None:
             cost: float | None = ledger["cost_usd"]
-            metered = ledger["unmetered_calls"] == 0
             calls, unmetered = ledger["calls"], ledger["unmetered_calls"]
+            estimated = ledger["estimated_calls"]
+            metered: Metered = False if unmetered else (ESTIMATED if estimated else True)
         else:
             cost, metered = rec.cost_usd, rec.metered
-            calls, unmetered = 0, 0
+            calls, unmetered, estimated = 0, 0, 0
         entry: dict = {
             "stage": name,
             "status": status,
@@ -731,6 +738,7 @@ def _stage_progress(task: Task, stage_costs: dict, *, now_epoch: float) -> list[
             "metered": metered,
             "calls": calls,
             "unmetered_calls": unmetered,
+            "estimated_calls": estimated,
             "duration_s": duration,
             # What a failed stage reported, first line only (#525) — the cause the
             # "needs you" band prints for a failed task.
@@ -1147,6 +1155,7 @@ def _run_row(
         # text board, the web skin) can qualify the figure instead of printing a confident
         # dollar amount for a run whose spend is partly or wholly unknown.
         "unmetered_calls": int(cost.get("unmetered_calls") or 0),
+        "estimated_calls": int(cost.get("estimated_calls") or 0),  # #616: in the total, a floor
         "total_invocations": int(cost.get("total_invocations") or 0),
         # The same qualification for the OTHER way this figure can mislead: a run priced
         # under the pre-#350 regime is ~20x overstated and byte-compatible with a current
@@ -1191,9 +1200,9 @@ def _run_row(
 #                             seconds_since_event, line, and when waiting blocked_by,
 #                             files or test_slot}, depends_on, waiting_on}
 #   stage strip               runs[].tasks[].stages[].{stage, status, attempt, cost_usd,
-#                             metered, unmetered_calls, duration_s, error}
+#                             metered, unmetered_calls, estimated_calls, duration_s, error}
 #   cost band                 runs[].cost_breakdown.{cost_usd, calls, unmetered_calls,
-#                             input_tokens, output_tokens, by_task{}, by_stage{}}
+#                             estimated_calls, input_tokens, output_tokens, by_task{}, by_stage{}}
 #   timeline                  runs[].recent_events[].{ts, task_id, level, sentence}
 #   degraded row              runs[].{degraded, unreadable, state, error.{type, message}}
 
@@ -1345,6 +1354,7 @@ def dashboard_snapshot(
     counts: dict[str, int] = {}
     total_spend = 0.0
     unmetered_calls = 0
+    estimated_calls = 0
     total_invocations = 0
     legacy_accounting_rows = 0
     legacy_accounting_runs = 0
@@ -1353,6 +1363,7 @@ def dashboard_snapshot(
         if isinstance(row.get("cost_usd"), (int, float)):
             total_spend += row["cost_usd"]
         unmetered_calls += row.get("unmetered_calls") or 0
+        estimated_calls += row.get("estimated_calls") or 0
         total_invocations += row.get("total_invocations") or 0
         if row.get("legacy_accounting_rows"):
             legacy_accounting_rows += row["legacy_accounting_rows"]
@@ -1363,6 +1374,7 @@ def dashboard_snapshot(
         "usage": _read_usage(usage_reader),
         "total_spend_usd": round(total_spend, 4),
         "unmetered_calls": unmetered_calls,
+        "estimated_calls": estimated_calls,
         "total_invocations": total_invocations,
         # A board-wide total spanning two pricing regimes is not a number anyone should act
         # on. Count the runs it came from so the skin can say so rather than print it flat.

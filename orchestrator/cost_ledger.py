@@ -13,6 +13,11 @@ itself the single call and the row is exactly what it always was — unless that
 billed several models (#557: the claude CLI's ``modelUsage`` names every model a stage's
 subagents and internal calls ran on), in which case each model gets its own row.
 
+A call killed before its final usage report is priced from the usage its stream's messages
+carried, when they carried any (#616). Its rows say ``metered: "estimated"``, distinct from a
+measured ``true`` and an unknown ``false``; they count toward every total and the budget, as a
+floor, and each aggregate here reports how much of its figure is estimated.
+
 Pricing is authoritative: the cost written is computed from the engine's single
 ``model_table`` (the same table used everywhere), NOT from the runner-supplied
 ``StageResult.cost_usd`` (nor a ``SubCall``'s self-reported usage pricing). A runner
@@ -44,7 +49,7 @@ from pathlib import Path
 
 from .model_table import DEFAULT_MODEL_TABLE, ModelTable
 from .schemas.enums import STAGE_ORDER
-from .schemas.work import StageResult, TokenUsage
+from .schemas.work import ESTIMATED, Metered, StageResult, TokenUsage
 from .status_store import file_lock
 
 # Pipeline-execution rank for a stage's string value (#154): lets by_effort() order
@@ -204,6 +209,7 @@ class CostLedger:
                     usage=sub.usage,
                     model_usage=sub.model_usage,
                     session_cost=sub.provider_session_cost_usd,
+                    estimated_usage=sub.estimated_usage,
                     # A panel sub-call runs in its own fresh session (never resumed by a
                     # later stage), so its cumulative report IS its own spend.
                     session=None,
@@ -220,6 +226,7 @@ class CostLedger:
                 usage=result.token_usage,
                 model_usage=result.model_usage,
                 session_cost=result.provider_session_cost_usd,
+                estimated_usage=result.estimated_usage,
                 session=result.session_ref,
                 duration_s=duration_s,
                 schema_retries=result.schema_retries,
@@ -265,6 +272,7 @@ class CostLedger:
         usage: TokenUsage,
         model_usage: dict[str, TokenUsage] | None,
         session_cost: float | None,
+        estimated_usage: dict[str, TokenUsage] | None,
         session: str | None,
         duration_s: float | None,
         schema_retries: int,
@@ -287,23 +295,35 @@ class CostLedger:
         and summing it per model would over-count). The routed row also carries
         ``provider_session_cost_usd`` (the CLI's cumulative ``total_cost_usd``) and
         ``provider_cost_usd`` (its delta for this call, or None when the session's earlier
-        spend was recorded without one), which the engine cross-checks against the price."""
-        if not model_usage:
+        spend was recorded without one), which the engine cross-checks against the price.
+
+        ``estimated_usage`` (#616) is the part of the call no report covers, already the call's
+        own spend, so it is added per model on top of the (de-cumulated) report. Every row of
+        such a call is ``metered: "estimated"`` and carries NO provider figure: the provider
+        never stated one for this call."""
+        estimated = bool(estimated_usage)
+        if not model_usage and not estimated:
             return [self._row(
                 result, model=model, usage=self._stage_usage(result, usage),
                 duration_s=duration_s, schema_retries=schema_retries, phase=phase,
                 usage_recovered=usage_recovered,
             )]
-        deltas, provider_cost = self._session_deltas(
-            result.work_item_id, session, model_usage, session_cost
-        )
+        provider_cost: float | None = None
+        if model_usage:
+            deltas, provider_cost = self._session_deltas(
+                result.work_item_id, session, model_usage, session_cost
+            )
+        else:
+            deltas = {model: self._stage_usage(result, usage)}
+        for name, tokens in (estimated_usage or {}).items():
+            deltas[name] = deltas.get(name, TokenUsage()) + tokens
         routed = self._row(
             result, model=model, usage=deltas.pop(model, TokenUsage()),
             duration_s=duration_s, schema_retries=schema_retries, phase=phase,
-            usage_recovered=usage_recovered,
+            usage_recovered=usage_recovered, estimated=estimated,
         )
-        routed["provider_session_cost_usd"] = session_cost
-        routed["provider_cost_usd"] = provider_cost
+        routed["provider_session_cost_usd"] = None if estimated else session_cost
+        routed["provider_cost_usd"] = None if estimated else provider_cost
         rows = [routed]
         for other in sorted(deltas):
             if deltas[other].total() == 0:
@@ -311,6 +331,7 @@ class CostLedger:
             row = self._row(
                 result, model=other, usage=deltas[other], duration_s=None,
                 schema_retries=0, phase=phase, usage_recovered=usage_recovered,
+                estimated=estimated,
             )
             row["secondary_model"] = True
             rows.append(row)
@@ -335,19 +356,29 @@ class CostLedger:
         means the CLI did not carry the session's counters across the resume; the report
         is then this call's own and is taken whole. The provider cost is None when prior
         rows exist but none recorded a cumulative figure (they predate #557), because
-        there is no baseline to subtract."""
+        there is no baseline to subtract.
+
+        An estimated row (#616) is the spend of a killed call, which the CLI DOES include in
+        the session's next cumulative report. Its tokens net out like any prior row's, and its
+        cost comes off the provider delta too, so both sides of the price cross-check describe
+        this call alone. Whatever the estimate missed (its low output count) lands here."""
         prior: dict[str, TokenUsage] = {}
         last_session_cost: float | None = None
-        saw_prior = False
+        saw_prior = False  # a prior row the provider itself reported (not an estimate)
+        estimated_since = 0.0  # estimated spend since ``last_session_cost`` was reported
         if session:
             for row in self.rows():
                 if row.get("session_ref") != session or row.get("work_item_id") == work_item_id:
                     continue
-                saw_prior = True
                 name = str(row.get("model", "unknown"))
                 prior[name] = prior.get(name, TokenUsage()) + _row_usage(row)
+                if row.get("metered") == ESTIMATED:
+                    estimated_since += row.get("cost_usd") or 0.0
+                    continue
+                saw_prior = True
                 if isinstance(row.get("provider_session_cost_usd"), int | float):
                     last_session_cost = float(row["provider_session_cost_usd"])
+                    estimated_since = 0.0
         reset = (
             session_cost is not None
             and last_session_cost is not None
@@ -361,10 +392,11 @@ class CostLedger:
         }
         if session_cost is None:
             provider_cost = None
-        elif not saw_prior or reset:
+        elif reset:
             provider_cost = round(session_cost, 6)
-        elif last_session_cost is not None:
-            provider_cost = round(max(0.0, session_cost - last_session_cost), 6)
+        elif last_session_cost is not None or not saw_prior:
+            baseline = (last_session_cost or 0.0) + estimated_since
+            provider_cost = round(max(0.0, session_cost - baseline), 6)
         else:
             provider_cost = None
         return deltas, provider_cost
@@ -464,6 +496,7 @@ class CostLedger:
         schema_retries: int,
         phase: str | None,
         usage_recovered: bool = True,
+        estimated: bool = False,
     ) -> dict:
         """Build one ledger row for a single model call within ``result``.
 
@@ -482,7 +515,7 @@ class CostLedger:
         # the deterministic engine lane (genuinely $0) stay metered=True. Renderers use
         # this to say "n/a / unmetered" instead of a confident $0.0000.
         tokens_seen = usage.total()
-        metered = not (
+        metered: Metered = not (
             result.lane_used.execution_mode.value == "interactive" and tokens_seen == 0
         )
         # #319: the SAME honesty rule for a call whose usage could not be read at all — a
@@ -494,6 +527,8 @@ class CostLedger:
         if not usage_recovered:
             priced = False
             metered = False
+        elif estimated:  # #616: known to have cost at least this much
+            metered = ESTIMATED
         row = {
             "ts": result.completed_at,
             "run_id": result.run_id,
@@ -547,8 +582,9 @@ class CostLedger:
         pure sum of the rows on disk, so ``view["cost_usd"] == Σ rows``. Token/retry
         counts sum likewise; ``duration_s`` stays the ENGINE-measured dispatch wall time
         (summing sub-call durations would over-count concurrent finders). ``priced`` /
-        ``metered`` are ``all(...)``: one unpriced or unmetered sub-call means the
-        aggregate understates the dispatch, and saying so is the honest direction."""
+        ``metered`` take the weakest row's value: one unpriced, unmetered or estimated (#616)
+        sub-call means the aggregate understates the dispatch, and saying so is the honest
+        direction."""
         view = self._row(
             result,
             model=result.model,
@@ -573,7 +609,7 @@ class CostLedger:
                 # warning names where the money went without a ledger re-read.
                 "by_model": _cost_by_model(rows),
                 "priced": all(r["priced"] for r in rows),
-                "metered": all(r["metered"] for r in rows),
+                "metered": _weakest_metered(rows),
                 "schema_retries": sum(r["schema_retries"] for r in rows),
                 # How many ledger rows this dispatch actually wrote — present only on the
                 # (non-persisted) view, so a caller can tell an aggregate from a real row.
@@ -637,6 +673,9 @@ class CostLedger:
           (always $0) cost of rows the engine ran with no model call (``lane == "engine"``),
           so the deterministic-stage cost win is a visible line item, not a ledger scan.
 
+        ``estimated_calls``/``estimated_cost_usd`` (#616) say how much of the total was priced
+        from the stream of a call that died before its final report: included, as a floor.
+
         Accepts pre-read ``rows`` so a caller (engine.status) reads the JSONL once
         and shares it. Tolerant of a malformed/partial row via ``.get`` defaults."""
         rows = self.rows() if rows is None else rows
@@ -687,6 +726,7 @@ class CostLedger:
             "total_cost_usd": round(total_cost, 6),
             "total_invocations": total_invocations,
             "unmetered_calls": unmetered_calls,
+            **estimated_share(rows),
             "total_wall_s": round(total_wall_s, 1),
             "by_model": by_model,
             "by_effort_spend": by_effort_spend,
@@ -753,7 +793,8 @@ class CostLedger:
         return self.summary()["total_cost_usd"]
 
     def metered_spend(self, rows: list[dict] | None = None) -> float:
-        """USD spent on METERED rows only — the honest figure a budget gate checks (#34).
+        """USD spent on METERED and ESTIMATED rows — the honest figure a budget gate checks
+        (#34). An estimate (#616) is a floor on spend that really happened, so it counts.
 
         Unmetered interactive rows record $0 (they carry no per-call usage), so they add
         nothing anyway; excluding them explicitly keeps the budget semantics honest — a
@@ -795,6 +836,8 @@ class CostLedger:
           ``cost_usd`` that is a FLOOR, not a measurement; ``unmetered == invocations``
           means the group's spend is entirely unknown. Renderers must say so rather than
           print a bare, confident dollar figure.
+        * ``estimated`` — rows priced from the stream of a call killed before its final usage
+          report (#616). Their spend IS in ``cost_usd``, as a floor.
         * ``total_duration_s`` / ``avg_duration_s`` — wall time summed and averaged
         * ``retries`` / ``retry_rate`` — rows that are re-dispatches (``attempt > 0``)
         * ``failures`` / ``failure_rate`` — rows whose status is a real failure, using the
@@ -842,6 +885,7 @@ class CostLedger:
                     "invocations": 0,
                     "cost_usd": 0.0,
                     "unmetered": 0,
+                    "estimated": 0,
                     "total_duration_s": 0.0,
                     "retries": 0,
                     "failures": 0,
@@ -854,6 +898,8 @@ class CostLedger:
             # why the count has to travel with the group (#331).
             if row.get("metered") is False:
                 g["unmetered"] += 1
+            elif row.get("metered") == ESTIMATED:
+                g["estimated"] += 1
             g["total_duration_s"] += row.get("duration_s") or 0.0
             if (row.get("attempt") or 0) > 0:
                 g["retries"] += 1
@@ -895,7 +941,8 @@ class CostLedger:
         ``unmetered_calls``/``total_invocations`` (#319, mirroring ``summary()``): a row
         whose usage was never recoverable still contributes its ``cost_usd: 0.0`` to
         ``total_cost_usd`` like any other row, so a caller (``render_cost_report``) needs
-        the unmetered count to say the total is a floor, not a complete figure."""
+        the unmetered count to say the total is a floor, not a complete figure.
+        ``estimated_calls``/``estimated_cost_usd`` mirror ``summary()`` too (#616)."""
         rows = self.rows() if rows is None else rows
 
         def _bump(d: dict, key: str, cost: float, ci: int, co: int, cr: int, cw: int) -> None:
@@ -964,6 +1011,7 @@ class CostLedger:
             "total_cost_usd": round(total_cost, 6),
             "total_invocations": total_invocations,
             "unmetered_calls": unmetered_calls,
+            **estimated_share(rows),
             "accounting": self.accounting(rows),
             "by_stage": by_stage,
             "by_task": by_task,
@@ -982,6 +1030,21 @@ class CostLedger:
                 "unpriced_models": sorted(unpriced),
             },
         }
+
+
+def estimated_share(rows: list[dict]) -> dict:
+    """``{estimated_calls, estimated_cost_usd}``: how much of a total over ``rows`` is an
+    estimate (#616), so whoever shows that total can say so."""
+    costs = [row.get("cost_usd") or 0.0 for row in rows if row.get("metered") == ESTIMATED]
+    return {"estimated_calls": len(costs), "estimated_cost_usd": round(sum(costs), 6)}
+
+
+def _weakest_metered(rows: list[dict]) -> Metered:
+    """The ``metered`` value of an aggregate: unknown beats estimated beats measured."""
+    values = [r["metered"] for r in rows]
+    if not all(values):
+        return False
+    return ESTIMATED if ESTIMATED in values else True
 
 
 def _row_usage(row: dict) -> TokenUsage:

@@ -455,7 +455,11 @@ so its cost and failures are visible without restoring the old opaque quality lo
   model/attempt does not answer the outstanding dispatch is refused (`ContractError`) and
   audited as a warning-grade `result_rejected` event — never folded silently (#311). Cost
   is computed from the engine's own
-  `model_table`, never the runner's self-report (`orchestrator/cost_ledger.py`).
+  `model_table`, never the runner's self-report (`orchestrator/cost_ledger.py`). A headless
+  claude call killed before its final usage report is priced from the per-message usage in its
+  stream, and its row says `metered: "estimated"` (#616). It counts toward the run total and
+  `--budget-usd`, as a floor (streamed output counts read low), and every total that includes
+  one says so. With no usable usage in the stream the row stays `metered: false`, cost unknown.
 - **Context plane.** Stages hand data forward through an engine-owned whitelist, not free
   text: `CONTEXT_KEYS` in `state_machine.py` names exactly which structured keys each stage
   folds into `task.context` (e.g. intake → `branch`/`worktree`/`baseline_failures`/
@@ -888,7 +892,7 @@ than overwriting the earlier pass's.
   links, current stage and time in it, model, stream active/stalled/none (or waiting, naming the
   tasks and shared files, when parked at the same-file gate; #538), a per-stage list with
   status and cost, dependencies and what the task waits on), a plain-words driver summary, a
-  cost breakdown by task and stage with unmetered counts, and recent events as sentences;
+  cost breakdown by task and stage with unmetered and estimated counts, and recent events as sentences;
   attention items (blocked, parked, paused, failed task, budget, unreadable, stale) carry the
   exact commands that resolve them. `dashboard_render.py` renders it for the console in the
   order an operator asks — needs you, running now, progress by project, cost with account
