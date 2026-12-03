@@ -109,7 +109,11 @@ must tell the human that, and verify liveness yourself rather than waiting to be
 - Poll `status` when you want to know where it is; `driver.alive` + `heartbeat_age_s` (#323)
   are authoritative, and `<run dir>/driver.log` holds the stdout the notification would have
   carried.
-- Killing it is now manual: `kill <pid>` from the `driver.jsonl` start record.
+- Killing it is now manual: `kill <pid>`, with the pid from the `driver.jsonl` start record. The
+  driver ends its own model stages, tests and installs first (#601), so allow it up to about 10
+  seconds; a second `kill` skips the wait. Its `driver_exit` record says how many it ended and
+  names any that survived (`children_surviving`, `children_error`). Never start with `kill -9`:
+  the driver cannot catch it, so its children keep running.
 
 **(b) Handed to the human to run in the foreground.** Prefer this when the human said they
 want to run it themselves, when the batch is long enough to outlive the session, or when it
