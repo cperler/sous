@@ -26,6 +26,10 @@ def _advance_to_review(eng, run="r1", task="t1", intake=None):
         work = eng.next_work(run, task)
         if work.stage is Stage.INTAKE and intake is not None:
             eng.record(run, make_result(work, structured_output=intake))
+        elif work.stage is Stage.IMPLEMENT:
+            # Some of these worktrees are real and hold no task commit, so claim no files (#590).
+            eng.record(run, make_result(work, structured_output={
+                "files_changed": [], "summary": "done", "committed": True}))
         else:
             eng.record(run, make_result(work))
     w = eng.next_work(run, task)

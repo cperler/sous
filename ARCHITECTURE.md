@@ -260,6 +260,22 @@ so its cost and failures are visible without restoring the old opaque quality lo
   completion-time PR check (`completion_pr_invalid`) stays as the backstop for what
   this cannot see, such as a PR closed or retargeted after DELIVER.
 
+- **A stage's reported work must be on the branch (#590, #543).** A stage can report a change
+  that never landed (the edit did not apply, the commit printed "nothing to commit"), and later
+  stages trust the report. So the engine checks IMPLEMENT, SIMPLIFY, OPTIMIZE, TEST and DELIVER
+  with git before it absorbs a success (`Engine._stage_claim_gate`). Only structured fields are
+  claims: `files_changed`, `commits` (the SHAs the stage made), and the runner's checkpoint SHA.
+  Prose is never read, and a TEST that only ran tests reports neither field and passes. Two
+  checks run. Listed files need at least one commit since the previous checkpoint, and every
+  reported SHA must be an ancestor of HEAD. A confirmed false claim fails the stage
+  (warning-grade `stage_claim_false`), and the ordinary retry is told what did not land. It
+  spends the normal budget and is never classified as infra. When git cannot answer, the stage
+  stands with a warning-grade `stage_claim_unverified`. IMPLEMENT keeps three outcomes apart: a
+  `blocked_reason` parks the task (#707); `committed: false` over a clean worktree is a pass
+  with nothing to add, which may end the task as `no_change_needed` (#682); anything else that
+  lists files with no commit is a false claim. The check runs before OPTIMIZE's benchmark gate,
+  so a commit the engine itself reverts is never blamed on the stage.
+
 - **DELIVER's PR must target the project's base branch (#667).** A dependent task's worktree is
   cut from its dependency's branch, and a PR opened against that branch merges nowhere useful and
   closes no issue. `base_sync.base_branch_name` resolves the base the engine already syncs the

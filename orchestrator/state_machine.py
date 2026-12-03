@@ -749,6 +749,73 @@ def deliver_push_mismatch(checkpoint_sha: str, remote_sha: str | None, branch: s
     )
 
 
+# #590: the stages that commit, so the ones whose reported work must be on the branch. INTAKE is
+# absent: it creates the branch, and has no worktree in the task context yet.
+CLAIM_CHECKED_STAGES: frozenset[Stage] = frozenset(
+    {Stage.IMPLEMENT, Stage.SIMPLIFY, Stage.OPTIMIZE, Stage.TEST, Stage.DELIVER}
+)
+_MAX_CLAIMED_FILES_SHOWN = 10
+_SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+
+
+class StageClaims(NamedTuple):
+    """What a stage's output says it landed (#590). ``malformed`` holds the reported SHAs that
+    are not SHAs, shortened, so the engine can say it could not check them."""
+
+    files: list[str]
+    shas: list[str]
+    malformed: list[str]
+
+
+def stage_claims(result: StageResult) -> StageClaims:
+    """Read a result's structured claims: ``files_changed``, ``commits``, and the checkpoint
+    SHA the runner stamped. Prose is never read, so a stage that reports neither field claims
+    nothing. Tolerant of any shape a model returns. Only a bare hex string counts as a SHA,
+    which also keeps anything option-shaped away from git."""
+    out = result.structured_output or {}
+    raw_files, raw_commits = out.get("files_changed"), out.get("commits")
+    files = (
+        [f.strip() for f in raw_files if isinstance(f, str) and f.strip()]
+        if isinstance(raw_files, list) else []
+    )
+    reported = list(raw_commits) if isinstance(raw_commits, list) else []
+    if stamped := (result.checkpoint or {}).get("sha"):
+        reported.insert(0, stamped)
+    shas: list[str] = []
+    malformed: list[str] = []
+    for item in reported:
+        text = item.strip() if isinstance(item, str) else repr(item)
+        if not isinstance(item, str) or not _SHA_RE.fullmatch(text):
+            malformed.append(text[:80])
+        elif text not in shas:
+            shas.append(text)
+    return StageClaims(files, shas, malformed)
+
+
+def empty_range_reason(stage: Stage, files: Sequence[str], commit_range: str) -> str:
+    """Why a stage that reported ``files`` over a range with no commits fails (#590). It is the
+    retry's learning, so it says what did not land and what to do about it."""
+    shown = ", ".join(f[:200] for f in files[:_MAX_CLAIMED_FILES_SHOWN])
+    if len(files) > _MAX_CLAIMED_FILES_SHOWN:
+        shown += f" (+{len(files) - _MAX_CLAIMED_FILES_SHOWN} more)"
+    return (
+        f"stage claim check: {stage.value} reported changes to {shown}, but it added no commit "
+        f"to the branch ({commit_range} is empty), so none of that work landed. Redo the change, "
+        "commit it, and confirm with `git status` and `git log` that the commit is there. If "
+        "this pass has nothing to add, return files_changed=[]."
+    )
+
+
+def off_branch_reason(stage: Stage, sha: str, head: str) -> str:
+    """Why a stage that reported a commit missing from the branch fails (#590)."""
+    return (
+        f"stage claim check: {stage.value} reported commit {sha}, which is not on the branch "
+        f"(HEAD is {head}), so later stages would not have that work. Redo the change on the "
+        f"task branch, and confirm with `git merge-base --is-ancestor <sha> HEAD` that each "
+        "commit you report is there."
+    )
+
+
 def no_test_surface(task: Task) -> bool:
     """#41/#168: does this task have NO test surface for REVIEW's tests-meaningful judgment
     (#13/#541) to bite on?

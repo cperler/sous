@@ -113,6 +113,8 @@ def _finish(eng: Engine, task_id: str) -> list[Stage]:
     while (work := eng.next_work("r1", task_id)) is not None:
         stages.append(work.stage)
         out = eng.project.setup_task(task_id) if work.stage is Stage.INTAKE else None
+        if work.stage is Stage.IMPLEMENT:
+            eng.project.commit(task_id)  # the default output claims a file (#590)
         eng.record("r1", make_result(work, structured_output=out))
     return stages
 
