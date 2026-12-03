@@ -43,6 +43,41 @@ def test_fetch_usage_is_none_on_any_miss() -> None:
     assert fetch_usage(token_provider=lambda: "tok", http_get=lambda u, h: "{}") is None
 
 
+def test_fetch_usage_treats_a_null_window_as_zero_not_a_miss() -> None:
+    # The live endpoint sends ``five_hour: null`` when no 5h window is open; that must
+    # still yield a (cacheable) Usage rather than a probe miss.
+    payload = json.dumps({
+        "five_hour": None,
+        "seven_day": {"utilization": 2.0, "resets_at": "2026-12-05T12:00:00+00:00"},
+    })
+    u = fetch_usage(token_provider=lambda: "tok", http_get=lambda url, headers: payload)
+    assert u == Usage(0.0, 2.0, "", "2026-12-05T12:00:00+00:00")
+    both_null = json.dumps({"five_hour": None, "seven_day": None})
+    assert fetch_usage(token_provider=lambda: "tok", http_get=lambda u, h: both_null) is None
+    assert fetch_usage(token_provider=lambda: "tok", http_get=lambda u, h: "[]") is None
+
+
+def test_read_usage_backs_off_after_a_failed_probe(tmp_path) -> None:
+    cache = tmp_path / "usage.json"
+    results: list[Usage | None] = [None, Usage(10.0, 5.0)]
+    calls = []
+    clock = [1_000.0]
+
+    def fake_fetch():
+        calls.append(1)
+        return results[len(calls) - 1]
+
+    def read():
+        return read_usage(cache, ttl_s=120, fetch=fake_fetch, now=lambda: clock[0], miss_ttl_s=60)
+
+    assert read() is None and len(calls) == 1
+    assert read() is None and len(calls) == 1  # within the miss window: no re-probe
+    # The marker's mtime is real wall-clock, so step the injected clock past it.
+    clock[0] = (tmp_path / "usage.json.miss").stat().st_mtime + 61
+    assert read() == Usage(10.0, 5.0) and len(calls) == 2
+    assert not (tmp_path / "usage.json.miss").exists()  # a hit clears the marker
+
+
 def test_read_usage_serves_cache_within_ttl(tmp_path) -> None:
     cache = tmp_path / "usage.json"
     calls = []

@@ -27,6 +27,7 @@ _USAGE_URL = "https://api.anthropic.com/oauth/usage"
 _KEYCHAIN_SERVICE = "Claude Code-credentials"
 DEFAULT_CACHE = Path.home() / ".cache" / "orchestrator" / "usage.json"
 CACHE_TTL_S = 120  # the old fetch-usage cadence was minutes; 2 min keeps polls cheap
+MISS_TTL_S = 60  # back off after a failed probe so a status bar can't hammer keychain + network
 
 
 @dataclass(frozen=True)
@@ -87,13 +88,19 @@ def fetch_usage(
         data = json.loads(body)
     except ValueError:
         return None
+    if not isinstance(data, dict):
+        return None
     five_h = data.get("five_hour") or {}
     seven_d = data.get("seven_day") or {}
-    if five_h.get("utilization") is None or seven_d.get("utilization") is None:
+    # The endpoint reports a window with no usage in it as null (e.g. ``five_hour: null``
+    # when no 5h window is open). That is 0% utilization, not a failed probe — treating
+    # it as a miss left the cache unwritten, so every caller re-probed on every call.
+    # Only a payload carrying neither window is a miss.
+    if five_h.get("utilization") is None and seven_d.get("utilization") is None:
         return None
     return Usage(
-        five_hour_pct=float(five_h["utilization"]),
-        seven_day_pct=float(seven_d["utilization"]),
+        five_hour_pct=float(five_h.get("utilization") or 0.0),
+        seven_day_pct=float(seven_d.get("utilization") or 0.0),
         five_hour_resets_at=str(five_h.get("resets_at") or ""),
         seven_day_resets_at=str(seven_d.get("resets_at") or ""),
     )
@@ -105,22 +112,36 @@ def read_usage(
     *,
     fetch: Callable[[], Usage | None] = fetch_usage,
     now: Callable[[], float] = time.time,
+    miss_ttl_s: int = MISS_TTL_S,
 ) -> Usage | None:
     """Cached probe: serve a fresh-enough cache file, else fetch and rewrite it.
     The cache lives under the user's cache dir (not /tmp — the old script's cache
-    was world-shared and swept on reboot)."""
+    was world-shared and swept on reboot).
+
+    A failed probe is cached too, as an empty ``<cache>.miss`` marker honoured for
+    ``miss_ttl_s`` seconds: without it a persistent failure makes every call (a status
+    bar calls this on each refresh) redo the keychain lookup and the HTTPS request."""
+    miss_path = cache_path.with_name(cache_path.name + ".miss")
     try:
         if cache_path.exists() and now() - cache_path.stat().st_mtime < ttl_s:
             return Usage(**json.loads(cache_path.read_text()))
     except Exception:  # noqa: BLE001 - a corrupt cache falls through to a live fetch
         pass
+    try:
+        if miss_path.exists() and now() - miss_path.stat().st_mtime < miss_ttl_s:
+            return None
+    except OSError:
+        pass
     usage = fetch()
-    if usage is not None:
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        if usage is not None:
             cache_path.write_text(json.dumps(asdict(usage)))
-        except OSError:
-            pass  # cache write is a nicety, never a failure
+            miss_path.unlink(missing_ok=True)
+        else:
+            miss_path.touch()
+    except OSError:
+        pass  # cache write is a nicety, never a failure
     return usage
 
 
