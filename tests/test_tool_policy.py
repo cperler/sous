@@ -574,7 +574,7 @@ def test_the_directive_is_absent_where_the_posture_is_really_enforced(tmp_path, 
     task = eng.store.load_task("r1", "t1")
     assert w.prompt == render_prompt(
         Stage.SCOPE, task_id="t1", title=task.title, body=task.body,
-        learnings="\n".join(task.learnings), context=task.context,
+        learnings="\n".join(task.learning_texts), context=task.context,
         project_commands=eng._project_commands(),
     )
 

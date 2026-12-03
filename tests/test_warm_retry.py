@@ -100,7 +100,7 @@ def test_timeout_with_salvage_keeps_the_session_warm(tmp_path, project) -> None:
     assert warm[0]["kind"] == "timeout"
     assert warm[0]["session_provider"] == "claude"
     assert warm[0]["session_ref"] == "sess-impl"
-    assert any("WARM RETRY" in ln for ln in t.learnings)  # the mid-stream heads-up
+    assert any("WARM RETRY" in ln for ln in t.learning_texts)  # the mid-stream heads-up
     retry = eng.next_work("r1", "t1")
     assert retry.session_ref == "sess-impl" and retry.reset_to is None  # warm + no reset
 

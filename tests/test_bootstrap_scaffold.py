@@ -222,7 +222,7 @@ def test_generated_review_gate_blocks_red_lint_and_overrides_approval(
         "r1", make_result(work, structured_output={"approved": True, "issues": []})
     )
     assert result["outcome"] == "review_rejected_fix_cycle"
-    assert "ruff" in eng.store.load_task("r1", "T1").learnings[-1]
+    assert "ruff" in eng.store.load_task("r1", "T1").learning_texts[-1]
 
 
 def test_generated_review_gate_reports_unrunnable_lint_as_advisory(

@@ -169,7 +169,7 @@ def test_an_error_the_task_added_still_blocks_after_the_refresh(tmp_path, proj, 
     eng, w = _synced(tmp_path, proj, repos, old_lint="F841 unused lambda")
     eng.record("r1", _run(proj, w))
     assert _review(eng)["outcome"] == "review_rejected_fix_cycle"
-    learning = _task(eng).learnings[-1]
+    learning = _task(eng).learning_texts[-1]
     assert "E722" in learning and "F841" not in learning
 
 

@@ -441,7 +441,7 @@ def test_a_blocking_survivor_with_a_reason_opens_a_fix_cycle_and_names_itself(
     assert t.review_cycles == 1
     # The fix cycle reset the REVIEW record, so the promoted issue is read where the
     # implementer reads it: the rejection learning, rendered by format_review_issue.
-    [learning] = [x for x in t.learnings if x.startswith("review rejected (cycle 1)")]
+    [learning] = [x for x in t.learning_texts if x.startswith("review rejected (cycle 1)")]
     assert "important — orchestrator/a.py:12 — surviving mutant: orchestrator/a.py:12 drop " \
            "the refusal guard — the spec requires the refusal on an unknown maker" in learning
     [receipt] = _survivor_events(eng, "surviving_mutants_disposed")

@@ -56,7 +56,7 @@ def test_blocking_finding_overrides_model_approval(tmp_path) -> None:
     out = eng.record("r1", make_result(w, structured_output={"approved": True, "issues": [], **REVIEW_PROOF}))
     assert out["outcome"] == "review_rejected_fix_cycle"  # the gate, not the model, decides
     task = eng.store.load_task("r1", "t1")
-    assert "e2e policy" in task.learnings[-1]
+    assert "e2e policy" in task.learning_texts[-1]
     # the hook received the intake worktree from the context plane
     assert project.seen_worktrees and project.seen_worktrees[0] == "/wt/42"
     events = [e for e in eng.store.read_events("r1") if e["type"] == "policy_findings_merged"]
@@ -137,7 +137,7 @@ def test_new_lint_error_blocks_and_names_only_the_new_one(tmp_path) -> None:
         ["a.py: E722 bare"],
     )
     assert out["outcome"] == "review_rejected_fix_cycle"
-    learning = eng.store.load_task("r1", "t1").learnings[-1]
+    learning = eng.store.load_task("r1", "t1").learning_texts[-1]
     assert "F401" in learning and "E722" not in learning
 
 

@@ -1080,6 +1080,83 @@ def reset_for_fix_cycle(task: Task, from_stage: Stage, *, cause: str = "review")
     return reset
 
 
+_REVIEW_LEARNING_KINDS = ("review_rejection", "review_fixup")
+# The stages that act on a review's findings: one fixes them, the other checks the fix (#666).
+_REVIEW_FINDING_STAGES = (Stage.IMPLEMENT, Stage.REVIEW)
+
+
+def resolve_learnings(task: Task, stage: Stage, *, new_sha: str | None = None) -> None:
+    """Retire the learnings that ``stage`` succeeding has settled (#666).
+
+    * A ``failed_attempt`` entry is settled once the stage that failed succeeds.
+    * A ``base_conflict`` entry is settled by the IMPLEMENT sent to resolve it.
+    * A review's entries are settled by the NEXT review, whatever its verdict, because that
+      review re-checked them. Call this before recording the new review's own entries.
+
+    ``new_sha`` is the commit ``stage`` produced, or None when it committed nothing. An
+    IMPLEMENT that committed stamps it as ``applied_sha`` on the review entries it answered;
+    the first commit wins, so a later red-TEST cycle does not re-date them.
+
+    The outcome is stored on the entry rather than read off ``Task.stages`` at render time,
+    because ``reset_for_fix_cycle`` replaces those records and would bring old failures back."""
+    for entry in task.learnings:
+        if entry.resolved:
+            continue
+        if entry.kind == "failed_attempt":
+            entry.resolved = entry.stage is stage
+        elif entry.kind == "base_conflict":
+            entry.resolved = stage is Stage.IMPLEMENT
+        elif entry.kind in _REVIEW_LEARNING_KINDS:
+            if stage is Stage.REVIEW:
+                entry.resolved = True
+            elif stage is Stage.IMPLEMENT and new_sha and entry.applied_sha is None:
+                entry.applied_sha = new_sha
+
+
+def _applied_note(sha: str) -> str:
+    return f"applied in {sha[:9]} (check that it is fixed; not open work)"
+
+
+def render_learnings(task: Task, stage: Stage) -> tuple[str, int]:
+    """The "Prior attempts" text for a dispatch of ``stage``, and how many entries it left out.
+
+    Resolved entries are left out everywhere (#666). An unresolved review finding goes only to
+    IMPLEMENT, which fixes it, and REVIEW, which checks the fix; the stages between them work on
+    the whole branch. Once a commit has answered the finding it is marked applied, so it does
+    not read as open work. The count goes on ``stage_dispatched`` as ``learnings_withheld``."""
+    shown: list[str] = []
+    for entry in task.learnings:
+        from_review = entry.kind in _REVIEW_LEARNING_KINDS
+        if entry.resolved or (from_review and stage not in _REVIEW_FINDING_STAGES):
+            continue
+        if from_review and entry.applied_sha:
+            shown.append(f"{_applied_note(entry.applied_sha)}: {entry.text}")
+        else:
+            shown.append(entry.text)
+    return "\n".join(shown), len(task.learnings) - len(shown)
+
+
+def prompt_context(task: Task, stage: Stage) -> dict:
+    """``task.context`` as a dispatch of ``stage`` should read it (#666).
+
+    REVIEW's ``issues`` are folded into the context too, with more detail than the learning
+    keeps, so they follow the rule ``render_learnings`` applies to the same findings: only
+    IMPLEMENT and REVIEW see them, marked applied once a commit answered them. The stored
+    context is never changed."""
+    if "issues" not in task.context:
+        return task.context
+    if stage not in _REVIEW_FINDING_STAGES:
+        return {key: value for key, value in task.context.items() if key != "issues"}
+    applied = next(
+        (e.applied_sha for e in task.learnings
+         if e.kind == "review_rejection" and not e.resolved and e.applied_sha), None,
+    )
+    issues = task.context["issues"]
+    if not applied or not isinstance(issues, list) or not issues:
+        return task.context
+    return {**task.context, "issues": [_applied_note(applied), *issues]}
+
+
 def resume_point(task: Task) -> Stage | None:
     """Where to re-enter after a crash.
 
