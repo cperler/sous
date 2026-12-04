@@ -24,6 +24,7 @@ so a green run on a subset is recorded as such rather than reading as a full gre
 from __future__ import annotations
 
 import inspect
+import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -74,6 +75,21 @@ def changed_files(cwd: str, base_sha: str) -> list[str] | None:
     if others.returncode == 0:
         files += [ln.strip() for ln in others.stdout.splitlines() if ln.strip()]
     return files
+
+
+def committed_files(cwd: str, base: str, head: str) -> list[str] | None:
+    """Files that differ between two COMMITS, or None on any git error (#665).
+
+    Unlike ``changed_files`` this ignores the worktree: it answers what a commit range itself
+    changed. ``--no-renames`` lists both sides of a rename, and ``-z`` stops git quoting a
+    non-ASCII name, because a quoted path matches no declared path pattern."""
+    try:
+        diff = run_git(cwd, "diff", "--name-only", "--no-renames", "-z", base, head)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if diff.returncode != 0:
+        return None
+    return [path for path in diff.stdout.split("\0") if path]
 
 
 def global_paths(project: object) -> list[str]:

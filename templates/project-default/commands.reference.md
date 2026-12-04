@@ -32,8 +32,10 @@ Notes:
   benchmark can therefore take two runs inside the gate. The engine's OPTIMIZE gate (#520) runs the
   same argv before and after the speed pass and needs rc 0 and a ONE-LINE JSON metrics object
   as the last stdout line, so a benchmark that pretty-prints multi-line JSON needs a compact
-  mode. It reverts the pass only on a measured regression (or a benchmark the change broke);
-  a pass that leaves the numbers flat is kept. Without `bench` the method is the no-op,
+  mode. It reverts the pass only on a regression that the same metric shows twice, the second
+  time in a re-run (#665), or on a benchmark the change broke; a pass that leaves the numbers
+  flat is kept. With `[bench] paths` declared, an OPTIMIZE commit that changes none of them is
+  kept without running the benchmark. Without `bench` the method is the no-op,
   neither gate runs, and an OPTIMIZE commit is kept marked UNVERIFIED. `benchmark_tolerance`
   is not generated, so the OPTIMIZE gate uses its 5% noise band.
 - **`lint` and `typecheck` at base** (#591): INTAKE runs both at `base_sha` and records what
