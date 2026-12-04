@@ -399,6 +399,14 @@ completion note warns you to check the PR description before merging, and the ru
 has `pr_notes_missing`. Set `pr_notes_pattern` on the project adapter to a regex to change the
 words, or to `""` to turn the check off (#661).
 
+### When part of the work is left out, or is yours to do
+
+A run cannot touch live data, and it may decide to leave out part of what an issue asks for. SCOPE
+and IMPLEMENT report both as `cut_work`, and the engine files an issue for each when the task
+finishes. The completion note lists them under "Steps a person must do" and "Work this task left
+out". Anything over `--max-filed-followups` is written out in full on the note instead, so read
+those sections before you close the issue (#604).
+
 ### Two rules learned the hard way
 
 **Don't add an edge just because two things *could* run in sequence.** An unnecessary edge
@@ -606,8 +614,8 @@ rule as phase 2.
 ```
 
 A run files issues as it goes — non-blocking review findings, improvement ideas from the
-evidence-out seam, cut-scope issues a task filed for things it consciously chose not to
-do (matched by their `Source:` line), and the one `bug` a red integration gate files for the
+evidence-out seam, cut-work issues for what a task chose not to do or may not do itself
+(matched by their `Source:` line), and the one `bug` a red integration gate files for the
 whole run. That auto-filing has no human gate by design, so
 without triage the tracker fills with machine-generated noise.
 

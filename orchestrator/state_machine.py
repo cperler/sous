@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from .cut_work import absorb as absorb_cut_work
 from .file_contention import normalize_claims, relax_claims
 from .policy_gate import union_baselines
 from .schemas.enums import (
@@ -119,6 +120,8 @@ class FoldNotices(NamedTuple):
       #615); ``applied`` is false when a per-task pin, or an unknown value, kept it out
     * ``baseline_refreshes`` → ``baseline_refreshed`` or ``baseline_refresh_failed`` (#671),
       named by each notice's ``type``
+    * ``cut_work`` → ``cut_work_recorded``, ``cut_work_withdrawn`` or ``cut_work_dropped``
+      (#604), also named by ``type``
 
     Kept as separate lists rather than one, so the call site needs no per-notice branching
     and each event's payload stays a flat, self-describing shape."""
@@ -130,13 +133,14 @@ class FoldNotices(NamedTuple):
     relaxed_claims: list[dict[str, object]]
     budgets: list[dict[str, object]]
     baseline_refreshes: list[dict[str, object]]
+    cut_work: list[dict[str, object]]
 
 
 def _no_notices() -> FoldNotices:
     """An empty FoldNotices (fresh lists — never a shared mutable default)."""
     return FoldNotices(
         pr_fields=[], truncations=[], evictions=[], file_claims=[], relaxed_claims=[],
-        budgets=[], baseline_refreshes=[],
+        budgets=[], baseline_refreshes=[], cut_work=[],
     )
 
 
@@ -459,6 +463,12 @@ def _absorb_outputs(
                     })
     if result.stage is Stage.IMPLEMENT:
         _absorb_pr_notes(task, out, dropped, truncations)
+    cut_work: list[dict[str, object]] = []
+    # A blocked IMPLEMENT did nothing, so what it would have cut is not settled yet.
+    if result.stage is Stage.SCOPE or (
+        result.stage is Stage.IMPLEMENT and not _reported_blocked(out)
+    ):
+        cut_work = absorb_cut_work(task, result.stage, out, truncations)
     # Generalized fold: every whitelisted key present in the result, bounded.
     engine_lane = result.lane_used.execution_mode is ExecutionMode.ENGINE
     for key in CONTEXT_KEYS.get(result.stage, ()):
@@ -509,8 +519,13 @@ def _absorb_outputs(
     return FoldNotices(
         pr_fields=dropped, truncations=truncations, evictions=evictions,
         file_claims=file_claims, relaxed_claims=relaxed_claims, budgets=budgets,
-        baseline_refreshes=[],
+        baseline_refreshes=[], cut_work=cut_work,
     )
+
+
+def _reported_blocked(out: dict) -> bool:
+    blocked = out.get("blocked_reason")
+    return isinstance(blocked, str) and bool(blocked.strip())
 
 
 def _absorb_pr_notes(
@@ -525,8 +540,7 @@ def _absorb_pr_notes(
     fix cycle that only changes code has nothing new to say, and codex must send null for a field
     it does not use. An attempt that reported itself blocked made no change to describe."""
     notes = out.get("pr_notes")
-    blocked = out.get("blocked_reason")
-    if notes is None or (isinstance(blocked, str) and blocked.strip()):
+    if notes is None or _reported_blocked(out):
         return
     if not isinstance(notes, str):
         dropped.append({"field": "pr_notes", "value": _bound_dropped_value(notes),

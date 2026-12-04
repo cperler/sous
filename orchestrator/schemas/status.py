@@ -214,6 +214,22 @@ class CarriedReviewFiling(_StatusModel):
     review_cycle: int = 0
 
 
+class CutWork(_StatusModel):
+    """Work the task leaves undone on purpose, which finalize files as an issue (#604).
+
+    ``deferred`` is work the task asked for and did not do. ``human_step`` is a step on live
+    data or systems the harness may not touch, with the steps in ``why``. ``stage`` is the one
+    that last reported it, and ``fingerprint`` is the title's, so an issue REVIEW files for the
+    same thing is recognized.
+    """
+
+    title: str
+    why: str = ""
+    kind: Literal["deferred", "human_step"] = "deferred"
+    stage: Stage
+    fingerprint: str
+
+
 def _new_stage_map() -> dict[Stage, StageRecord]:
     # Keyed by the FULL vocabulary (not the task's pipeline): off-pipeline stages sit at
     # SKIPPED, keeping the doc shape uniform across tasks (2026-07-01 design pass §1).
@@ -403,6 +419,9 @@ class Task(_StatusModel):
     # rather than a context key, because the context ceiling can evict a key and a fix cycle
     # that says nothing new must not lose the text. Additive: older task docs load with None.
     pr_notes: str | None = None
+    # What SCOPE and IMPLEMENT reported leaving undone (#604), filed at finalize. A task field
+    # for the same reason as ``pr_notes``. Additive: older task docs load with an empty list.
+    cut_work: list[CutWork] = Field(default_factory=list)
     # Engine-owned task context plane: well-known fields folded out of each stage's
     # structured_output (bounded + injective per the 2026-07-01 context-plane design
     # note) and threaded into downstream prompts. Derived only from durable StageResults,
