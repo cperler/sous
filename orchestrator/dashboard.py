@@ -881,6 +881,13 @@ def event_sentence(ev: dict) -> str:
         return "run unpaused"
     if etype == "run_finalized":
         return f"run finished ({ev.get('state') or 'final'})"
+    if etype == "run_reopened":
+        return f"run re-opened to retry {ev.get('retried')} (was {ev.get('previous_state')})"
+    if etype == "task_retried":
+        reason = f" ({ev['reason']})" if ev.get("reason") else ""
+        return f"{who}re-opened at {stage_s} with a fresh retry budget{reason}"
+    if etype == "cascade_unblocked":
+        return f"{who}no longer blocked, because {ev.get('retried')} is being retried"
     if etype == "driver_claimed":
         host = f" on {ev['host']}" if ev.get("host") else ""
         return f"driver pid {ev.get('pid')}{host} took over the run"

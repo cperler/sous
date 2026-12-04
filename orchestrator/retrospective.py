@@ -139,10 +139,11 @@ def build_retrospective(
     rejections = rejections or {}
 
     # cascade map: failed task -> dependents it blocked (from cascade_blocked events).
-    cascade_map: dict[str, list[str]] = defaultdict(list)
+    # A set, because a task that failed again after a retry (#698) blocked the same ones twice.
+    cascade_map: dict[str, set[str]] = defaultdict(set)
     for ev in events:
         if ev.get("type") == "cascade_blocked" and ev.get("caused_by"):
-            cascade_map[ev["caused_by"]].append(ev["task_id"])
+            cascade_map[ev["caused_by"]].add(ev["task_id"])
 
     task_reports = []
     for t in failed:
@@ -157,7 +158,7 @@ def build_retrospective(
                 "terminal_reason": _terminal_reason(t, events),
                 "final_error": t.last_error or (rec.error if rec else None),
                 "learnings": t.learning_texts,
-                "blocked_dependents": sorted(cascade_map.get(t.task_id, [])),
+                "blocked_dependents": sorted(cascade_map.get(t.task_id, ())),
             }
         )
 

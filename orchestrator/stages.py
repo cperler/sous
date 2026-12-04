@@ -19,6 +19,7 @@ from .model_table import Role
 from .mutation_check import DEFAULT_BASELINE_LIMIT_S
 from .pr_notes import render_notes_section
 from .schemas.enums import STAGE_ORDER, Effort, Stage
+from .schemas.status import CutWork
 from .schemas.work import FinderSpec, ReviewPlan, ToolPolicy
 
 # DELIVER's default instruction for an issue-sourced task. Named because a task that keeps
@@ -155,6 +156,12 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "merge. A doc edit that only adds content needs no such caution, because the "
             "worst case is a textual conflict that surfaces at merge. The engine also treats "
             "paths the project marks parallel-safe as `append`, whatever you declare here.\n"
+            "List in `cut_work` what this task will not do, and the engine files each item "
+            "as an issue when the task finishes. A step on live data or systems the harness "
+            "may not touch is a `human_step`, with the steps in `why`: never plan it into "
+            "IMPLEMENT. Anything the task asks for that the plan leaves out, including a "
+            "requirement added in an issue comment, is `deferred`. No stage files issues, so "
+            "the plan must not say that one will.\n"
             "Design with speed in mind, and say how in `performance`: a short note on "
             "whether the work touches a latency-sensitive path and, if it does, the choices "
             "that decide its speed — waits and polling, blocking calls, round trips, how "
@@ -166,6 +173,7 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "(#615); omit it otherwise.\n"
             "Return: feasible, blocked_reason, plan (list of prose subtasks), files (list "
             "of repo-relative paths, or {path, mode} objects), performance (string), "
+            "optional cut_work (list of {title, why, kind: deferred|human_step}), "
             "optional implementation_budget (standard|long), and optional subtasks (list "
             "of {id, description, agent, quality_tier: full|light|none, "
             "implementation_budget: standard|short|long, depends_on: [local ids]})."
@@ -204,8 +212,14 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "If the task spec or a review issue asks the PR to state something, write that text "
             "in `pr_notes`, which DELIVER puts in the PR description. Nothing in `summary` or a "
             "commit message reaches it.\n"
+            "If you leave out something the task asks for, list it in `cut_work`: `deferred` for "
+            "code work, or `human_step`, with the steps in `why`, for an operation on live data "
+            "or systems you may not touch. The engine files each item as an issue; a mention in "
+            "`summary` or a commit message files nothing. Ideas the task did not ask for are not "
+            "cut work: leave those to the reviewer.\n"
             f"Return: files_changed, {_COMMITS_FIELD}, summary, committed, blocked_reason only "
-            "when blocked, and pr_notes only when the PR must state something. "
+            "when blocked, pr_notes only when the PR must state something, and cut_work (list of "
+            "{title, why, kind: deferred|human_step}) only when you left something out. "
             f"{_THIS_PASS_ONLY}"
         ),
     ),
@@ -269,7 +283,9 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "maintainer would not independently prioritize is a `drop`.\n"
             "The engine CHECKS this stage for regressions: it runs the project's declared "
             "benchmark before and after your commit and reverts the commit only if a metric "
-            "gets slower beyond the project's tolerance (or the change breaks the benchmark). "
+            "gets slower beyond the project's tolerance twice in a row (or the change breaks "
+            "the benchmark). A commit the project says its benchmark cannot reach is kept "
+            "unmeasured. "
             "Commit everything you mean to keep: the engine discards uncommitted leftovers.\n"
             f"Return: impact (none|local|hot_path), files_changed, {_COMMITS_FIELD}, summary, "
             "committed, "
@@ -503,6 +519,47 @@ def _deliver_pr_notes_directive(notes: str) -> str:
         "block between the same markers, or append this one if there is none, and leave the "
         "rest as it is. Change the text only where an instruction above forbids a closing "
         f"keyword.\n\n{render_notes_section(notes)}"
+    )
+
+
+_CUT_WORK_WHY_CHARS = 500  # per item in a prompt; the filed issue carries the whole text
+
+
+def _cut_work_list(items: Sequence[CutWork]) -> str:
+    lines = []
+    for item in items:
+        why = " ".join(item.why.split())
+        if len(why) > _CUT_WORK_WHY_CHARS:
+            why = why[:_CUT_WORK_WHY_CHARS] + " … [truncated]"
+        lines.append(f"- [{item.kind}] {item.title}" + (f" — {why}" if why else ""))
+    return "\n".join(lines)
+
+
+def _recorded_cut_work_directive(items: Sequence[CutWork] | None) -> str:
+    """The IMPLEMENT block showing what is already recorded as cut (#604), or ``""``."""
+    if not items:
+        return ""
+    return (
+        "\n\n## Cut work already recorded\n"
+        "The engine will file an issue for each item below. Do not do them and do not list them "
+        "again. If a review issue makes you do one after all, put its exact title in "
+        f"`cut_work_done`, so that no issue is filed for it.\n\n{_cut_work_list(items)}"
+    )
+
+
+def _review_cut_work_directive(items: Sequence[CutWork] | None) -> str:
+    """The REVIEW block naming the cuts the engine files (#604), or ``""``.
+
+    The list is the implementer's own, so it must not read as permission to leave work out."""
+    if not items:
+        return ""
+    return (
+        "\n\n## Work this task reports leaving out\n"
+        "The engine files an issue for each item below when the task finishes, so do not raise "
+        "the same thing as a non-blocking finding or an `improvement`. If you must, use the "
+        "item's exact title, which is how the engine avoids a second issue. Being listed does "
+        "not make a cut acceptable: if the change does not achieve the task goal without an "
+        f"item, report that as a blocking issue.\n\n{_cut_work_list(items)}"
     )
 
 
@@ -892,6 +949,26 @@ _STACKED_DIFF_NO_BASE = (
 )
 
 
+# #665: a reverted OPTIMIZE commit may have carried a correctness fix along with its speed work
+# (#586), and nothing after the revert would look for it. Conditional, and it only ADDS something
+# to check, so reading it from the context is the safe direction (see the stacked block above).
+_OPTIMIZE_REVERTED_DIRECTIVE = (
+    "\n\n## The engine reverted an OPTIMIZE commit\n"
+    "`optimize_reverted` in the context above names a commit the engine took off this branch, "
+    "why, and the files it changed. Read its diff with the `git diff` command given there. Look "
+    "for changes that were not about speed: a correctness fix, a guard, a test. If this task "
+    "needs one of them and the branch does not have it, report that as an issue. Do not ask for "
+    "the speed change itself back. If git no longer has the commit, say so in your review "
+    "rather than assuming it held only speed work."
+)
+
+
+def _optimize_reverted_directive(context: dict | None) -> str:
+    """The #665 block for REVIEW, or ``""`` when no OPTIMIZE commit was reverted."""
+    note = (context or {}).get("optimize_reverted")
+    return _OPTIMIZE_REVERTED_DIRECTIVE if isinstance(note, str) and note.strip() else ""
+
+
 def _inherited_changes_present(context: dict | None) -> bool:
     """True when intake reported uncommitted work the worktree inherited (#385).
 
@@ -1032,7 +1109,8 @@ def _shared_sections(
       1. project commands  — stable project-wide (identical for every task & stage)
       2. task spec (title/body) — stable per-task (identical across the task's 6 stages)
       3. folded task context — per-task, grows as upstream stages complete
-      4. prior cross-run learnings (#72) — engine-injected advisory recall
+      4. prior cross-run learnings (#72) — engine-injected advisory recall; differs by stage
+         (#676), so it stays last
 
     Extracted from ``render_prompt`` so a multi-agent REVIEW's finder prompts
     (``render_review_plan``) are built from the SAME framing, differing only in the lens
@@ -1056,8 +1134,9 @@ def _shared_sections(
         if rendered:
             parts.append(f"## Context from earlier stages\n{rendered}")
 
-    # Cross-run KB recall (#72): prior learnings the engine folded at intake. Engine-injected
-    # (not a stage output), so it renders as its own hedged section — advisory, not a spec.
+    # Cross-run KB recall (#72): prior learnings the engine folded at intake, already narrowed
+    # to this stage's by ``state_machine.prompt_context`` (#676). Engine-injected (not a stage
+    # output), so it renders as its own hedged section — advisory, not a spec.
     prior = (context or {}).get("prior_learnings")
     if isinstance(prior, list) and prior:
         items = "\n".join(f"- {str(p)}" for p in prior)
@@ -1089,6 +1168,7 @@ def render_prompt(
     review_progress: str | None = None,
     pr_notes: str | None = None,
     project_ref: str | None = None,
+    cut_work: Sequence[CutWork] | None = None,
     fix_cycle: FixCycle | None = None,
 ) -> str:
     """Assemble a stage prompt as ordered sections, stable parts FIRST for prompt-cache
@@ -1135,6 +1215,10 @@ def render_prompt(
       ``base_sha..HEAD`` — this task's own commits — because the PR's trunk-relative diff
       carries the dependencies' commits too.
 
+    - REVIEW + a reverted OPTIMIZE commit (#665, ``optimize_reverted`` in context): tells the
+      reviewer to read that commit's diff for changes that were not about speed, so a fix
+      bundled into it is missed before merge rather than after.
+
     - REVIEW + ``fix_cycle`` (#655): the fix since the last review changed no product code, so
       the reviewer is given that range and told to check the findings it answers. Takes the
       place of the stacked-branch block. The proof requirement stays. Default None, so every
@@ -1180,6 +1264,10 @@ def render_prompt(
       description. DELIVER is told to put it there, also in a PR that is already open. A
       fix-cycle IMPLEMENT is shown it, so it can correct it. Default None adds nothing.
 
+    - IMPLEMENT and REVIEW + ``cut_work`` (#604): the items the engine will file as issues, so
+      IMPLEMENT does not do or repeat them and REVIEW does not raise them a second time.
+      Empty or None adds nothing.
+
     The frontend and inherited-changes blocks read model-influenced context rather than
     ENGINE-lane parameters (unlike ``change_class``) because both ADD scrutiny or attribution — never a relaxation; see
     ``render_review_plan`` for the same boundary stated over the finder set.
@@ -1205,6 +1293,8 @@ def render_prompt(
         instruction += _unit_suite_denied_directive(denied_unit_suite)
     if stage is Stage.IMPLEMENT and pr_notes:
         instruction += _recorded_pr_notes_directive(pr_notes)
+    if stage is Stage.IMPLEMENT:
+        instruction += _recorded_cut_work_directive(cut_work)
     if stage is Stage.DELIVER and pr_notes:
         instruction += _deliver_pr_notes_directive(pr_notes)
     # #41: a deterministically-tagged docs-only change has no behavioral surface. Tell REVIEW
@@ -1231,6 +1321,7 @@ def render_prompt(
         instruction += _named_survivors_directive(open_mutants)
         # #624: a retry after a timeout continues from what the timed-out attempt ran.
         instruction += _review_progress_directive(review_progress)
+        instruction += _review_cut_work_directive(cut_work)
         # #310: a task stacked on unmerged batch dependencies (#216) is told which commits
         # are its own, so the reviewer doesn't judge the PR's trunk-relative diff — which
         # carries the dependencies' commits too — as if it were this task's change. Empty
@@ -1239,6 +1330,8 @@ def render_prompt(
         instruction += _fix_cycle_review_directive(
             fix_cycle, context, proof=(context or {}).get("change_class") != "docs-only"
         ) or _stacked_diff_directive(context)
+        # #665: look at what went with a reverted OPTIMIZE commit. Empty when none was.
+        instruction += _optimize_reverted_directive(context)
     # #62: a frontend change (deterministic signal on files_changed folded from IMPLEMENT)
     # gets the design-review criteria block appended to the REVIEW prompt. Project-agnostic
     # wording; a project's own design tokens live in its adapter's design agent.
@@ -1517,6 +1610,7 @@ def render_review_plan(
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
     project_ref: str | None = None,
+    cut_work: Sequence[CutWork] | None = None,
     fix_cycle: FixCycle | None = None,
 ) -> ReviewPlan:
     """Resolve the multi-agent REVIEW plan deterministically at ``next_work`` (design §1).
@@ -1557,7 +1651,8 @@ def render_review_plan(
     finder — the same block the single-reviewer path appends. It reads model-writable
     context for the same reason ``find:design`` may: it tells a finder which commits are the
     task's own, and explicitly does not narrow the criteria applied to them, so it cannot be
-    used to talk the panel into judging less.
+    used to talk the panel into judging less. A task whose OPTIMIZE commit the engine reverted
+    gets the same kind of block on every finder (#665), for the same reason.
 
     ``fix_cycle`` (#655) puts the fix-range block on every finder in place of that one, with the
     proof paragraph only on ``find:tests``. It does not change which finders run.
@@ -1591,6 +1686,7 @@ def render_review_plan(
             instruction += _named_survivors_directive(open_mutants)
         # #624: every finder sees what a timed-out attempt had already run.
         instruction += _review_progress_directive(review_progress)
+        instruction += _review_cut_work_directive(cut_work)
         # The docs-only directive is ENGINE-trusted (parameter, not context) and rides every
         # surviving lens so a finder doesn't demand unreachable test coverage.
         if docs_only:
@@ -1601,6 +1697,7 @@ def render_review_plan(
         instruction += _fix_cycle_review_directive(
             fix_cycle, context, proof=lens is _LENS_TESTS
         ) or _stacked_diff_directive(context)
+        instruction += _optimize_reverted_directive(context)  # #665
         if learnings:
             instruction += f"\n\n## Prior attempts (learn from these)\n{learnings}"
         finders.append(

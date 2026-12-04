@@ -8,6 +8,8 @@ so they are trivially testable and the engine just writes their output.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
+
 from .benchmark_gate import format_metric_rows
 from .schemas.enums import STAGE_ORDER, ExecutionMode, Stage, StageStatus
 from .schemas.status import CarriedReviewFiling, ReviewFixup, StageRecord, Task
@@ -690,6 +692,7 @@ _UNFILED_REASON = {
 # request title at 200 chars when it builds the record, so the comparison caps too.
 _FIXUP_APPLIED_REASON = "applied in place, not filed"
 _FIXUP_UNAPPLIED_REASON = "requested in-place fixup — not applied"
+_FILED_AS_CUT_WORK = "already filed as cut work"  # #604
 _FIXUP_TITLE_CAP = 200  # keep in sync with Engine._review_fixups' title bound
 
 # An OPTIMIZE suggestion (#519) has no title field — its shape is
@@ -767,6 +770,16 @@ _BENCHMARK_IMPROVED_HEADING = "### Speed pass kept — measured faster, no regre
 _BENCHMARK_SKIPPED_NO_IMPACT_HEADING = (
     "### Speed pass committed nothing — not on a latency-sensitive path"
 )
+# #665: verdicts whose REASON changes what happened to the commit, so the status heading above
+# would be wrong ("committed nothing") or would hide why it is unverified.
+_BENCHMARK_REASON_HEADINGS = {
+    "bench_unreachable":
+        "### Speed pass kept, not measured — the benchmark does not cover the changed files",
+    "regression_not_confirmed":
+        "### Speed pass kept UNVERIFIED — it measured slower once and a re-run did not confirm it",
+}
+# Reverted files listed in the note; the rest are counted.
+_REVERTED_FILES_SHOWN = 20
 # OPTIMIZE never dispatched: every changed file matched a non-code glob (orchestrator/non_code.py).
 _OPTIMIZE_SKIPPED_NON_CODE_HEADING = "### Speed pass skipped — only non-code files changed"
 # Statuses whose commit the engine did NOT keep: only these claim a revert in their heading.
@@ -780,6 +793,20 @@ _BENCHMARK_LEGACY = frozenset({"no_win", "unavailable"})
 _BENCHMARK_UNREVERTED_HEADING = (
     "### Speed pass NOT KEPT and NOT REVERTED — its commit is still on the branch"
 )
+
+
+def _reverted_file_lines(benchmark: dict) -> list[str]:
+    """What a confirmed revert took off the branch (#665). Nothing for a run recorded before
+    the engine listed the files."""
+    if error := benchmark.get("reverted_files_error"):
+        return [f"- reverted files: unknown ({error})"]
+    files = benchmark.get("reverted_files")
+    if not isinstance(files, list) or not files:
+        return []
+    shown = files[:_REVERTED_FILES_SHOWN]
+    left = int(benchmark.get("reverted_files_count") or len(files)) - len(shown)
+    return ["- reverted files: " + ", ".join(f"`{f}`" for f in shown)
+            + (f" and {left} more" if left > 0 else "")]
 
 
 def _benchmark_lines(benchmark: object) -> list[str]:
@@ -801,6 +828,8 @@ def _benchmark_lines(benchmark: object) -> list[str]:
     heading = _BENCHMARK_HEADINGS.get(status, f"### Speed pass ({status})")
     if status == "verified" and reason in ("improved", "win"):  # "win": pre-redesign runs
         heading = _BENCHMARK_IMPROVED_HEADING
+    elif reason in _BENCHMARK_REASON_HEADINGS:
+        heading = _BENCHMARK_REASON_HEADINGS[reason]
     elif status == "skipped" and benchmark.get("impact") == "none":
         heading = _BENCHMARK_SKIPPED_NO_IMPACT_HEADING
     elif status in _BENCHMARK_NOT_KEPT and not benchmark.get("reverted"):
@@ -808,6 +837,10 @@ def _benchmark_lines(benchmark: object) -> list[str]:
     lines = ["", heading]
     rows = [r for r in (benchmark.get("metrics") or []) if isinstance(r, dict)]
     lines += [f"- {line}" for line in format_metric_rows(rows)]
+    rerun = benchmark.get("rerun")
+    if isinstance(rerun, dict):
+        again = [r for r in (rerun.get("metrics") or []) if isinstance(r, dict)]
+        lines += [f"- re-run: {line}" for line in format_metric_rows(again)]
     tolerance = benchmark.get("tolerance")
     if isinstance(tolerance, (int, float)) and not isinstance(tolerance, bool):
         pct = f"{float(tolerance) * 100:.1f}%"
@@ -818,6 +851,8 @@ def _benchmark_lines(benchmark: object) -> list[str]:
     detail = str(benchmark.get("detail") or "").strip()
     if status != "verified" and (detail or reason):
         lines.append(f"- reason: {detail or reason}")
+    if benchmark.get("reverted"):
+        lines += _reverted_file_lines(benchmark)
     if benchmark.get("head_unconfirmed"):
         lines.append(
             "- WARNING: the engine could not confirm the kept commit is still checked out "
@@ -843,6 +878,7 @@ def unfiled_findings(
     followups: list[dict] | None = None,
     fixups: list[ReviewFixup] | None = None,
     carried: list[CarriedReviewFiling] | None = None,
+    cut_filed: Collection[str] = (),
 ) -> list[dict]:
     """The review's non-blocking findings the engine did NOT file, as structured data (#357).
 
@@ -864,7 +900,10 @@ def unfiled_findings(
     actually applied; without it such a finding is reported as requested-not-applied, which
     fails toward honesty (#414). ``carried`` is the task's ``carried_review_filings`` (#546):
     a ``file`` finding from a review a fix cycle replaced that was neither filed nor restated
-    by the final review can only have missed the cap, and is listed as such."""
+    by the final review can only have missed the cap, and is listed as such. ``cut_filed`` holds
+    the fingerprints of filed cut work (#604): a ``file`` finding among them has an issue."""
+    from .review_workflow import issue_fingerprint  # local: review_workflow imports render
+
     filed_titles = {str(f.get("title") or "").strip() for f in (followups or [])}
     applied_titles = {f.title for f in (fixups or []) if f.applied}
     out: list[dict] = []
@@ -882,7 +921,10 @@ def unfiled_findings(
             # outranks whatever the final review restated this finding as.
             reason = _FIXUP_APPLIED_REASON
         elif disposition == "file":
-            reason = "over per-task cap"
+            reason = (
+                _FILED_AS_CUT_WORK if issue_fingerprint(title) in cut_filed
+                else "over per-task cap"
+            )
         elif disposition == "fixup":
             reason = _FIXUP_UNAPPLIED_REASON
         elif disposition in _UNFILED_REASON:
@@ -906,8 +948,6 @@ def unfiled_findings(
         })
     carried_findings = [c for c in carried or [] if c.kind == "finding"]
     if carried_findings:
-        from .review_workflow import issue_fingerprint  # local: review_workflow imports render
-
         entries = [f for f in (review or {}).get("non_blocking") or [] if isinstance(f, dict)]
         if isinstance((review or {}).get("improvement"), dict):
             entries.append((review or {})["improvement"])
@@ -920,9 +960,60 @@ def unfiled_findings(
             out.append({
                 "title": c.title,
                 "disposition": "file",
-                "reason": f"over per-task cap (raised by review pass {c.review_cycle + 1})",
+                "reason": (
+                    _FILED_AS_CUT_WORK if c.fingerprint in cut_filed
+                    else f"over per-task cap (raised by review pass {c.review_cycle + 1})"
+                ),
             })
     return out
+
+
+def filed_cut_work(filings: Mapping[str, Mapping[str, str | None]]) -> set[str]:
+    """Fingerprints of the cut work that has an issue (#604)."""
+    return {fingerprint for fingerprint, filing in filings.items() if filing["ref"]}
+
+
+def unfiled_cut_work(
+    task: Task, filings: Mapping[str, Mapping[str, str | None]]
+) -> list[dict]:
+    """The task's cut work that has no issue, shaped like ``unfiled_findings`` items plus the
+    ``detail`` that only the completion note now carries (#604). ``filings`` is what
+    ``Engine._file_cut_work`` returned; an item it never reached is unfiled too."""
+    out: list[dict] = []
+    for item in task.cut_work:
+        filing = filings.get(item.fingerprint) or {}
+        if not filing.get("ref"):
+            out.append({
+                "title": item.title, "disposition": item.kind,
+                "reason": filing.get("reason") or "not filed", "detail": item.why,
+            })
+    return out
+
+
+def _cut_work_lines(
+    task: Task, filings: Mapping[str, Mapping[str, str | None]]
+) -> list[str]:
+    """The note's section on work the task left undone, human steps first (#604). An item with
+    no issue prints its whole text, because the note is the only place it exists."""
+    unfiled = {u["title"]: u for u in unfiled_cut_work(task, filings)}
+    lines: list[str] = []
+    for kind, heading in (
+        ("human_step", "### Steps a person must do"),
+        ("deferred", "### Work this task left out"),
+    ):
+        items = [c for c in task.cut_work if c.kind == kind]
+        if not items:
+            continue
+        lines += ["", heading]
+        for item in items:
+            missing = unfiled.get(item.title)
+            if missing is None:
+                lines.append(f"- {item.title} → {filings[item.fingerprint]['ref']}")
+                continue
+            lines.append(f"- {item.title} — no issue filed ({missing['reason']})")
+            if item.why:
+                lines += ["", *(f"  {line}".rstrip() for line in item.why.splitlines()), ""]
+    return lines
 
 
 def _tokens_cell(value: int | None) -> str:
@@ -988,6 +1079,7 @@ def render_completion_note(
     *,
     carried_improvements: list[dict] | None = None,
     unmet_pr_ask: str | None = None,
+    cut_filings: Mapping[str, Mapping[str, str | None]] | None = None,
 ) -> str:
     """Render a run's completion evidence as Markdown — the note the engine publishes
     back to the task source (PR/issue comment) so the pipeline's reasoning outlives the
@@ -1004,6 +1096,7 @@ def render_completion_note(
     that review (#546), rendered in the self-improvement section. ``unmet_pr_ask`` is the line
     of the task text that asks the PR to state something when the implementer wrote no PR notes
     (#661); it is put at the top because it has to be checked before the merge.
+    ``cut_filings`` is what the engine did with each item of ``task.cut_work`` (#604).
 
     This note is the single source for the review verdict, per-stage model/effort/tokens/
     cost, and findings: the ``task_completed`` alert embeds it verbatim rather than
@@ -1052,6 +1145,7 @@ def render_completion_note(
             f"{_tokens_cell(rec.output_tokens)} | {_cost_cell(rec)} |"
         )
     lines += ["", _total_cost_line(task, cost_total)]
+    lines += _cut_work_lines(task, cut_filings or {})
 
     blocking = [format_review_issue(i) for i in (review.get("issues") or [])]
     blocking = [i for i in blocking if i]
@@ -1075,7 +1169,8 @@ def render_completion_note(
     # `review_fixups` records rather than from its disposition (#414) — the disposition
     # says what was ASKED for, only the record says what LANDED.
     noted = unfiled_findings(
-        review, followups, task.review_fixups, task.carried_review_filings
+        review, followups, task.review_fixups, task.carried_review_filings,
+        filed_cut_work(cut_filings or {}),
     )
     if noted:
         lines += ["", "### Noted, not filed"]
@@ -1136,9 +1231,9 @@ def render_completion_note(
         for decided in optimize_refs or []:
             ref = decided.get("ref")
             if decided.get("deduped"):
-                # The same idea the reviewer also raised, already filed above — saying
+                # The same idea as a review finding or cut work, already filed above — saying
                 # "over per-task cap" here would invite a human to file it a second time.
-                suffix = " — already filed above (same idea as a review finding)"
+                suffix = " — already filed above (same title)"
             else:
                 suffix = f" → {ref}" if ref else " → (filing failed)"
             lines.append(f"- {decided.get('title', '(untitled)')}{suffix}")
@@ -1296,6 +1391,8 @@ def render_progress(task: Task, *, now: str | None = None) -> str:
         notes.append(f"{task.review_cycles} review cycle(s)")
     if task.test_fix_cycles:
         notes.append(f"{task.test_fix_cycles} test or policy-gate fix cycle(s)")
+    if task.retries:
+        notes.append(f"{task.retries} retry(s) after the task failed")
     if task.salvage_count:
         notes.append(f"{task.salvage_count} salvage-keep(s)")
     if task.infra_resets:
@@ -1357,7 +1454,9 @@ def no_change_summary(task: Task) -> str | None:
     return summary or None
 
 
-def render_no_change_note(task: Task) -> str:
+def render_no_change_note(
+    task: Task, cut_filings: Mapping[str, Mapping[str, str | None]] | None = None
+) -> str:
     """Render the issue comment for a task IMPLEMENT ended with no change (#682).
 
     It states that nothing checked the claim: no REVIEW runs for such a task, so the human
@@ -1372,6 +1471,7 @@ def render_no_change_note(task: Task) -> str:
         "### What the implementer found",
         "",
         no_change_summary(task) or "(the implementer gave no summary; see the run log)",
+        *_cut_work_lines(task, cut_filings or {}),
         "",
         "_No review confirmed this finding. The issue stays open: check it, then close the "
         "issue or re-run it with more detail._",

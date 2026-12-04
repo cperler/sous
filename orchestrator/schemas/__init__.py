@@ -26,6 +26,7 @@ from .enums import (
 )
 from .status import (
     CarriedReviewFiling,
+    CutWork,
     Progress,
     ResumeCursor,
     ReviewFixup,
@@ -77,6 +78,7 @@ __all__ = [
     "StageRecord",
     "ReviewFixup",
     "CarriedReviewFiling",
+    "CutWork",
     "ResumeCursor",
     "Progress",
 ]

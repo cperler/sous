@@ -9,8 +9,8 @@ You are the **triage supervisor**. When a run finishes it auto-files GitHub issu
 **no human judgment**, from three sources: (1) the evidence-out seam files the review stage's
 `non_blocking` findings (UNLABELED — the engine can't tell a nit's category) and the
 `improvement` idea (as `enhancement`);
-(2) a task files an issue for work it deliberately cut/thinned, carrying a `Source:` line
-(the CLAUDE.md "nothing is silently dropped" discipline);
+(2) the engine files an issue for each piece of work a task reported leaving out, or that only a
+person may do (`cut_work`, #604), carrying a `Source:` line;
 (3) a red integration gate (pre-merge batch gate or post-merge trunk gate) files one `bug`
 for the whole run. All are by design (the run must
 never block on a human), but all grow the backlog with issues the human never chose to
@@ -48,11 +48,11 @@ backlog:
   `Filed automatically from the <task_id> review`. Assigning a real label is part of triage.
   An OPTIMIZE pass files its architectural suggestions the same way (as `enhancement`), with
   the footer `Filed automatically from the <task_id> OPTIMIZE pass`.
-- **Cut-scope issues** — a task that deliberately cuts/thins/finds-missing work files an
-  ordinary issue for it (the CLAUDE.md "nothing is silently dropped" discipline). These do
-  NOT carry the review marker; they carry a `Source:` line naming the task id (e.g.
-  `**Source:** #216 …`, `Source: #224/#223 implementation`). Match on that line, not on a
-  label — they are filed under whatever ordinary label fits (`bug`, `enhancement`, `ux`).
+- **Cut-scope issues** — SCOPE and IMPLEMENT report work they leave out as `cut_work`, and the
+  engine files each item UNLABELED when the task finishes (#604). Issues written by hand for cut
+  work follow the same convention. These do NOT carry the review marker; they carry a `Source:`
+  line naming the task id (e.g. `**Source:** #216 …`, `Source: #224/#223 implementation`). Match
+  on that line, not on a label. One that says "This step is for a person" is a `human_step`.
 - **Integration-gate issues** — a red gate files one `bug` per RUN, so there is no task id in
   its footer. The footer is `Filed automatically by the pre-merge batch gate (#370).` or
   `Filed automatically by the post-merge trunk gate (#229).`, and the body opens by naming
@@ -107,11 +107,11 @@ Build each brief from three sources — this is the "under the hood" the human i
      `improvement` object. Show its full `detail` and, for a non-blocking finding, its
      `disposition` (`file`/`fixup`/`fix_now`/`drop`) — the reviewer's own words are far richer than
      the issue body.
-   - **Scope-ledger deferral** — there is no review entry; the source IS the issue body's
-     own `Source:` / why-deferred / trigger-to-revisit rationale (the implement agent
-     authored it deliberately). Read it, and optionally the filing task's implement record
-     `<run dir>/stages/<task>/NN-implement.json` for what shipped vs. what was cut, so you
-     can judge whether the deferral still holds.
+   - **Scope-ledger deferral** — there is no review entry; the source is the matching
+     `cut_work[]` entry in `<run dir>/stages/<task>/NN-scope.json` or `NN-implement.json` (the
+     issue's `Source:` line says which stage), whose `why` the issue body repeats. Read the
+     implement record too for what shipped vs. what was cut, so you can judge whether the
+     deferral still holds. A hand-written issue has only its own body.
    - **OPTIMIZE suggestion** — the `suggestions[]` entry whose `description` the title came from, in
      `<run dir>/stages/<task>/NN-optimize.json`.
    - **Integration-gate issue** — there is no review entry; the source is the gate's result.
@@ -155,7 +155,9 @@ Then ask the human to pick a disposition (offer these; "keep" is the safe defaul
 - **promote** — do it soon. Note it for the next `batch-plan` (or, if it's really a new
   chunk of work, `spec-intake`). Add an `enhancement` label only if the issue has no
   category label yet (a gate issue is already a `bug`; leave it one), and comment that it's
-  queued. Do NOT start building it here — triage decides, it doesn't implement.
+  queued. Never promote a `human_step` ("This step is for a person"): no run can do it, so ask
+  the human whether they did it (**already-resolved**) or still have to (**keep**). Do NOT start
+  building it here — triage decides, it doesn't implement.
 - **fix-now / fold** — too small to track: a real one-liner the review should have folded
   into the PR (the #213 class). Apply the fix directly now (a trivial in-place change),
   then close the issue with the rationale and a pointer to where it landed: `gh issue
