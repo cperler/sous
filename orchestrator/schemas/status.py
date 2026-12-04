@@ -454,6 +454,11 @@ class Task(_StatusModel):
     # instead of sampling a fresh set (which is how correct code cycled). Set by a rejection,
     # cleared by an approval. Additive: older task docs load with an empty list.
     open_mutants: list[str] = Field(default_factory=list)
+    # The mutations IMPLEMENT reports its tests already kill (#631), bounded and oldest first, so
+    # REVIEW aims at others. The implementer's own claim: ``review_proof_gate`` never reads it. A
+    # task field rather than a context key, because the context ceiling can evict a key. Additive:
+    # older task docs load with an empty list.
+    closed_mutants: list[str] = Field(default_factory=list)
     # What a timed-out REVIEW attempt had already run (#624): a bounded digest of its commands
     # and their results, read from the retained stream, so the next REVIEW continues rather
     # than re-reads everything. Rendered into REVIEW's prompt only; cleared once a REVIEW

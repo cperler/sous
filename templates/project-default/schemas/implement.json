@@ -26,6 +26,24 @@
     "pr_notes": {
       "type": ["string", "null"],
       "description": "text the task spec, or a review issue, asks the PR to state (#661), in Markdown without a heading. DELIVER puts it in the PR description under `## Notes`. A non-blank value replaces the notes an earlier pass recorded; null or absent keeps them."
+    },
+    "mutation_checks": {
+      "type": ["array", "null"],
+      "description": "#631: the mutations this pass ran with `mutation-check` on its own new product code. They tell REVIEW which mutations are already closed, so it aims at others. They never count as REVIEW's proof that the tests mean anything. Null or absent when none was run.",
+      "items": {
+        "type": "object",
+        "required": ["mutation", "failed_tests"],
+        "properties": {
+          "mutation": {"type": "string", "description": "file:line and what was changed"},
+          "failed_tests": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "ids of the tests that failed on this mutation; empty means it survived"
+          },
+          "tests_run": {"type": "integer", "minimum": 0, "description": "how many tests ran on this mutation, as `mutation-check` reports it. 0 means the check gave no result, so the mutation is neither closed nor a survivor"}
+        },
+        "additionalProperties": true
+      }
     }
   },
   "additionalProperties": true

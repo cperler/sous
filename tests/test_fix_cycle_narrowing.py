@@ -332,11 +332,13 @@ def test_a_broken_test_file_globs_is_evented_and_the_defaults_apply(tmp_path, re
     project.test_file_globs = 7
     run = Run(tmp_path, repo, project)
     run.first_cycle()
-    assert not run.events("test_file_globs_invalid")  # not read without a review fix cycle
+    # Without a review fix cycle only IMPLEMENT's own check (#631) reads it.
+    assert {e["stage"] for e in run.events("test_file_globs_invalid")} == {"implement"}
     run.fix("tests/test_app.py")
     work = run.next()
     assert work.stage is Stage.TEST
-    assert run.events("test_file_globs_invalid")[0]["level"] == "warning"
+    (event,) = [e for e in run.events("test_file_globs_invalid") if e["stage"] == "simplify"]
+    assert event["level"] == "warning"
     run.run_test(work)
     assert run.notices("test_file_globs_invalid")[0]["level"] == "warning"
 

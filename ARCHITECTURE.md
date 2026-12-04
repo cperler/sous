@@ -438,6 +438,22 @@ so its cost and failures are visible without restoring the old opaque quality lo
   not count as re-checking a named survivor. An entry without the field is judged on
   `failed_tests` alone. `status` adds `surviving_mutations` / `blocking_mutations` /
   `not_checked_mutations` beside `proving_mutations`.
+- **IMPLEMENT mutates a few of its own new lines first (#631).** A review fix cycle spent on a
+  mutation the tests missed costs a whole implement-to-review pass on correct code. So IMPLEMENT is
+  asked to run `mutation-check` on at most five of the riskiest guards and branches it added, and
+  returns them as the optional `mutation_checks` (REVIEW's item shape, without `blocking`). The ones
+  that failed a test are kept on `Task.closed_mutants` (at most 20). A later pass replaces only the
+  mutations it reports again. REVIEW, or the panel's `find:tests`, is shown that list so that it
+  aims at other behaviour. Survivors on `Task.open_mutants` are left out of it, because the reviewer
+  must re-apply those. The list is the implementer's own claim and never proof: `review_proof_gate`
+  reads only REVIEW's output, and the failing test ids are not shown. A REVIEW that must not mutate
+  (interactive lane, docs-only change) does not get the list. The engine records what came back as
+  `implement_self_mutation_recorded`. When no reported mutation ran a test, it reads the pass's own
+  commits (`orchestrator/self_mutation.py`, merges excluded). If they added lines to product code,
+  as #655 defines it, it emits the warning-grade `implement_self_mutation_skipped`, and if git could
+  not say, `implement_self_mutation_check_failed`. None of these fails the stage. A pipeline without
+  TEST or without REVIEW is neither asked nor checked. IMPLEMENT runs the command in the worktree it
+  commits, so on SIGTERM or SIGHUP the command restores the file and kills its test run.
 - **REVIEW starts a fresh provider session (#542).** Sessions chain across successful stages
   via `--resume`, which used to make REVIEW a continuation of the implementer's conversation.
   `next_work` now hands REVIEW a ref only when REVIEW itself minted it (`Task.session_stage`,

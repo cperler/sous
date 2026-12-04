@@ -1,6 +1,7 @@
 """One mutation check that fails loudly instead of reading as a survivor (#542 part d).
 
-A REVIEW proves its tests mean something by mutating a line and re-running the tests. Done
+A REVIEW proves its tests mean something by mutating a line and re-running the tests, and an
+IMPLEMENT does it to a few of its own new lines before handing off (#631). Done
 by hand in a shell loop, that check kept failing in ways that LOOK like results: zsh does
 not word-split an unquoted ``pytest $T``, so a multi-path variable reaches pytest as one
 nonexistent path; a project's ``-n auto`` collected nothing in a review workspace; a grep
@@ -16,7 +17,9 @@ survived".
   refuses to go on when that is outside the workspace or cannot be established (#672);
 * the UNMUTATED baseline runs once, and must pass with a non-zero count;
 * then each ``--mutate`` is applied, run and restored on its own. The file is restored in
-  ``finally`` and re-read to confirm it is byte-identical;
+  ``finally`` and re-read to confirm it is byte-identical. The CLI turns SIGTERM and SIGHUP into
+  an exception (``exit_on_signals``) so that ``finally`` runs: IMPLEMENT uses the command in the
+  worktree it commits, where a mutation left behind by a shell time limit would ship;
 * each run is classified from the runner's own summary line, and a run that collected no
   tests, exited with a usage error, printed no pass/fail count, or ran out of time is
   ``not_checked`` with a reason (exit 2), never a survivor;
@@ -44,11 +47,12 @@ import re
 import shlex
 import signal
 import subprocess
+import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 RunStatus = Literal[
     "passed", "failed", "no_tests", "usage_error", "no_count", "runner_error", "timeout"
@@ -177,13 +181,47 @@ def _with_readable_summary(env: dict[str, str] | None) -> dict[str, str]:
     return out
 
 
+@contextlib.contextmanager
+def exit_on_signals() -> Iterator[None]:
+    """Within the block, SIGTERM and SIGHUP raise ``SystemExit`` instead of ending the process on
+    the spot, so a mutated file is restored and the test run killed (#631).
+
+    Only the first one raises: a repeat must not interrupt that clean-up. A signal the caller
+    already ignores (``nohup``) stays ignored, and a thread other than the main one cannot install
+    handlers, so there it does nothing."""
+    previous: dict[signal.Signals, Any] = {}
+
+    def stop(signum: int, _frame: object) -> None:
+        for sig in previous:
+            signal.signal(sig, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) is not signal.SIG_IGN:
+                previous[sig] = signal.getsignal(sig)
+        for sig in previous:
+            signal.signal(sig, stop)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _kill_group(proc: subprocess.Popen[str]) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 def run_tests(
     argv: list[str], *, cwd: Path, timeout_s: float, env: dict[str, str] | None = None
 ) -> RunOutcome:
     """Run ``argv`` (no shell) in ``cwd`` with a hard budget, and classify it.
 
     The child gets its own process group so a timeout kills pytest-xdist workers too, not
-    just the parent. stderr is merged into stdout because pytest prints usage errors there."""
+    just the parent. Nothing else reaches that group, so an interrupted check kills it too.
+    stderr is merged into stdout because pytest prints usage errors there."""
     start = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -195,11 +233,14 @@ def run_tests(
     try:
         output, _ = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        _kill_group(proc)
         output, _ = proc.communicate()
         return RunOutcome("timeout", None, duration_s=round(time.monotonic() - start, 3),
                           tail=(output or "")[-_TAIL_CHARS:])
+    except BaseException:
+        _kill_group(proc)
+        proc.wait()
+        raise
     return classify_run(proc.returncode, output or "", duration_s=time.monotonic() - start)
 
 
@@ -455,13 +496,21 @@ def _run_mutated(
     target = prepared.target
     stat = target.stat()
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def restore() -> None:
+        target.write_bytes(prepared.original)
+        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
     try:
         target.write_bytes(prepared.mutated)
         os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
         run = run_tests(argv, cwd=cwd, timeout_s=timeout_s, env=env)
     finally:
-        target.write_bytes(prepared.original)
-        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        try:
+            restore()
+        except BaseException:  # a signal in the middle of the write leaves a truncated file
+            restore()
+            raise
     return run, target.read_bytes() == prepared.original
 
 
@@ -470,7 +519,7 @@ def _entry(
     prepared: _Prepared | None = None, run: RunOutcome | None = None,
 ) -> dict[str, object]:
     """One mutation's result. ``mutation``, ``failed_tests`` and ``tests_run`` are the fields a
-    REVIEW ``mutation_checks`` entry carries, ready to copy. ``tests_run`` is 0 for every
+    ``mutation_checks`` entry carries, ready to copy. ``tests_run`` is 0 for every
     ``not_checked``, whatever the run counted, so the copy never reads as a survivor (#675)."""
     failed: list[str] = []
     tests_run = 0

@@ -10,7 +10,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import signal
+import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -21,6 +26,7 @@ from orchestrator.mutation_check import (
     Mutation,
     _with_readable_summary,
     classify_run,
+    exit_on_signals,
     mutated_timeout_s,
     mutation_check,
     parse_failed_tests,
@@ -627,3 +633,94 @@ def test_review_prompts_state_the_command_once_and_name_the_runs_adapter() -> No
     assert "--origin MODULE" in block and "not a surviving mutation" in block
     # No other stage's prompt changes.
     assert _MUTATION_CHECK_HEADING not in render_prompt(Stage.TEST, project_ref="p", **common)
+
+
+# --- interrupted in a live worktree (#631) ------------------------------------------------
+
+def _wait_for(ready: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + 30
+    while not ready():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.02)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_a_terminated_check_restores_the_file_and_kills_its_test_run(proj: Path, sig) -> None:
+    """IMPLEMENT runs the command in the worktree it commits, so a shell time limit must not leave
+    the mutation in the tree."""
+    pid_file = proj / "child.pid"
+    (proj / "tests" / "test_calc.py").write_text(
+        "import os, pathlib, time\nfrom calc import add\n\n\ndef test_add():\n"
+        "    if add(2, 3) != 5:\n"
+        f"        pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()) + '.')\n"
+        "        time.sleep(120)\n"
+    )
+    check = subprocess.Popen(
+        [sys.executable, "-c", "import sys; from orchestrator.cli import main; sys.exit(main())",
+         "mutation-check", "-C", str(proj), "--timeout", "120",
+         "--mutate", "calc.py:2:return a - b", "--", *_pytest("tests/test_calc.py")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        # A signal ignored by whoever runs this suite (nohup) would stay ignored in the child.
+        preexec_fn=lambda: signal.signal(sig, signal.SIG_DFL),
+    )
+    try:
+        _wait_for(lambda: pid_file.exists() and pid_file.read_text().endswith("."), "the mutant")
+        assert (proj / "calc.py").read_text() != SOURCE
+        child = int(pid_file.read_text().rstrip("."))
+        check.send_signal(sig)
+        assert check.wait(timeout=30) == 128 + sig
+    finally:
+        check.kill()
+        check.wait()
+    assert (proj / "calc.py").read_text() == SOURCE
+    _wait_for(lambda: not _alive(child), "the test run to die")
+
+
+def test_only_the_first_signal_raises_and_the_callers_handlers_come_back() -> None:
+    before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)
+    cleaned = False
+    with pytest.raises(SystemExit) as stopped, exit_on_signals():
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        finally:
+            os.kill(os.getpid(), signal.SIGTERM)  # a repeat must not cut the clean-up short
+            os.kill(os.getpid(), signal.SIGHUP)
+            cleaned = True
+    assert cleaned and stopped.value.code == 128 + signal.SIGTERM
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)) == before
+
+
+def test_a_signal_the_caller_ignores_stays_ignored() -> None:
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with exit_on_signals():
+            os.kill(os.getpid(), signal.SIGHUP)
+            assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_a_restore_cut_short_is_done_again(proj: Path, monkeypatch) -> None:
+    """A signal can land while the original is being written back, which truncates the file."""
+    real, writes = Path.write_bytes, []
+
+    def write(path: Path, data: bytes) -> int:
+        writes.append(data)
+        if len(writes) == 2:  # the first restore
+            real(path, b"")
+            raise SystemExit(143)
+        return real(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", write)
+    with pytest.raises(SystemExit):
+        _check(proj, "calc.py:2:return a - b")
+    assert (proj / "calc.py").read_text() == SOURCE

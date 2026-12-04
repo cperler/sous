@@ -233,3 +233,19 @@ def test_review_schemas_accept_an_optional_tests_run_count() -> None:
         assert not list(validator.iter_errors(wrap({**check, "tests_run": 0})))
         assert list(validator.iter_errors(wrap({**check, "tests_run": -1})))
         assert list(validator.iter_errors(wrap({**check, "tests_run": "12"})))
+
+
+def test_implement_schema_takes_optional_mutation_checks() -> None:
+    """#631: REVIEW's item shape, without the fields only REVIEW decides. Null is what codex sends
+    for a field it does not use."""
+    validator = Draft202012Validator(load_stage_schema("implement"))
+    base = {"files_changed": ["a.py"], "summary": "s", "committed": True}
+    check = {"mutation": "a.py:1 drop the guard", "failed_tests": ["t::x"], "tests_run": 3}
+    assert not list(validator.iter_errors(base))
+    for good in (None, [], [check], [{"mutation": "a.py:1", "failed_tests": []}]):
+        assert not list(validator.iter_errors({**base, "mutation_checks": good}))
+    for bad in ("ran some", [{"mutation": "a.py:1"}], [{**check, "tests_run": -1}],
+                [{**check, "failed_tests": "t::x"}]):
+        assert list(validator.iter_errors({**base, "mutation_checks": bad}))
+    item = load_stage_schema("implement")["properties"]["mutation_checks"]["items"]
+    assert not {"blocking", "blocking_reason"} & set(item["properties"])

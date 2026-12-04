@@ -841,8 +841,8 @@ def main(argv: list[str] | None = None) -> int:
                           "precede 'brainstorm')")
     mc = sub.add_parser(
         "mutation-check",
-        help="REVIEW's mutation check as one command (#542, #672): run the project's test "
-             "command (no shell) on the --test files, unmutated first, then once per --mutate, "
+        help="the mutation check REVIEW and IMPLEMENT use, as one command (#542, #672, #631): "
+             "run the project's test command (no shell) on the --test files, unmutated first, then once per --mutate, "
              "restoring the file each time. Prints one JSON object; exits 2, never a survivor, "
              "when a run collected no tests, hit a usage error, printed no pass/fail count, or "
              "ran out of time")
@@ -1170,17 +1170,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "mutation-check":
-        from .mutation_check import DEFAULT_BASELINE_LIMIT_S, mutation_check, unread_runs
+        from .mutation_check import (
+            DEFAULT_BASELINE_LIMIT_S,
+            exit_on_signals,
+            mutation_check,
+            unread_runs,
+        )
 
         test_argv = list(args.test_argv)
         if test_argv[:1] == ["--"]:
             test_argv = test_argv[1:]
-        code, report = mutation_check(
-            test_argv, cwd=Path(args.cwd).resolve(), tests=args.test, project=args.project,
-            mutations=args.mutate, origin=args.origin, timeout_s=args.timeout,
-            baseline_limit_s=(args.baseline_limit if args.baseline_limit is not None
-                              else DEFAULT_BASELINE_LIMIT_S),
-        )
+        with exit_on_signals():
+            code, report = mutation_check(
+                test_argv, cwd=Path(args.cwd).resolve(), tests=args.test, project=args.project,
+                mutations=args.mutate, origin=args.origin, timeout_s=args.timeout,
+                baseline_limit_s=(args.baseline_limit if args.baseline_limit is not None
+                                  else DEFAULT_BASELINE_LIMIT_S),
+            )
         _emit(report)
         for message in unread_runs(report):
             print(message, file=sys.stderr)
