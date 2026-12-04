@@ -88,8 +88,8 @@ _METHOD_NOTES: dict[str, str] = {
         "    # metrics object from the LAST stdout line (rc 0 on both runs); the REVIEW gate\n"
         "    # below runs it too (rc 1 twice on a machine with spare capacity blocks; a single\n"
         "    # rc 1 or an overloaded machine is an inconclusive advisory; other rcs are UNVERIFIED).\n"
-        "    # profile.toml's [bench] paths, when declared, skips that REVIEW leg for a change\n"
-        "    # that touches none of them (#634).\n"
+        "    # profile.toml's [bench] paths, when declared, skips both for a change that touches\n"
+        "    # none of them (#634, #665).\n"
     ),
 }
 
@@ -134,7 +134,8 @@ class Profile:
     test: dict[str, int] = field(default_factory=dict)
     # Benchmark settings (#634). ``paths`` lists the repo paths the ``bench`` command imports
     # (directories, files or globs) and becomes the generated adapter's ``bench_paths``: the
-    # REVIEW benchmark leg is skipped when a task changes none of them. Absent means always run.
+    # REVIEW benchmark leg is skipped when a task changes none of them, and the OPTIMIZE gate
+    # keeps a commit that changes none of them unmeasured (#665). Absent means always run.
     bench: dict[str, list[str]] = field(default_factory=dict)
     # The adapter-contract version the generated files target (checked at load for
     # project-owned adapters). (Re)generation always writes the engine's current one.
@@ -874,12 +875,13 @@ def _suite_limit_attr(profile: Profile) -> str:
 
 def _bench_paths_attr(profile: Profile) -> str:
     """The generated ``bench_paths`` class attribute (#634), or "" when profile.toml's
-    ``[bench]`` table declares no ``paths`` (the REVIEW benchmark leg then always runs)."""
+    ``[bench]`` table declares no ``paths`` (both benchmark gates then always run it)."""
     if "paths" not in profile.bench:
         return ""
     return (
         "\n    # Paths the benchmark imports (profile.toml [bench] paths, #634). REVIEW skips its\n"
-        "    # benchmark leg when a task changes none of them.\n"
+        "    # benchmark leg when a task changes none of them, and the engine keeps an OPTIMIZE\n"
+        "    # commit that changes none of them without measuring it (#665).\n"
         f"    bench_paths = {tuple(profile.bench['paths'])!r}\n"
     )
 

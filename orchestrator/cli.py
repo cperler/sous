@@ -849,20 +849,35 @@ def main(argv: list[str] | None = None) -> int:
                           "precede 'brainstorm')")
     mc = sub.add_parser(
         "mutation-check",
-        help="REVIEW's mutation check as one command (#542): run the test command (argv after "
-             "--, no shell) unmutated first, then with one line mutated, and restore the file. "
-             "Prints one JSON object; exits 2, never a survivor, when a run collected no tests, "
-             "hit a usage error, printed no pass/fail count, or timed out")
+        help="REVIEW's mutation check as one command (#542, #672): run the project's test "
+             "command (no shell) on the --test files, unmutated first, then once per --mutate, "
+             "restoring the file each time. Prints one JSON object; exits 2, never a survivor, "
+             "when a run collected no tests, hit a usage error, printed no pass/fail count, or "
+             "ran out of time")
     mc.add_argument("-C", "--cwd", default=".",
-                    help="workspace to run in; --mutate paths are relative to it")
-    mc.add_argument("--mutate", default=None, metavar="FILE:LINE:REPLACEMENT",
+                    help="workspace to run in; --mutate and --test paths are relative to it")
+    mc.add_argument("--project", default=argparse.SUPPRESS,
+                    help="project adapter whose unit-test command to run (default: the "
+                         "workspace's own .orchestration; may also precede 'mutation-check')")
+    mc.add_argument("--test", nargs="+", action="extend", default=[], metavar="PATH",
+                    help="test files or node ids to run; pass the narrowest file that covers "
+                         "the mutated line")
+    mc.add_argument("--mutate", action="append", default=[], metavar="FILE:LINE:REPLACEMENT",
                     help="replace the text of 1-indexed LINE (its indentation is kept unless "
-                         "REPLACEMENT starts with whitespace); omit to run only the baseline")
-    mc.add_argument("--timeout", type=float, default=None,
-                    help="per-run budget in seconds (default 90); a run over it is reported "
-                         "as timeout, not as killed or survived")
+                         "REPLACEMENT starts with whitespace). Repeat for several: each is "
+                         "applied on its own after one shared baseline. Omit to run only the "
+                         "baseline")
+    mc.add_argument("--origin", default=None, metavar="MODULE",
+                    help="first report where the test runner imports MODULE from, and refuse to "
+                         "go on when that is outside the workspace. Works without --mutate")
+    mc.add_argument("--baseline-limit", type=float, default=None, metavar="SECONDS",
+                    help="limit on a run of unmutated code (default 30); a slower baseline is "
+                         "refused as baseline_too_slow. A mutated run gets 3x the measured "
+                         "baseline, at least 20 s")
+    mc.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                    help="override the derived limit of each mutated run")
     mc.add_argument("test_argv", nargs=argparse.REMAINDER,
-                    help="-- then the project's test command and test paths, e.g. "
+                    help="-- then a test command to run instead of the adapter's, e.g. "
                          "-- uv run pytest tests/test_a.py tests/test_b.py")
     mg = sub.add_parser("runs-migrate",
                         help="move pre-#523 run dirs out of a legacy runs/ root into the dated "
@@ -1163,28 +1178,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "mutation-check":
-        from .mutation_check import DEFAULT_TIMEOUT_S, Mutation, mutation_check
+        from .mutation_check import DEFAULT_BASELINE_LIMIT_S, mutation_check, unread_runs
 
         test_argv = list(args.test_argv)
         if test_argv[:1] == ["--"]:
             test_argv = test_argv[1:]
-        try:
-            mutation = Mutation.parse(args.mutate) if args.mutate else None
-        except ValueError as exc:
-            p.error(str(exc))
         code, report = mutation_check(
-            test_argv, cwd=Path(args.cwd).resolve(), mutation=mutation,
-            timeout_s=args.timeout if args.timeout is not None else DEFAULT_TIMEOUT_S,
+            test_argv, cwd=Path(args.cwd).resolve(), tests=args.test, project=args.project,
+            mutations=args.mutate, origin=args.origin, timeout_s=args.timeout,
+            baseline_limit_s=(args.baseline_limit if args.baseline_limit is not None
+                              else DEFAULT_BASELINE_LIMIT_S),
         )
         _emit(report)
-        if report.get("outcome") == "not_checked":
-            failed = report.get("failed_run")
-            run = report.get("mutated_run" if failed == "mutation" else "baseline")
-            tail = run.get("tail", "") if isinstance(run, dict) else ""
-            print(f"mutation-check: NOT CHECKED — {failed} run: {report.get('reason')}. "
-                  "This is not a surviving mutation.", file=sys.stderr)
-            if tail:
-                print(tail, file=sys.stderr)
+        for message in unread_runs(report):
+            print(message, file=sys.stderr)
         return code
 
     if args.cmd == "runs-migrate":

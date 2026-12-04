@@ -224,6 +224,82 @@ def _direction(
     return "flat"
 
 
+def _regressed_rows(verdict: dict) -> dict[str, dict]:
+    """The metric rows that made a ``compare_benchmarks`` verdict ``regressed``, by name."""
+    return {
+        row["name"]: row for row in verdict["metrics"]
+        if row["judged"] and row["direction"] == "regressed"
+    }
+
+
+def _ratio(before: float, after: float) -> float | None:
+    """``after / before``, or None for a zero or negative baseline, where it means nothing."""
+    if before <= 0:
+        return None
+    ratio = after / before
+    return ratio if math.isfinite(ratio) else None
+
+
+def confirmed_regressions(first: dict, second: dict) -> list[dict]:
+    """The metrics that regressed past the tolerance in BOTH verdicts (#665).
+
+    The same metric has to be slower twice. A different one tripping in each run is what noise
+    looks like on a benchmark with many metrics, so it confirms nothing. Each row carries both
+    readings: ``name/unit/lower_is_better/tolerance``, ``before/after/ratio`` from the first
+    pair and ``rerun_before/rerun_after/rerun_ratio`` from the second. A ratio is
+    ``after / before``, None when the baseline has none."""
+    again = _regressed_rows(second)
+    return [
+        {
+            "name": name, "unit": row["unit"], "lower_is_better": row["lower_is_better"],
+            "tolerance": first["tolerance"],
+            "before": row["before"], "after": row["after"],
+            "ratio": _ratio(row["before"], row["after"]),
+            "rerun_before": again[name]["before"], "rerun_after": again[name]["after"],
+            "rerun_ratio": _ratio(again[name]["before"], again[name]["after"]),
+        }
+        for name, row in _regressed_rows(first).items() if name in again
+    ]
+
+
+def _reading(before: float, after: float, unit: str) -> str:
+    return f"{before:.6g} -> {after:.6g}{f' {unit}' if unit.strip() else ''}"
+
+
+def _ratio_text(ratio: float | None) -> str:
+    return "no ratio from this baseline" if ratio is None else f"{ratio:.4g}x"
+
+
+def format_regression(row: dict) -> str:
+    """One ``confirmed_regressions`` row as a line naming the metric, both readings and the
+    limit it passed, e.g. ``feed_books 9.1 -> 11.8 us (1.297x, tolerance 1.25x; ...)``."""
+    lower = row["lower_is_better"]
+    limit = 1 + row["tolerance"] if lower else 1 - row["tolerance"]
+    return (
+        f"`{row['name']}` {_reading(row['before'], row['after'], row['unit'])} "
+        f"({_ratio_text(row['ratio'])}, tolerance {limit:.4g}x"
+        f"{'' if lower else ', higher is better'}; re-run "
+        f"{_reading(row['rerun_before'], row['rerun_after'], row['unit'])}, "
+        f"{_ratio_text(row['rerun_ratio'])})"
+    )
+
+
+def unconfirmed_detail(first: dict, second: dict | None, problem: str = "") -> str:
+    """Why a slower first reading did not revert the commit: which metric, and what the re-run
+    said. ``second`` is None when the re-run gave no numbers, and ``problem`` says why."""
+    names = ", ".join(f"`{name}`" for name in _regressed_rows(first))
+    if second is None:
+        outcome = f"the re-run could not be compared ({problem})"
+    elif second["reason"] == "no_metrics_compared":
+        outcome = "the re-run shares no comparable metric"
+    elif others := _regressed_rows(second):
+        outcome = ("the re-run was slower on a different metric ("
+                   + ", ".join(f"`{name}`" for name in others) + ")")
+    else:
+        outcome = "the re-run did not measure it slower"
+    return f"{names} measured slower once and {outcome}, so the regression is not confirmed"
+
+
 def format_metric_rows(rows: list[dict]) -> list[str]:
     """One human line per metric row, shared by the engine's events and the completion note
     so the numbers a human reads on GitHub cannot disagree with the numbers in the run log."""

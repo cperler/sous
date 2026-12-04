@@ -242,7 +242,8 @@ CONTEXT_KEYS: dict[Stage, tuple[str, ...]] = {
 # Engine-INJECTED context keys (#72): folded into task.context by the engine directly
 # (not from a stage's structured output), so they are EXEMPT from the injective stage-write
 # map above and rendered/framed separately. ``prior_learnings`` is the cross-run KB recall
-# the engine folds at intake. Advisory ("may or may not apply"), so it is shed FIRST when
+# the engine folds at intake, as ``{stage, text}`` hits that ``prompt_context`` filters per
+# stage (#676). Advisory ("may or may not apply"), so it is shed FIRST when
 # the context ceiling is exceeded — durable stage-derived context always outranks it.
 ENGINE_INJECTED_KEYS: tuple[str, ...] = ("prior_learnings",)
 
@@ -874,10 +875,19 @@ def no_test_surface(task: Task) -> bool:
     )
 
 
+def _ran_no_tests(check: dict) -> bool:
+    """A ``mutation_checks`` entry whose run collected nothing (``tests_run: 0``, #675): neither
+    proof nor a survivor. An entry without the field, or with a malformed one, is judged on its
+    ``failed_tests`` alone."""
+    count = check.get("tests_run")
+    return isinstance(count, (int, float)) and not isinstance(count, bool) and count == 0
+
+
 def proving_mutation_count(output: dict) -> int:
     """How many of a REVIEW output's ``mutation_checks`` actually failed a test: a named
-    mutation with at least one failing test id. A survived mutation is a real record, but it
-    proves nothing in favor of the tests. Tolerant of any shape, since a model wrote it."""
+    mutation with at least one failing test id, from a run that ran tests. A survived mutation
+    is a real record, but it proves nothing in favor of the tests. Tolerant of any shape, since
+    a model wrote it."""
     checks = output.get("mutation_checks")
     if not isinstance(checks, list):
         return 0
@@ -885,6 +895,7 @@ def proving_mutation_count(output: dict) -> int:
         1 for check in checks
         if isinstance(check, dict)
         and str(check.get("mutation") or "").strip()
+        and not _ran_no_tests(check)
         and isinstance(check.get("failed_tests"), list)
         and any(str(test).strip() for test in check["failed_tests"])
     )
@@ -897,12 +908,14 @@ class SurvivorDisposition(NamedTuple):
     ``source="mutation_check"`` and carrying the verbatim ``mutation``) for every survivor the
     reviewer flagged ``blocking: true`` WITH a reason. ``noted``: ``non_blocking`` entries
     (``disposition="drop"``) for every other survivor. ``demoted``: survivors flagged blocking
-    without a reason, which the engine refuses to cycle on and events instead.
+    without a reason, which the engine refuses to cycle on and events instead. ``not_checked``:
+    mutations whose run collected no tests (#675), which did not survive anything; evented only.
     """
 
     blocking: list[dict]
     noted: list[dict]
     demoted: list[dict]
+    not_checked: list[dict]
 
 
 _MUTATION_LOCATION = re.compile(r"^\s*(?P<file>[^\s:]+?)(?::(?P<line>\d+))?(?=[\s:]|$)")
@@ -939,20 +952,30 @@ def surviving_mutant_disposition(output: dict) -> SurvivorDisposition:
     a noted gap, reported once in ``non_blocking`` and never filed.
 
     Tolerant of any shape, since a model wrote it: a survivor is a named mutation with no
-    recorded failing test (the exact complement of ``proving_mutation_count``), so a check
-    whose ``failed_tests`` is missing or malformed proves nothing and is handled as one.
+    recorded failing test, so a check whose ``failed_tests`` is missing or malformed proves
+    nothing and is handled as one. The exception is a run that collected no tests
+    (``tests_run: 0``, #675): that is returned as ``not_checked`` whatever else it claims,
+    because a run of nothing read as a survivor opened fix cycles for gaps that did not exist.
     """
     checks = output.get("mutation_checks")
     if not isinstance(checks, list):
-        return SurvivorDisposition([], [], [])
+        return SurvivorDisposition([], [], [], [])
     blocking: list[dict] = []
     noted: list[dict] = []
     demoted: list[dict] = []
+    not_checked: list[dict] = []
     for check in checks:
         if not isinstance(check, dict):
             continue
         mutation = _mutation_text(check)
         if not mutation:
+            continue
+        if _ran_no_tests(check):
+            not_checked.append({
+                "mutation": mutation,
+                "reason": "its run collected no tests (tests_run 0), so it proves nothing and "
+                          "survived nothing",
+            })
             continue
         failed = check.get("failed_tests")
         if isinstance(failed, list) and any(str(t).strip() for t in failed):
@@ -985,7 +1008,7 @@ def surviving_mutant_disposition(output: dict) -> SurvivorDisposition:
             blocking.append(issue)
         else:
             noted.append(_noted_gap(mutation, reason))
-    return SurvivorDisposition(blocking, noted, demoted)
+    return SurvivorDisposition(blocking, noted, demoted, not_checked)
 
 
 def _noted_gap(mutation: str, reason: str) -> dict:
@@ -1012,7 +1035,8 @@ def unchecked_named_survivors(open_mutants: Collection[str], output: dict) -> li
 
     The re-review is told to copy each named ``mutation`` string verbatim into its own
     ``mutation_checks``; the match is on the same normalization the convergence fingerprint
-    uses (whitespace-collapsed, case-folded), so cosmetic rewording still counts. Pure; the
+    uses (whitespace-collapsed, case-folded), so cosmetic rewording still counts. A re-run that
+    collected no tests (``tests_run: 0``, #675) did not re-check it. Pure; the
     engine events the misses (``named_survivor_unchecked``) and never vetoes on them — a
     reviewer that reads the fix instead of re-running it has still reviewed.
     """
@@ -1022,7 +1046,7 @@ def unchecked_named_survivors(open_mutants: Collection[str], output: dict) -> li
     seen: set[str] = set()
     if isinstance(checks, list):
         for check in checks:
-            if isinstance(check, dict):
+            if isinstance(check, dict) and not _ran_no_tests(check):
                 text = _mutation_text(check)
                 if text:
                     seen.add(_normalize_mutation(text))
@@ -1064,9 +1088,9 @@ def review_proof_gate(task: Task, result: StageResult) -> str | None:
         return None
     return (
         "review proof gate: the review approved a change with tests but recorded no proof "
-        "they mean anything. Apply a mutation to the change's source, run the covering tests, "
-        "and report tests_meaningful plus mutation_checks naming the mutation and the tests "
-        "that failed on it; if no check can settle it, say why in tests_not_checked_reason."
+        "they mean anything. Run `mutation-check` on the change's source and report "
+        "tests_meaningful plus mutation_checks naming the mutation and the tests that failed "
+        "on it; if no check can settle it, say why in tests_not_checked_reason."
     )
 
 
@@ -1303,13 +1327,29 @@ def render_learnings(task: Task, stage: Stage) -> tuple[str, int]:
     return "\n".join(shown), len(task.learnings) - len(shown)
 
 
-def prompt_context(task: Task, stage: Stage) -> dict:
-    """``task.context`` as a dispatch of ``stage`` should read it (#666).
+def prompt_context(task: Task, stage: Stage) -> tuple[dict, int]:
+    """``task.context`` as a dispatch of ``stage`` should read it, and how many of its
+    ``prior_learnings`` were left out. The stored context is never changed.
+
+    A cross-run lesson goes only to the stage it is about; one that names no stage goes to
+    every stage (#676). The hits become plain texts here, which is what the renderer takes. A
+    bare string is a hit stored before #676, which kept no stage. The count goes on
+    ``stage_dispatched`` as ``prior_learnings_withheld``."""
+    context = _issues_context(task, stage)
+    prior = context.get("prior_learnings")
+    if not isinstance(prior, list):
+        return context, 0
+    hits = [hit if isinstance(hit, dict) else {"text": str(hit)} for hit in prior]
+    shown = [hit["text"] for hit in hits if hit.get("stage") in (None, stage.value)]
+    return {**context, "prior_learnings": shown}, len(prior) - len(shown)
+
+
+def _issues_context(task: Task, stage: Stage) -> dict:
+    """``task.context`` with REVIEW's ``issues`` shown only where they are actionable (#666).
 
     REVIEW's ``issues`` are folded into the context too, with more detail than the learning
     keeps, so they follow the rule ``render_learnings`` applies to the same findings: only
-    IMPLEMENT and REVIEW see them, marked applied once a commit answered them. The stored
-    context is never changed."""
+    IMPLEMENT and REVIEW see them, marked applied once a commit answered them."""
     if "issues" not in task.context:
         return task.context
     if stage not in _REVIEW_FINDING_STAGES:
