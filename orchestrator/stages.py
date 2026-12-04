@@ -988,7 +988,8 @@ def _shared_sections(
       1. project commands  — stable project-wide (identical for every task & stage)
       2. task spec (title/body) — stable per-task (identical across the task's 6 stages)
       3. folded task context — per-task, grows as upstream stages complete
-      4. prior cross-run learnings (#72) — engine-injected advisory recall
+      4. prior cross-run learnings (#72) — engine-injected advisory recall; differs by stage
+         (#676), so it stays last
 
     Extracted from ``render_prompt`` so a multi-agent REVIEW's finder prompts
     (``render_review_plan``) are built from the SAME framing, differing only in the lens
@@ -1012,8 +1013,9 @@ def _shared_sections(
         if rendered:
             parts.append(f"## Context from earlier stages\n{rendered}")
 
-    # Cross-run KB recall (#72): prior learnings the engine folded at intake. Engine-injected
-    # (not a stage output), so it renders as its own hedged section — advisory, not a spec.
+    # Cross-run KB recall (#72): prior learnings the engine folded at intake, already narrowed
+    # to this stage's by ``state_machine.prompt_context`` (#676). Engine-injected (not a stage
+    # output), so it renders as its own hedged section — advisory, not a spec.
     prior = (context or {}).get("prior_learnings")
     if isinstance(prior, list) and prior:
         items = "\n".join(f"- {str(p)}" for p in prior)

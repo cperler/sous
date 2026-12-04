@@ -11,12 +11,13 @@ from orchestrator import learnings_kb as kb
 from orchestrator.cli import main as cli_main
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.engine import Engine
-from orchestrator.schemas.enums import ResultStatus, TaskState
+from orchestrator.schemas.enums import ResultStatus, Stage, TaskState
 from orchestrator.schemas.status import Task
 from orchestrator.state_machine import (
     _MAX_CONTEXT_BYTES,
     _context_bytes,
     _enforce_context_ceiling,
+    prompt_context,
 )
 from orchestrator.status_store import StatusStore
 from tests.conftest import FakeProject, FakeTaskSource, make_result
@@ -235,12 +236,175 @@ def test_cross_run_fold_lands_prior_learnings_in_a_second_run(tmp_path) -> None:
     t2 = eng.store.load_task("r2", "t2")
     prior = t2.context.get("prior_learnings")
     assert prior, "run-2's fresh task should inherit run-1's learnings via the KB"
-    assert any("authentication" in p for p in prior)
-    # The fold is durable AND renders (hedged) into a later model stage's prompt.
+    assert any("authentication" in p["text"] for p in prior)
+    # The fold is durable AND renders (hedged) into the prompt of the stage it is about.
     eng.record("r2", make_result(intake))  # intake ok
-    scope_prompt = eng.next_work("r2", "t2").prompt
-    assert "Prior cross-run learnings (may or may not apply)" in scope_prompt
-    assert "authentication" in scope_prompt
+    eng.record("r2", make_result(eng.next_work("r2", "t2")))  # scope ok
+    implement_prompt = eng.next_work("r2", "t2").prompt
+    assert "Prior cross-run learnings (may or may not apply)" in implement_prompt
+    assert "token intermittently rejected" in implement_prompt
+
+
+# --- #676: each stage is shown only its own lessons ---------------------------------
+
+_SECTION = "## Prior cross-run learnings"
+_DEP_CONFLICT = (
+    "merge conflict composing dependency branch 'task/738' into worktree (#216): Auto-merging "
+    "src/login.py\nCONFLICT (content): Merge conflict in src/login.py"
+)
+_BASE_CONFLICT = (
+    "base sync before DELIVER: merging origin/main into the task branch conflicts in 1 file(s): "
+    "login.py. The engine aborted its merge."
+)
+
+
+def _prompts_and_dispatches(eng: Engine, run: str = "r1") -> tuple[dict, dict]:
+    """Drive one titled task green: each stage's prompt and its ``stage_dispatched`` event."""
+    eng.create_run(run)
+    eng.add_task(run, "t1")
+    prompts = {}
+    while (w := eng.next_work(run, "t1")) is not None:
+        prompts[w.stage] = w.prompt
+        eng.record(run, make_result(w))
+    events = {Stage(e["stage"]): e for e in eng.store.read_events(run)
+              if e["type"] == "stage_dispatched"}
+    return prompts, events
+
+
+def test_each_stage_is_shown_only_its_own_and_untagged_lessons(tmp_path) -> None:
+    eng = _engine(tmp_path, _titled_project({"t1": "login backoff"}))
+    kb.append_learnings(eng._learnings_kb_path(), [
+        {"text": "login INTAKE-LESSON", "stage": "intake"},
+        {"text": "login REVIEW-LESSON", "stage": "review", "kind": "review"},
+        {"text": "login UNTAGGED-LESSON"},
+        {"text": "login ODD-STAGE-LESSON", "stage": "not-a-stage"},
+    ])
+    prompts, events = _prompts_and_dispatches(eng)
+    assert {Stage.INTAKE, Stage.IMPLEMENT, Stage.REVIEW} <= set(prompts)
+    for stage, prompt in prompts.items():
+        assert ("INTAKE-LESSON" in prompt) is (stage is Stage.INTAKE), stage
+        assert ("REVIEW-LESSON" in prompt) is (stage is Stage.REVIEW), stage
+        assert "UNTAGGED-LESSON" in prompt and "ODD-STAGE-LESSON" in prompt, stage
+        # what was left out is counted on the dispatch, never silent
+        withheld = 1 if stage in (Stage.INTAKE, Stage.REVIEW) else 2
+        assert events[stage]["prior_learnings_withheld"] == withheld, stage
+
+
+def test_a_stage_with_no_lesson_of_its_own_renders_no_section(tmp_path) -> None:
+    eng = _engine(tmp_path, _titled_project({"t1": "login backoff"}))
+    kb.append_learnings(eng._learnings_kb_path(), [{"text": "login hint", "stage": "intake"}])
+    prompts, _ = _prompts_and_dispatches(eng)
+    assert [s for s, p in prompts.items() if _SECTION in p] == [Stage.INTAKE]
+
+
+def test_a_task_with_no_kb_hits_renders_no_section(tmp_path) -> None:
+    eng = _engine(tmp_path, _titled_project({"t1": "login backoff"}))
+    kb.append_learnings(eng._learnings_kb_path(), [{"text": "unrelated widget"}])
+    prompts, events = _prompts_and_dispatches(eng)
+    assert not any(_SECTION in p for p in prompts.values())
+    assert {e["prior_learnings_withheld"] for e in events.values()} == {0}
+    assert "prior_learnings_recalled" not in {e["type"] for e in eng.store.read_events("r1")}
+
+
+def test_one_stages_lessons_cannot_take_every_slot(tmp_path) -> None:
+    """Six TEST lessons outrank the IMPLEMENT one, and IMPLEMENT is shown only its own."""
+    eng = _engine(tmp_path, _titled_project({"t1": "login backoff"}))
+    kb.append_learnings(eng._learnings_kb_path(), [
+        *({"text": f"login backoff quirk {i}", "stage": "test"} for i in range(6)),
+        {"text": "login IMPLEMENT-LESSON", "stage": "implement"},
+        *({"text": f"login UNTAGGED {i}"} for i in range(2)),
+    ])
+    prompts, _ = _prompts_and_dispatches(eng)
+    assert "IMPLEMENT-LESSON" in prompts[Stage.IMPLEMENT]
+    assert prompts[Stage.TEST].count("login backoff quirk") == 2
+    assert len(eng.store.load_task("r1", "t1").context["prior_learnings"]) == 5
+
+
+def test_the_recall_does_not_favour_intake_lessons(tmp_path) -> None:
+    """Recall runs at INTAKE but serves every stage, so being about INTAKE is not a match."""
+    eng = _engine(tmp_path, _titled_project({"t1": "login backoff"}))
+    kb.append_learnings(eng._learnings_kb_path(), [{"text": "setup quirk", "stage": "intake"}])
+    prompts, _ = _prompts_and_dispatches(eng)
+    assert not any(_SECTION in p for p in prompts.values())
+
+
+def test_hits_stored_before_676_still_render_in_every_stage(tmp_path) -> None:
+    task = Task(task_id="t", run_id="r", created_at="x", updated_at="x")
+    task.context = {"prior_learnings": ["old plain text"]}
+    context, withheld = prompt_context(task, Stage.REVIEW)
+    assert (context["prior_learnings"], withheld) == (["old plain text"], 0)
+
+
+def test_merge_conflict_log_is_recognized_only_where_the_harness_wrote_it() -> None:
+    assert kb.is_merge_conflict_log(f"intake (attempt 0): {_DEP_CONFLICT}")
+    assert kb.is_merge_conflict_log(f"recurring failure at intake (2x): {_DEP_CONFLICT}")
+    assert kb.is_merge_conflict_log(_BASE_CONFLICT)
+    assert not kb.is_merge_conflict_log(
+        "review rejected (cycle 1): a merge conflict composing dependency branches is swallowed"
+    )
+    assert not kb.is_merge_conflict_log("intake (attempt 0): git worktree add failed")
+    assert not kb.is_merge_conflict_log("")
+
+
+def test_legacy_merge_conflict_rows_are_left_out_at_recall_and_counted(tmp_path) -> None:
+    eng = _engine(tmp_path, _titled_project({"t1": "login backoff"}))
+    kb.append_learnings(eng._learnings_kb_path(), [
+        {"text": f"intake (attempt 0): {_DEP_CONFLICT}", "stage": "intake"},
+        {"text": f"recurring failure at intake (2x): {_DEP_CONFLICT}", "stage": "intake"},
+        {"text": _BASE_CONFLICT},
+    ])
+    prompts, _ = _prompts_and_dispatches(eng)
+    assert not any(_SECTION in p for p in prompts.values())
+    recalled = [e for e in eng.store.read_events("r1") if e["type"] == "prior_learnings_recalled"]
+    assert [(e["count"], e["skipped_merge_conflict"]) for e in recalled] == [(0, 3)]
+
+
+def test_merge_conflict_logs_are_not_harvested_and_the_drop_is_evented(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project, max_attempts=2, breaker_threshold=9)
+    eng.create_run("r1")
+    eng.add_task("r1", "t1")
+    for _ in range(2):
+        w = eng.next_work("r1", "t1")
+        assert w.stage is Stage.INTAKE
+        eng.record("r1", make_result(w, status=ResultStatus.FAILURE, error=_DEP_CONFLICT))
+    assert eng.store.load_task("r1", "t1").state is TaskState.FAILED
+    assert kb.read_entries(eng._learnings_kb_path()) == []
+    harvested = {e.get("source", "task"): e for e in eng.store.read_events("r1")
+                 if e["type"] == "learnings_harvested"}
+    assert harvested["task"]["skipped_merge_conflict"] == 2
+    assert harvested["retrospective"]["skipped_merge_conflict"] == 1
+
+
+def test_a_recurring_summary_and_its_attempt_row_share_one_slot(tmp_path) -> None:
+    """The fuller attempt row wins whichever of the two ranks first, and the freed slot goes
+    to the next lesson."""
+    attempt = "test (attempt 0): login suite red\n  failing: tests/test_login.py::test_x"
+    summary = "recurring failure at test (2x): login suite red"
+    other_stage = "recurring failure at review (2x): login suite red"
+    query = {"title_tokens": ["login", "suite"]}
+    for newest in (attempt, summary):
+        path = tmp_path / f"{newest[:4]}.jsonl"
+        kb.append_learnings(path, [
+            {"text": t, "ts": "2026-02-01" if t == newest else "2026-01-01"}
+            for t in (attempt, summary)
+        ] + [{"text": other_stage, "ts": "2025-12-01"}])
+        recall = kb.recall_learnings(path, query, limit=2)
+        assert [h["text"] for h in recall.hits] == [attempt, other_stage]
+        assert recall.skipped["duplicate"] == 1
+
+
+def test_a_summary_cut_short_still_matches_and_distinct_attempts_both_stay(tmp_path) -> None:
+    path = tmp_path / "kb.jsonl"
+    error = "login " + "detail " * 60
+    rows = [
+        f"test (attempt 0): {error}",
+        f"recurring failure at test (3x, across tasks): {error.strip()[:300]}",
+        "test (attempt 0): login red\n  failing: a",
+        "test (attempt 0): login red\n  failing: b",
+    ]
+    kb.append_learnings(path, [{"text": t} for t in rows])
+    recall = kb.recall_learnings(path, {"title_tokens": ["login"]})
+    assert {h["text"] for h in recall.hits} == {rows[0].strip(), rows[2], rows[3]}
 
 
 def test_env_escape_hatch_disables_harvest_and_fold(tmp_path, monkeypatch) -> None:
