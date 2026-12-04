@@ -95,14 +95,16 @@ from .host_slots import (
     suite_slot,
 )
 from .learnings_kb import (
-    append_learnings as append_kb_learnings,
-)
-from .learnings_kb import (
+    append_amendments,
     harvest_from_task,
     harvest_process_retrospective,
     is_capacity_notice,
+    outcome_amendments,
     relevant_learnings,
     resolve_kb_path,
+)
+from .learnings_kb import (
+    append_learnings as append_kb_learnings,
 )
 from .learnings_kb import (
     read_entries as read_kb_entries,
@@ -237,6 +239,7 @@ from .state_machine import (
     proving_mutation_count,
     remote_branch_sha,
     render_learnings,
+    reopen_failed_task,
     reset_for_fix_cycle,
     resolve_learnings,
     resume_point,
@@ -444,6 +447,16 @@ def _in_future(iso: str | None, *, now: datetime | None = None) -> bool:
         current = now if now is not None else datetime.now(UTC)
         return datetime.fromisoformat(iso) > current
     except ValueError:
+        return False
+
+
+def _not_before(later: str | None, earlier: str | None) -> bool:
+    """Is ``later`` at or after ``earlier``? Absent or unparsable stamps => False."""
+    if not later or not earlier:
+        return False
+    try:
+        return datetime.fromisoformat(later) >= datetime.fromisoformat(earlier)
+    except (TypeError, ValueError):
         return False
 
 
@@ -771,6 +784,24 @@ def _has_started(task: Task) -> bool:
         rec.status not in (StageStatus.PENDING, StageStatus.SKIPPED) or rec.attempt > 0
         for rec in task.stages.values()
     )
+
+
+def _since_last_retry(events: list[dict]) -> tuple[list[dict], int]:
+    """The events after the latest ``task_retried``, and how many retries the run has had (#698).
+
+    A retry makes the finalize steps that already ran out of date, so their receipts count only
+    from here. Keyed on the retry rather than ``run_reopened``: the batch breaker can pause a
+    run after it finalized, and a retry of that run re-opens nothing."""
+    marks = [i for i, ev in enumerate(events) if ev.get("type") == "task_retried"]
+    return (events[marks[-1] + 1:] if marks else events), len(marks)
+
+
+def _state_before_cascade(task: Task) -> TaskState:
+    """The state a cascade-blocked task returns to (#698). It never started, so it was held by
+    a human, waiting as a decomposition umbrella, or simply pending."""
+    if task.pending_approval_what:
+        return TaskState.BLOCKED_ON_HUMAN
+    return TaskState.BLOCKED if task.decomposition_children else TaskState.PENDING
 
 
 def _tests_in_flight(tasks: Iterable[Task]) -> list[str]:
@@ -1839,7 +1870,8 @@ class Engine:
 
         The claim is stamped on the admitted task (``file_claim_acquired_at``) so two
         processes cannot both acquire the same path, and it is never cleared once the task
-        has started (``add_dependency`` releases an unstarted one's): a review fix cycle wipes the post-SCOPE stage records, so any
+        has started, unless it fails and is retried (``add_dependency`` releases an unstarted
+        one's, ``retry_task`` a failed one's): a review fix cycle wipes the post-SCOPE stage records, so any
         DERIVED "already implementing" signal would hand the claim back mid-task. Release
         is by reaching a terminal state — including FAILED, so a waiter is never starved
         behind a task that will never finish.
@@ -2420,7 +2452,11 @@ class Engine:
             # Anchor = last SUCCESSFUL checkpoint. Always handed to the runner (salvage_anchor)
             # so a failed attempt can report the commits it made past it (#59), independent
             # of whether this dispatch resets.
-            anchor = task.last_checkpoint.get("tag") if task.last_checkpoint else None
+            # After a retry of a failed task (#698) it is the commit that retry started from,
+            # until a stage checkpoints again, so the work already on the branch is kept.
+            anchor = task.retry_anchor or (
+                task.last_checkpoint.get("tag") if task.last_checkpoint else None
+            )
             salvage_anchor = anchor
             # Reset only a retry (FAILED) or crash-resume (RUNNING) — a first attempt
             # starts from a clean tree by construction — AND only when the prior attempt's
@@ -2447,6 +2483,11 @@ class Engine:
             prior_learnings = self._recall_prior_learnings(task, stage)
             if prior_learnings:
                 task.context["prior_learnings"] = prior_learnings
+        # #698: a retried task lost its port block when it failed. Reserved here, not by the
+        # retry command, because the registry frees a block whose owning process is gone.
+        ports_event = (
+            self._reserve_ports_after_retry(run_id, task, stage) if task.retries else None
+        )
         # #666: resolved entries, and review findings outside IMPLEMENT/REVIEW, are left out of
         # the prompt. The count rides ``stage_dispatched`` so the omission is never silent.
         learnings, learnings_withheld = render_learnings(task, stage)
@@ -2619,10 +2660,7 @@ class Engine:
             # #272: dispatch metadata like cwd/env — hash-excluded (see the field docstring).
             tool_policy=tool_policy,
             permission_posture=permission_posture,  # #304, hash-excluded for the same reason
-            # #546: names this fix cycle's log files. A TEST-driven cycle (#541) and a
-            # base-sync re-run (#585) restart the same stages at attempt 0, so they count
-            # too; the sum only ever grows.
-            review_cycle=task.review_cycles + task.test_fix_cycles + task.base_sync_cycles,
+            review_cycle=task.log_cycle,  # #546: names this pass's log files
         )
         # #314: persist the prompt that produced this dispatch, and fingerprint it, BEFORE
         # the commit below — evidence-first, matching commit_task_events' events-before-doc
@@ -2680,6 +2718,9 @@ class Engine:
             # disk and renders in the later stages' prompts too (not just this dispatch's).
             if prior_learnings and "prior_learnings" not in t.context:
                 t.context["prior_learnings"] = prior_learnings
+            if ports_event is not None and ports_event["type"] == "ports_allocated":
+                t.context["port_base"] = ports_event["port_base"]
+                t.context["port_count"] = ports_event["port_count"]
 
         # #174: commit the task mutation and its bookkeeping events transactionally —
         # events appended FIRST, the task doc written LAST as the single durable commit
@@ -2689,7 +2730,7 @@ class Engine:
         # runs so they can read `superseded_lease`, which the mutator captures under the
         # lock.
         def _dispatch_events(_t: Task) -> list[dict]:
-            evs: list[dict] = []
+            evs: list[dict] = [ports_event] if ports_event is not None else []
             # #142: when a resume supersedes an outstanding lease, retire the old
             # work_item_id with its own event FIRST — so a consumer scanning the timeline
             # sees the superseded dispatch closed out before the re-dispatch, and never
@@ -4157,6 +4198,7 @@ class Engine:
                     # may those of an IMPLEMENT that reported itself blocked (#707).
                     if effective.checkpoint and implement_blocked_reason is None:
                         t.last_checkpoint = effective.checkpoint
+                        t.retry_anchor = None  # #698: superseded by the newer checkpoint
                     # #666: retire what this success settled. Before the review verdict below
                     # appends its own entries, which the NEXT review is the one to settle. A
                     # checkpoint that did not move means the stage committed nothing. A blocked
@@ -6920,7 +6962,7 @@ class Engine:
                  "from": previous.value if previous is not None else None,
                  "to": ReviewBudget.LONG.value, "reason": "review_timed_out"},
             )
-        cycle = task.review_cycles + task.test_fix_cycles + task.base_sync_cycles
+        cycle = task.log_cycle
         root = Path(self.store.root)
         streams: list[tuple[str, str]] = []
         unreadable = 0
@@ -8135,6 +8177,147 @@ class Engine:
         # from reject()'s (each new operator finalize path stays correct by construction).
         self._finalize_task_terminal(run_id, task, disposition=disposition, reason=reason)
         return task
+
+    # --- retry a failed task in its own run (#698) ------------------------------
+    def retry_task(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        reason: str,
+        retried_by: str | None = None,
+        alive: Callable[[int], bool] | None = None,
+    ) -> dict:
+        """Re-open a FAILED task at the stage that failed, with a fresh retry budget, and free
+        the dependents its failure blocked. Returns what changed; the caller then re-runs the
+        driver, because nothing is dispatched here.
+
+        The branch, its commits, the worktree and every completed stage are kept (see
+        ``reopen_failed_task``). A dependent that another dead task also blocks stays blocked.
+        A finalized run goes back to RUNNING, and finalizes again later: the integration gate,
+        the retrospective and the ``run_finalized`` alert all run anew. A PAUSED or PARKED run
+        stays so, for its own command to release.
+
+        Raises ``ContractError``, having written nothing, when the task is not FAILED, the run
+        was retired, a driver still owns the run, or the task's worktree is gone.
+
+        The failed task's document is written LAST, after the run document and the dependents.
+        Until then it still reads FAILED, so running the command again after a crash finishes
+        the job. States are read from the task documents, since the run's refs are a cache the
+        interrupted call may already have moved. The dispatch lock is held throughout, so no
+        dispatch sees the half-written state."""
+        run = self.store.load_run(run_id)
+        if task_id not in {ref.task_id for ref in run.task_refs}:
+            raise ContractError(f"task {task_id} is not registered in run {run_id}")
+        # Git is read before the lock, so it never makes another dispatch wait.
+        head, clean, head_problem = self._worktree_commit(self.store.load_task(run_id, task_id))
+
+        with self.store.with_dispatch_lock(run_id):
+            run = self.store.load_run(run_id)
+            docs = {ref.task_id: self.store.load_task(run_id, ref.task_id)
+                    for ref in run.task_refs}
+            states = {tid: doc.state for tid, doc in docs.items()}
+            dag = Dag(run.dependency_graph)
+            task = docs[task_id]
+            if task.state is not TaskState.FAILED:
+                hint = ""
+                if task.state is TaskState.CASCADE_BLOCKED:
+                    blockers = ", ".join(dag.dead_upstream(task_id, states))
+                    hint = f"; it is blocked by {blockers}, so retry that instead"
+                raise ContractError(
+                    f"task {task_id} is not failed (state {task.state.value}){hint}"
+                )
+            stage = next_stage(task)
+            if stage is None:
+                raise ContractError(f"task {task_id} has no stage left to retry")
+            worktree = task.context.get("worktree")  # unset when INTAKE is what failed
+            if worktree and not Path(str(worktree)).is_dir():
+                raise ContractError(
+                    f"the worktree of task {task_id} is gone; restore it with "
+                    f"`git worktree add {worktree} {task.context.get('branch')}`, then retry"
+                )
+            released, still_blocked = dag.release_on_retry(task_id, states)
+            restored = {tid: _state_before_cascade(docs[tid]) for tid in released}
+            failed_record = task.stages[stage]
+            previous_error = failed_record.error or task.last_error
+            previous_state = run.state
+
+            def _reopen_run(r: Run) -> None:
+                nonlocal previous_state
+                # Checked under the run lock: a driver stamps its claim under it too.
+                self._refuse_retry_of_run(r, alive=alive)
+                previous_state = r.state
+                for ref in r.task_refs:
+                    if ref.task_id == task_id:
+                        ref.state = TaskState.PENDING
+                    elif ref.task_id in restored:
+                        ref.state = restored[ref.task_id]
+                if r.state in TERMINAL_RUN_STATES:
+                    r.state = RunState.RUNNING
+
+            def _run_events(r: Run) -> list[dict]:
+                if r.state is previous_state:
+                    return []
+                return [{"ts": _now(), "type": "run_reopened", "run_id": run_id,
+                         "previous_state": previous_state.value, "retried": task_id}]
+
+            run = self.store.commit_run_events(run_id, _reopen_run, _run_events)
+            for tid, state in restored.items():
+
+                def _unblock(t: Task, state: TaskState = state) -> None:
+                    t.state = state
+
+                docs[tid] = self.store.commit_task_events(
+                    run_id, tid, _unblock,
+                    [{"ts": _now(), "type": "cascade_unblocked", "run_id": run_id,
+                      "task_id": tid, "retried": task_id, "state": state.value}],
+                )
+            event = {
+                "ts": _now(), "type": "task_retried", "run_id": run_id, "task_id": task_id,
+                "stage": stage.value, "reason": reason, "retried_by": retried_by,
+                "retry": task.retries + 1, "failed_attempt": failed_record.attempt,
+                "previous_error": previous_error[:500] if previous_error else None,
+                "kept_commit": head, "unblocked": released, "still_blocked": still_blocked,
+            }
+            if head is None and worktree:
+                event["kept_commit_unknown"] = head_problem
+            elif head is not None and not clean:
+                event["uncommitted_changes"] = True
+
+            def _reopen_task(t: Task) -> None:
+                reopen_failed_task(t, anchor=head)
+
+            docs[task_id] = self.store.commit_task_events(
+                run_id, task_id, _reopen_task, [event]
+            )
+        for tid in (task_id, *released):
+            self.store.write_task_index(tid, render_task_index(docs[tid]))
+        return {
+            "task_id": task_id, "stage": stage.value, "retry": docs[task_id].retries,
+            "run_state": run.state.value, "unblocked": released, "still_blocked": still_blocked,
+        }
+
+    def _refuse_retry_of_run(self, run: Run, *, alive: Callable[[int], bool] | None) -> None:
+        """Raise when ``run`` cannot take a retry (#698): it was retired, or a driver owns it.
+
+        A claim on a running process, or on another machine, still counts as owned unless that
+        driver logged its own exit. The exit must belong to the claim: the log also holds
+        earlier drivers', and a new driver claims the run before it logs its start. A stale
+        heartbeat proves nothing, since a loaded machine can delay one."""
+        if run.state is RunState.SUPERSEDED:
+            raise ContractError(
+                f"run {run.run_id} was retired as superseded; retry the work in its successor"
+            )
+        claim = self.driver_claim(run.run_id, alive=alive, run=run)
+        if claim["state"] not in ("live", "foreign_host"):
+            return
+        log = liveness_from_log(self.store.root, claim, run_id=run.run_id)
+        if log["exited"] and _not_before(log["started_at"], claim["claimed_at"]):
+            return
+        raise ContractError(
+            f"run {run.run_id} still has a driver (pid {claim['pid']} on {claim['host']}, "
+            f"{claim['state']}); stop it before retrying a task"
+        )
 
     # --- retire a superseded run (#257) ----------------------------------------
     def retire(
@@ -9494,6 +9677,34 @@ class Engine:
         except (TypeError, ValueError):
             return None
 
+    def _reserve_ports_after_retry(self, run_id: str, task: Task, stage: Stage) -> dict | None:
+        """Reserve a new port block for a retried task that has none (#698), as INTAKE did the
+        first time, and put it in ``task.context`` so this dispatch's prompt and env carry it.
+
+        Returns the event to commit with the dispatch, or None when there is nothing to do. A
+        failure is reported in that event and never stops the dispatch."""
+        if (
+            stage is Stage.INTAKE
+            or task.context.get("port_base") is not None
+            or not project_needs_ports(self.project)
+        ):
+            return None
+        event: dict = {"ts": _now(), "run_id": run_id, "task_id": task.task_id,
+                       "stage": stage.value, "retry": task.retries}
+        try:
+            registry = registry_for_project(self.project)
+            base = registry.allocate(run_id, task.task_id, pid=os.getpid())
+        except Exception as exc:  # noqa: BLE001 - ports are best-effort, as they are at INTAKE
+            return {**event, "type": "ports_allocation_failed", "level": "warning",
+                    "error": str(exc)}
+        if base is None:
+            return {**event, "type": "ports_allocation_failed", "level": "warning",
+                    "error": "no free port block in the project's range"}
+        task.context["port_base"] = base
+        task.context["port_count"] = registry.block_size
+        return {**event, "type": "ports_allocated", "port_base": base,
+                "port_count": registry.block_size}
+
     def _release_ports(self, run_id: str, task: Task) -> None:
         """Best-effort release of a terminal task's port block (#5). Guarded on the task
         actually holding one (``port_base`` in context) so a no-op project never touches the
@@ -10496,6 +10707,8 @@ class Engine:
 
         A dedicated lock spans composition through filing. Concurrent/repeated finalizers
         therefore run the expensive gate once and cannot create duplicate tracker issues.
+        A retry of a failed task (#698) changes what the batch contains, so a receipt from
+        before the latest one does not count and the gate runs again.
         The detailed result is retained as ``batch-integration-gate.json`` in the run log.
         """
         artifact = self.store.root / "batch-integration-gate.json"
@@ -10504,7 +10717,7 @@ class Engine:
             prior_receipt = next(
                 (
                     event
-                    for event in self.store.read_events(run_id)
+                    for event in _since_last_retry(self.store.read_events(run_id))[0]
                     if event.get("type")
                     in {"batch_integration_gate_ran", "batch_integration_gate_skipped"}
                 ),
@@ -10640,8 +10853,13 @@ class Engine:
         The intent is durable before the external side effect. A recovery that finds an
         intent without a receipt asks the task source to create-or-look-up the follow-up
         under the same key, closing the crash window between those two operations.
+
+        After a retry of a failed task (#698) the gate runs again: red for the same operations
+        is the bug already filed, so that one is returned, and anything else files a new bug
+        under its own key.
         """
-        events = self.store.read_events(run_id)
+        all_events = self.store.read_events(run_id)
+        events, retry_round = _since_last_retry(all_events)
         prior = next(
             (
                 event
@@ -10652,6 +10870,22 @@ class Engine:
         )
         if prior is not None:
             return prior.get("ref")
+        same = next(
+            (
+                event
+                for event in reversed(all_events)
+                if event.get("type") == "batch_integration_gate_fix_filed"
+                and sorted(event.get("failing") or []) == sorted(failing)
+            ),
+            None,
+        )
+        if same is not None:
+            self.store.append_event(
+                run_id,
+                {"ts": _now(), "type": "batch_integration_gate_fix_reused", "run_id": run_id,
+                 "ref": same.get("ref"), "failing": failing, "retry_round": retry_round},
+            )
+            return same.get("ref")
         task_source = getattr(self.project, "task_source", None)
         file_followup = getattr(task_source, "file_followup", None)
         file_followup_keyed = getattr(task_source, "file_followup_keyed", None)
@@ -10696,6 +10930,7 @@ class Engine:
             str(intent["idempotency_key"])
             if intent is not None and intent.get("idempotency_key")
             else f"batch-integration-gate-fix:{run_id}"
+            + (f":retry{retry_round}" if retry_round else "")
         )
         recovering = intent is not None
         if not recovering:
@@ -11104,8 +11339,13 @@ class Engine:
         if not self._learnings_kb_enabled():
             return
         skipped = sum(1 for text in task.learning_texts if is_capacity_notice(text))
+        amended: list[dict] = []
         try:
-            written = harvest_from_task(self._learnings_kb_path(), task, run_id)
+            kb_path = self._learnings_kb_path()
+            written = harvest_from_task(kb_path, task, run_id)
+            if task.retries:  # #698: rows from the earlier ending still carry its outcome
+                amended = append_amendments(kb_path, outcome_amendments(
+                    read_kb_entries(kb_path), run_id=run_id, task=task))
         except Exception as exc:  # noqa: BLE001 - KB harvest must never break finalize
             self.store.append_event(
                 run_id,
@@ -11119,6 +11359,13 @@ class Engine:
                 {"ts": _now(), "type": "learnings_harvested", "run_id": run_id,
                  "task_id": task.task_id, "count": len(written),
                  "skipped_capacity": skipped},
+            )
+        if amended:
+            self.store.append_event(
+                run_id,
+                {"ts": _now(), "type": "learnings_outcome_amended", "run_id": run_id,
+                 "task_id": task.task_id, "count": len(amended),
+                 "task_outcome": task.state.value},
             )
 
     def _harvest_process_retrospective(self, run_id: str, task: Task) -> None:
@@ -11349,7 +11596,8 @@ class Engine:
         must never break finalize, since the run's real work is already done and its state
         already written. The emission event is deduped on a prior one so a repeat
         ``_maybe_finalize_run`` (an out-of-band ``reject()`` after every task went terminal)
-        rewrites the artifact idempotently without appending a second receipt."""
+        rewrites the artifact idempotently without appending a second receipt. A finalize
+        after a retry (#698) covers new work, so it does get its own."""
         try:
             retro = self.retrospective(run_id)
             self.store.write_run_artifact("retrospective.md", render_retrospective(retro))
@@ -11362,7 +11610,7 @@ class Engine:
             return
         already = any(
             ev.get("type") == "retrospective_emitted"
-            for ev in self.store.read_events(run_id)
+            for ev in _since_last_retry(self.store.read_events(run_id))[0]
         )
         if not already:
             self.store.append_event(

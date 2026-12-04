@@ -55,10 +55,9 @@ def stream_basename(
     survives too — the first call (K=0) keeps the bare name, so the 99%-no-retry case is
     unchanged, and a phase-less (single-call) dispatch names files exactly as it always did.
 
-    A fix cycle (#546 review, #541 red TEST, #585 base sync) re-opens part of the pipeline
-    with fresh stage records, so each re-run stage starts again at attempt 0; ``cycle``
-    (``Task.review_cycles + Task.test_fix_cycles + Task.base_sync_cycles`` at dispatch)
-    inserts ``.cycle<C>`` after the attempt so the re-run never overwrites the earlier
+    A fix cycle (#546 review, #541 red TEST, #585 base sync) or a retry of a failed task (#698)
+    re-opens part of the pipeline with fresh stage records, so each re-run stage starts again
+    at attempt 0; ``cycle`` (``Task.log_cycle`` at dispatch) inserts ``.cycle<C>`` after the attempt so the re-run never overwrites the earlier
     pass's files. Cycle 0 keeps the pre-#546 name."""
     stem = f"{stage_value}-attempt{attempt}"
     if cycle:
