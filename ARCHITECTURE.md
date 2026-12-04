@@ -668,6 +668,22 @@ never satisfy.
   process; the operator does that separately. If it reports later, `record` refuses the result
   (`result_rejected` event, `StaleResultError`) and the scheduler keeps driving the other tasks
   (#594). A result that garbles a lease still held stays fatal to the driver.
+- **Retry path for a failed task** (#698). `Engine.retry_task()` (`orchestrator retry`) re-opens a
+  `failed` task at the stage that failed; it dispatches nothing, so the driver is re-run after it.
+  **Kept:** the branch and its commits, the worktree, finished stages, the PR, approvals and
+  learnings. The worktree's HEAD becomes `Task.retry_anchor`, which later attempts reset to until a
+  stage checkpoints again, so a second failure cannot drop the earlier commits. **Renewed:** the
+  attempt count, the breaker streak, and the infra, rate-limit, salvage, test-fix and base-conflict
+  budgets. `review_cycles` is not: running out of those parks a task, it does not fail it. The file
+  claim and the port block were given up at the failure and are won again at dispatch.
+  **Dependents:** a cascade-blocked one returns to its earlier state once no other dead task is
+  above it (`Dag.release_on_retry`, decided from current states). **Refused:** a task that is not
+  `failed`, a retired run, a missing worktree, and a run whose driver is alive or on another
+  machine, unless that driver logged its own exit. **Write order:** run document, dependents, then
+  the failed task last, so running the command again completes an interrupted one. **Finalize:** a
+  finished run goes back to `running` (`run_reopened`), and the integration gate and the
+  retrospective ignore receipts older than the latest `task_retried`. A gate that is red for the
+  same operations keeps the bug it already filed.
 - **No-change ending** (#682). When IMPLEMENT returns `committed: false`, the task has no PR, and
   git confirms it (`Engine._confirm_no_change`: no commits in `base_sha..HEAD` and a clean
   worktree), the task ends in the terminal `no_change_needed` state and its remaining stages are

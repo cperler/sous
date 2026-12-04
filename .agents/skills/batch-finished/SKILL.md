@@ -41,6 +41,9 @@ logs. Stop and ask at the points marked **STOP**.
    - **work on the branch**: a timeout or a breaker trip with the change complete. It needs a
      follow-on run or hand-finishing; leave its branch alone and list it for the human.
    - **real failure**: report it and leave the issue open.
+   For the last two, `orchestrator --run RUN retry --task <id> --reason "..."` re-opens the task in
+   this run once the cause is fixed, keeping its branch and unblocking its dependents (#698). Offer
+   it to the human now: it needs the task's worktree, so do not remove that one if they want it.
    A task in state `no_change_needed` is **not** a failure: IMPLEMENT reported the work already
    done and committed nothing, so there is no PR. Read `stages/<N>/completion-note.md` (also
    posted on the issue) and check the commit or code it names, because no review confirmed it.

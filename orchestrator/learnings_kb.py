@@ -585,6 +585,24 @@ def harvest_from_task(path: str | Path, task: object, run_id: str, *, now: str |
     return append_learnings(path, entries)
 
 
+def outcome_amendments(entries: list[dict], *, run_id: str, task: object) -> list[dict]:
+    """Amendments that bring one task's rows to the outcome it has now (#698). Pure.
+
+    A retried task is harvested at each ending, and dedupe keeps the rows of its first one,
+    so a lesson from a failure the retry fixed would stay stamped ``failed``. Only rows that
+    already carry an outcome are amended; feed the result to ``append_amendments``."""
+    outcome = _terminal_outcome(task)
+    task_id = getattr(task, "task_id", None)
+    if outcome is None:
+        return []
+    return [
+        {"amends": e["id"], "task_outcome": outcome, "reason": "task ended again after a retry"}
+        for e in entries
+        if e.get("id") and e.get("run_id") == run_id and e.get("task_id") == task_id
+        and e.get("task_outcome") not in (None, outcome)
+    ]
+
+
 def harvest_process_retrospective(
     path: str | Path, task: object, run_id: str, *, now: str | None = None
 ) -> list[dict]:

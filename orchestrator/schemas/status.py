@@ -437,6 +437,16 @@ class Task(_StatusModel):
     # Of those, the conflicts. Bounded at ``max_attempts - 1``; the next conflict parks the
     # task for a human instead of failing it, because the work itself is intact.
     base_sync_conflicts: int = 0
+    # How many times a human re-opened this task after it FAILED (``Engine.retry_task``, #698).
+    # Additive like the two below: older task docs load with the defaults.
+    retries: int = 0
+    # Log-file cycles used up by earlier retries. A retry restarts its stage at attempt 0 and
+    # zeroes ``test_fix_cycles``, so without this its files would overwrite the failed round's.
+    retired_cycles: int = 0
+    # The commit the worktree was on when the task was retried. Until a stage checkpoints
+    # again, later attempts reset to it rather than to ``last_checkpoint``, which would drop
+    # commits the failed attempt (or a human) left on the branch.
+    retry_anchor: str | None = None
     # Fingerprints (file:description, normalized) of the LAST rejection's blocking
     # issues — the convergence key (#15): a re-review whose issues are a subset of
     # these (no net-new findings, none critical) has converged and auto-approves.
@@ -568,6 +578,16 @@ class Task(_StatusModel):
     @property
     def is_terminal(self) -> bool:
         return self.state in TERMINAL_TASK_STATES
+
+    @property
+    def log_cycle(self) -> int:
+        """Which pass over the pipeline a dispatch belongs to, for naming its log files (#546).
+
+        Every fix cycle and every retry restarts stages at attempt 0, so this only ever grows."""
+        return (
+            self.review_cycles + self.test_fix_cycles + self.base_sync_cycles
+            + self.retired_cycles
+        )
 
     @property
     def learning_texts(self) -> list[str]:

@@ -26,6 +26,7 @@ from .schemas.enums import (
     ResultStatus,
     Stage,
     StageStatus,
+    TaskState,
 )
 from .schemas.status import ResumeCursor, StageRecord, Task
 from .schemas.work import Metered, StageResult
@@ -1220,6 +1221,54 @@ def reset_for_fix_cycle(task: Task, from_stage: Stage, *, cause: str = "review")
         stage=from_stage, hint=f"{cause} fix cycle: re-running from {from_stage.value}"
     )
     return reset
+
+
+def reopen_failed_task(task: Task, *, anchor: str | None) -> Stage | None:
+    """Re-open a FAILED task at the stage that failed, with a fresh retry budget (#698).
+
+    The failed stage gets a fresh record, so it restarts at attempt 0. Completed stages, the
+    branch and worktree, the PR, approvals, ``last_checkpoint`` and the learnings all stay.
+    ``anchor`` is the commit the worktree is on now (see ``Task.retry_anchor``).
+
+    ``review_cycles`` and ``base_sync_cycles`` stay too: running out of review rework parks a
+    task rather than failing it, and the counts are part of its history. The file claim is
+    dropped because another task may have taken those files since, so it must be won again.
+
+    Returns the re-opened stage, or None (task unchanged) when no stage is left to run."""
+    stage = next_stage(task)
+    if stage is None:
+        return None
+    task.stages[stage] = StageRecord()
+    # Fold the spent cycles into the log-file numbering before zeroing the budget. The extra
+    # one keeps the numbers apart when no fix cycle was spent.
+    task.retired_cycles += task.test_fix_cycles + 1
+    task.test_fix_cycles = 0
+    task.base_sync_conflicts = 0
+    task.error_signatures = []
+    task.infra_resets = 0
+    task.rate_limit_waits = 0
+    task.salvage_count = 0
+    task.salvage_in_place = False
+    task.last_error = None
+    task.not_before = None
+    task.pending_fallback_model = None
+    task.test_wait_for_quiet = False
+    task.session_ref = None
+    task.session_provider = None
+    task.session_stage = None
+    task.file_claim_acquired_at = None
+    task.file_contention_deferred_on = []
+    # The failure released the port block and INTAKE will not run again to take another, so
+    # ``next_work`` reserves one when it sees the key missing.
+    task.context.pop("port_base", None)
+    task.context.pop("port_count", None)
+    task.retry_anchor = anchor
+    task.retries += 1
+    task.resume_cursor = ResumeCursor(
+        stage=stage, hint=f"retry {task.retries}: re-running {stage.value} after the task failed"
+    )
+    task.state = TaskState.PENDING
+    return stage
 
 
 _REVIEW_LEARNING_KINDS = ("review_rejection", "review_fixup")
