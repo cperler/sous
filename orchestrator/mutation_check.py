@@ -9,16 +9,25 @@ survived".
 
 ``orchestrator mutation-check`` runs that check as one command:
 
-* the test command is given as argv after ``--`` and executed without a shell, so there is
-  no word-splitting to get wrong;
-* the UNMUTATED baseline always runs first, and must pass with a non-zero count;
+* the test command is the project adapter's own (``test_unit_cmd`` narrowed to ``--test``), or
+  argv given after ``--``, and is executed without a shell, so nothing is word-split;
+* ``--origin MODULE`` first asks the test runner itself where it imports MODULE from (a
+  collected probe that WRITES the path to a file, so no output capture can hide it) and
+  refuses to go on when that is outside the workspace or cannot be established (#672);
+* the UNMUTATED baseline runs once, and must pass with a non-zero count;
+* then each ``--mutate`` is applied, run and restored on its own. The file is restored in
+  ``finally`` and re-read to confirm it is byte-identical;
 * each run is classified from the runner's own summary line, and a run that collected no
-  tests, exited with a usage error, printed no pass/fail count, or timed out is reported as
-  an error (exit 2, one JSON object naming which run and why) — never as a survivor;
-* the mutated file is restored in ``finally`` and re-read to confirm it is byte-identical.
+  tests, exited with a usage error, printed no pass/fail count, or ran out of time is
+  ``not_checked`` with a reason (exit 2), never a survivor;
 * a mutated ``.py`` file must still compile, checked before any run: a replacement aimed
   one line off (diff hunk numbers, pred-night-1120 #621 and #2136) broke the syntax, the
   test run then failed at collection, and that read as a killed mutant.
+
+There is one time rule per kind of run. A run of UNMUTATED code (origin probe, baseline) gets
+``baseline_limit_s``; a slower baseline is refused as ``baseline_too_slow`` before anything is
+mutated. A MUTATED run gets a budget derived from the measured baseline
+(``mutated_timeout_s``), so the baseline limit bounds both.
 
 The count parsing follows pytest's terminal summary (``3 passed, 1 failed in 0.12s``,
 ``no tests ran in 0.01s``) and its exit codes (4 usage error, 5 no tests collected). That is
@@ -36,6 +45,7 @@ import shlex
 import signal
 import subprocess
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -44,14 +54,24 @@ RunStatus = Literal[
     "passed", "failed", "no_tests", "usage_error", "no_count", "runner_error", "timeout"
 ]
 
-#: Per-run default budget. Below a typical 120 s agent tool timeout for one run, so a
-#: hanging mutant comes back as ``timeout`` instead of stalling the reviewer's shell call.
-DEFAULT_TIMEOUT_S = 90.0
+#: Limit on a run of UNMUTATED code (origin probe, baseline). Every mutated run costs about as
+#: much again: prediction #2191's two chained checks at 50 s per run overran the reviewer's
+#: 120 s shell limit when one test file would have decided both (#542).
+DEFAULT_BASELINE_LIMIT_S = 30.0
+
+# A mutated run's budget: this many baselines, with a floor for very short ones.
+_MUTATED_TIMEOUT_FACTOR = 3.0
+_MUTATED_TIMEOUT_FLOOR_S = 20.0
 
 #: Exit code for every outcome that is NOT a verdict (bad baseline, unreadable run, timeout).
 EXIT_NOT_CHECKED = 2
 
 _TAIL_CHARS = 2000
+_MAX_FAILED_IDS = 20
+_MAX_ID_CHARS = 300
+# How much of the ORIGINAL line the one-line ``mutation`` label shows: the engine keeps only the
+# label's first 120 characters, and the replacement is what tells two mutations apart.
+_MAX_LABEL_ORIGINAL = 40
 
 # pytest's terminal summary line: counts, then the duration ("in 0.12s", "in 61.0s (0:01:01)").
 _SUMMARY_DURATION = re.compile(r"\bin \d+(?:\.\d+)?s\b")
@@ -59,6 +79,9 @@ _COUNT = re.compile(
     r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|rerun)\b"
 )
 _NO_TESTS = re.compile(r"\bno tests ran\b")
+# Failed ids come only from pytest's closing block: a captured log line can also start "ERROR ".
+_SUMMARY_HEADER = "short test summary info"
+_FAILED_ID = re.compile(r"^(?:FAILED|ERROR) (\S.*?)(?: - .*)?$", re.MULTILINE)
 
 # pytest exit codes (pytest.ExitCode): 2 interrupted, 3 internal error, 4 usage error,
 # 5 no tests collected. A usage error (a test path that does not exist — the unsplit zsh
@@ -78,6 +101,24 @@ class RunOutcome:
     failed: int = 0  # failed + errors: anything that counts as a test going red
     duration_s: float = 0.0
     tail: str = ""
+    failed_tests: tuple[str, ...] = ()
+
+
+def mutated_timeout_s(baseline_s: float) -> float:
+    """A mutated run's budget, from the measured baseline. A baseline may take at most the
+    baseline limit, so that limit also caps this one (3 x 30 s by default)."""
+    return max(_MUTATED_TIMEOUT_FLOOR_S, _MUTATED_TIMEOUT_FACTOR * baseline_s)
+
+
+def parse_failed_tests(output: str) -> tuple[str, ...]:
+    """The test ids pytest's closing summary names as FAILED or ERROR, bounded."""
+    _, header, block = output.rpartition(_SUMMARY_HEADER)
+    if not header:
+        return ()
+    ids = list(dict.fromkeys(m[:_MAX_ID_CHARS] for m in _FAILED_ID.findall(block)))
+    if len(ids) > _MAX_FAILED_IDS:
+        ids = [*ids[:_MAX_FAILED_IDS], f"... and {len(ids) - _MAX_FAILED_IDS} more"]
+    return tuple(ids)
 
 
 def parse_summary(output: str) -> dict[str, int] | None:
@@ -105,7 +146,8 @@ def classify_run(returncode: int, output: str, *, duration_s: float = 0.0) -> Ru
     counts = parse_summary(output)
 
     def outcome(status: RunStatus, passed: int = 0, failed: int = 0) -> RunOutcome:
-        return RunOutcome(status, returncode, passed, failed, round(duration_s, 3), tail)
+        return RunOutcome(status, returncode, passed, failed, round(duration_s, 3), tail,
+                          parse_failed_tests(output) if failed else ())
 
     if returncode == _RC_USAGE:
         return outcome("usage_error")
@@ -195,87 +237,375 @@ def _apply(original: str, mutation: Mutation) -> tuple[str, str, str]:
     return "".join(lines), body, new_body
 
 
-def split_quoted_command(argv: list[str], *, cwd: Path) -> list[str]:
-    """Split a test command whose program part was passed as ONE quoted word.
+# --- which command runs the tests ----------------------------------------------------------
 
-    ``-- "uv run pytest -q" tests/t.py`` and ``-- "uv run pytest -q t.py"`` both arrive with a
-    first word holding the whole command. The run has no shell, so that word was taken as a
-    program name and the check came back ``usage_error`` -- every REVIEW in pred-2041-2116
-    (lone word) and the #2112/#1533 REVIEWs in pred-maint-1118 (quoted command plus a test
-    path). Only the FIRST word is split, and only when it contains whitespace and names no
-    existing file; the words after it are kept as given, so an unsplit path list after a real
-    program still fails loudly (sous#542)."""
-    if not argv or not argv[0].split()[1:]:
-        return argv
-    if (cwd / argv[0]).exists():
-        return argv
-    return [*shlex.split(argv[0]), *argv[1:]]
+def _exists(path: str, cwd: Path) -> bool:
+    try:
+        return bool(path) and (cwd / path).exists()
+    except OSError:  # e.g. a long `-c` program is too long for a file name
+        return False
 
 
-def mutation_check(
-    argv: list[str], *, cwd: Path, mutation: Mutation | None = None,
-    timeout_s: float = DEFAULT_TIMEOUT_S,
-) -> tuple[int, dict[str, object]]:
-    """Baseline first, then the mutation. Returns ``(exit code, JSON-able report)``.
+def _path_part(word: str) -> str:
+    """``tests/a.py::test_x`` -> ``tests/a.py``."""
+    return word.split("::", 1)[0]
 
-    ``outcome`` is ``killed`` / ``survived`` (a verdict, exit 0), ``baseline_passed`` (no
-    mutation given, exit 0), or ``not_checked`` (exit 2) with ``failed_run`` and ``reason``
-    naming which run could not be read and why."""
-    argv = split_quoted_command(argv, cwd=cwd)
+
+def _split_joined_paths(word: str, cwd: Path) -> list[str]:
+    """A word that is really several test paths (zsh's ``"$TESTS"``), split: only when it names
+    no file itself and EVERY piece is an existing path, or a node id in one. Anything else is
+    kept whole, so a wrong path still fails loudly."""
+    if not word.split()[1:] or _exists(word, cwd):
+        return [word]
+    try:
+        pieces = shlex.split(word)
+    except ValueError:  # an unbalanced quote: an expression such as -k "it's", not paths
+        return [word]
+    return pieces if all(_exists(_path_part(p), cwd) for p in pieces) else [word]
+
+
+def split_quoted_command(argv: Sequence[str], *, cwd: Path) -> list[str]:
+    """Split the words of a test command that were quoted together.
+
+    The run has no shell, so ``-- "uv run pytest -q" tests/t.py`` was taken as one program name
+    and the check came back ``usage_error`` (pred-2041-2116, pred-maint-1118). The FIRST word is
+    split when it contains whitespace and names no existing file. A LATER word is split only
+    when every piece of it is an existing path (``-- pytest "a.py b.py"``, #542), so an option's
+    value such as ``-k "a or b"`` is never touched."""
     if not argv:
-        return EXIT_NOT_CHECKED, {"outcome": "not_checked", "failed_run": None,
-                                  "reason": "no test command given after --"}
-    report: dict[str, object] = {"argv": argv, "cwd": str(cwd)}
+        return []
+    first = [argv[0]]
+    if argv[0].split()[1:] and not _exists(argv[0], cwd):
+        with contextlib.suppress(ValueError):
+            first = shlex.split(argv[0])
+    return [*first, *(piece for word in argv[1:] for piece in _split_joined_paths(word, cwd))]
 
-    def not_checked(run: str, reason: str) -> tuple[int, dict[str, object]]:
-        return EXIT_NOT_CHECKED, {**report, "outcome": "not_checked",
-                                  "failed_run": run, "reason": reason}
 
-    target: Path | None = None
-    mutated_text = original_bytes = None
-    if mutation is not None:
-        target = cwd / mutation.file
+#: ``command_for(paths)``: the argv that runs those test paths.
+CommandFor = Callable[[Sequence[str]], list[str]]
+
+
+class _NoCommand(Exception):
+    """No usable test command; the message says why."""
+
+
+def _adapter_command(project: str | None, cwd: Path) -> CommandFor:
+    """The project adapter's unit-test command, from ``project`` (a ``--project`` spec) or the
+    workspace's own ``.orchestration``.
+
+    An adapter may ignore ``files`` and return its whole-suite argv (a scaffolded one does);
+    the paths are then appended, which is how a pytest command is narrowed."""
+    from .project_loader import load_project
+
+    own = cwd / ".orchestration"
+    spec = project or (str(own) if own.is_dir() else None)
+    if spec is None:
+        raise _NoCommand(f"no test command: pass --project, or the command after -- (there is "
+                         f"no adapter at {own})")
+
+    def declared(files: list[str] | None = None) -> list[str]:
         try:
-            original_bytes = target.read_bytes()
-            mutated_text, old_line, new_line = _apply(original_bytes.decode(), mutation)
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return not_checked("mutation", f"bad --mutate: {exc}")
-        report["mutation"] = {"file": mutation.file, "line": mutation.line,
-                              "original": old_line, "mutated": new_line}
-        if target.suffix == ".py":
-            try:
-                compile(mutated_text, str(target), "exec")
-            except SyntaxError as exc:  # IndentationError included
-                return not_checked(
-                    "mutation", f"mutated {mutation.file} does not compile ({exc.__class__.__name__}"
-                    f": {exc.msg}, line {exc.lineno}); re-read the live line numbers")
+            unit = load_project(spec).test_unit_cmd
+            argv = list(unit(files)) if files else list(unit())
+        except (Exception, SystemExit) as exc:  # project code; load_project exits on a bad one
+            raise _NoCommand(f"project adapter {spec!r} gave no test command: "
+                             f"{type(exc).__name__}: {exc}") from exc
+        if not argv or argv == ["true"]:  # the no-op sentinel
+            raise _NoCommand(f"project adapter {spec!r} declares no unit test command")
+        return argv
 
-    baseline = run_tests(argv, cwd=cwd, timeout_s=timeout_s)
-    report["baseline"] = asdict(baseline)
-    if baseline.status != "passed":
-        return not_checked("baseline", baseline.status)
-    if mutation is None or target is None or mutated_text is None or original_bytes is None:
-        return 0, {**report, "outcome": "baseline_passed"}
+    def command_for(paths: Sequence[str]) -> list[str]:
+        whole = declared()
+        if not paths:
+            return whole
+        narrowed = declared(list(paths))
+        return [*whole, *paths] if narrowed == whole else narrowed
 
+    return command_for
+
+
+# --- the origin probe ----------------------------------------------------------------------
+
+#: Placeholder an adapter puts where the probe test file belongs in its test argv
+#: (``adapters.project.origin_probes`` builds its own probe from the same test below).
+PROBE_FILE = "__WORKTREE_ORIGIN_PROBE_FILE__"
+
+MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+#: The probe test. It writes to a file rather than stdout because a test runner captures stdout
+#: by default, and xdist's workers swallow it even under ``-s``.
+PROBE_TEST = '''import os
+import pathlib
+
+
+def test_worktree_origin_probe() -> None:
+    """Record where this runner really imports {module} from (#502)."""
+    destination = os.environ.get("WORKTREE_ORIGIN_PROBE_OUT")
+    if not destination:
+        # Swept up by an unrelated run of the suite that overlapped this probe's brief
+        # lifetime: report nothing rather than failing somebody else's test run. The probe
+        # itself then finds no output file and fails closed, which is the safe direction.
+        return
+
+    import {module} as _probed_module
+
+    pathlib.Path(destination).write_text(str(_probed_module.__file__))
+'''
+
+
+def _probe_dir(words: Sequence[str], cwd: Path) -> Path:
+    """Where the probe test goes: beside the tests being run, because pytest puts a collected
+    file's own directory on ``sys.path`` and a probe elsewhere can import another copy. Always
+    inside the workspace."""
+    root = cwd.resolve()
+    named = [cwd / _path_part(w) for w in words if _exists(_path_part(w), cwd)]
+    candidates = [
+        *(p.parent for p in named if p.is_file() and p.suffix == ".py"),
+        *(p for p in [*named, cwd / "tests", cwd / "test"]
+          if p.is_dir() and p.resolve() != root),
+    ]
+    return next((d for d in candidates if d.resolve().is_relative_to(root)), cwd)
+
+
+def probe_origin(
+    module: str, command_for: CommandFor, *, cwd: Path, directory: Path, limit_s: float
+) -> dict[str, object]:
+    """Where the test runner imports ``module`` from: ``{module, path, inside_workspace}``.
+
+    ``path`` is None when that could not be established. ``reason`` says what is wrong with
+    anything but a path inside ``cwd``. Both probe files are removed whatever happens."""
+    report: dict[str, object] = {"module": module, "path": None, "inside_workspace": False}
+    if not MODULE_RE.match(module):
+        return {**report, "reason": f"--origin expects a dotted module name, got {module!r}"}
+    probe = directory / f"test_worktree_origin_probe_{os.getpid()}.py"
+    out = directory / f".worktree-origin-probe-{os.getpid()}.txt"
+    env = {**os.environ, "WORKTREE_ORIGIN_PROBE_OUT": str(out.resolve()),
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        argv = command_for([os.path.relpath(probe, cwd)])
+        probe.write_text(PROBE_TEST.format(module=module))
+        run = run_tests(argv, cwd=cwd, timeout_s=limit_s, env=env)
+        found = out.read_text().strip() if out.is_file() else ""
+    except (OSError, _NoCommand) as exc:
+        return {**report, "reason": f"the origin probe could not run: {exc}"}
+    finally:
+        probe.unlink(missing_ok=True)
+        out.unlink(missing_ok=True)
+    report.update(argv=argv, run=asdict(run))
+    if not found:
+        return {**report, "reason": f"the probe test recorded no path for {module} (its run: "
+                                    f"{run.status})"}
+    if found == "None":
+        return {**report, "reason": f"{module} has no __file__ (a namespace package); name a "
+                                    "module inside it"}
+    path = (cwd / found).resolve()
+    report["path"] = str(path)
+    if not path.is_relative_to(cwd.resolve()):
+        return {**report, "reason": f"the test runner imports {module} from {path}, outside the "
+                                    "workspace: results here are about another checkout's code"}
+    return {**report, "inside_workspace": True}
+
+
+# --- the mutations -------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Prepared:
+    """A mutation checked against the live file and ready to apply."""
+
+    target: Path
+    original: bytes
+    mutated: bytes
+    label: str
+    old: str
+    new: str
+
+
+def _prepare(spec: str, cwd: Path) -> _Prepared:
+    """Parse ``spec`` and build the mutated text. Raises ValueError saying what is wrong."""
+    mutation = Mutation.parse(spec)
+    target = cwd / mutation.file
+    try:
+        original = target.read_bytes()
+    except OSError as exc:
+        raise ValueError(str(exc)) from exc
+    text, old, new = _apply(original.decode(), mutation)  # UnicodeDecodeError is a ValueError
+    if target.suffix == ".py":
+        try:
+            compile(text, str(target), "exec")
+        except SyntaxError as exc:  # IndentationError included
+            raise ValueError(
+                f"mutated {mutation.file} does not compile ({exc.__class__.__name__}: {exc.msg}, "
+                f"line {exc.lineno}); re-read the live line numbers") from exc
+    shown = old.strip()
+    if len(shown) > _MAX_LABEL_ORIGINAL:
+        shown = shown[:_MAX_LABEL_ORIGINAL] + "..."
+    label = f"{mutation.file}:{mutation.line} {shown} -> {new.strip()}"
+    return _Prepared(target, original, text.encode(), label, old, new)
+
+
+def _run_mutated(
+    prepared: _Prepared, argv: list[str], *, cwd: Path, timeout_s: float
+) -> tuple[RunOutcome, bool]:
+    """Apply, run, restore. Returns the run and whether the file is back byte for byte."""
     # Stale bytecode would run the ORIGINAL code: a .pyc is reused when the source's mtime
     # (whole seconds) and size match, and a same-length mutant written in the same second as
     # the baseline's compile matches both. So the mutant gets an mtime two seconds off the
     # original's, and the mutated run writes no bytecode for a later run to pick up.
     # Restoring puts back the original bytes AND times, leaving the file untouched.
+    target = prepared.target
     stat = target.stat()
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        target.write_bytes(mutated_text.encode())
+        target.write_bytes(prepared.mutated)
         os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
-        mutated = run_tests(argv, cwd=cwd, timeout_s=timeout_s, env=env)
+        run = run_tests(argv, cwd=cwd, timeout_s=timeout_s, env=env)
     finally:
-        target.write_bytes(original_bytes)
+        target.write_bytes(prepared.original)
         os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    report["mutated_run"] = asdict(mutated)
-    if target.read_bytes() != original_bytes:
-        return not_checked("mutation", f"{mutation.file} was not restored byte-for-byte")
-    if mutated.status == "failed":
-        return 0, {**report, "outcome": "killed"}
-    if mutated.status == "passed":
-        return 0, {**report, "outcome": "survived"}
-    return not_checked("mutation", mutated.status)
+    return run, target.read_bytes() == prepared.original
+
+
+def _entry(
+    mutation: str, outcome: str, *, reason: str | None = None,
+    prepared: _Prepared | None = None, run: RunOutcome | None = None,
+) -> dict[str, object]:
+    """One mutation's result. ``mutation``, ``failed_tests`` and ``tests_run`` are the fields a
+    REVIEW ``mutation_checks`` entry carries, ready to copy. ``tests_run`` is 0 for every
+    ``not_checked``, whatever the run counted, so the copy never reads as a survivor (#675)."""
+    failed: list[str] = []
+    tests_run = 0
+    if run is not None and outcome != "not_checked":
+        tests_run = run.passed + run.failed
+        failed = list(run.failed_tests)
+        if outcome == "killed" and not failed:  # the runner printed a count but no ids
+            failed = [f"{run.failed} failed (ids not printed)"]
+    entry: dict[str, object] = {"mutation": mutation, "outcome": outcome,
+                                "failed_tests": failed, "tests_run": tests_run}
+    if reason is not None:
+        entry["reason"] = reason
+    if prepared is not None:
+        entry.update(original=prepared.old, mutated=prepared.new)
+    if run is not None:
+        entry["run"] = asdict(run)
+    return entry
+
+
+def mutation_check(
+    command: Sequence[str] = (), *, cwd: Path, tests: Sequence[str] = (),
+    project: str | None = None, mutations: Sequence[str] = (), origin: str | None = None,
+    baseline_limit_s: float = DEFAULT_BASELINE_LIMIT_S, timeout_s: float | None = None,
+) -> tuple[int, dict[str, object]]:
+    """The origin probe when asked, one baseline, then each mutation. Returns ``(exit code,
+    JSON-able report)``.
+
+    ``command`` is an explicit test command; without one the project adapter's is used.
+    ``mutations`` are ``FILE:LINE:REPLACEMENT`` specs. ``timeout_s`` overrides the derived
+    budget of the mutated runs only.
+
+    The report's ``mutations`` has one entry per spec, in order (see ``_entry``). ``outcome`` is
+    ``checked`` (every mutation has a verdict), ``origin_confirmed`` / ``baseline_passed`` (no
+    mutation given), ``partly_checked`` or ``not_checked``; the last two exit 2. When a step
+    every mutation depends on failed, ``failed_run`` (``command`` / ``origin`` / ``baseline``),
+    ``reason`` and ``message`` name it."""
+    limits: dict[str, float | None] = {"baseline_s": baseline_limit_s, "mutated_s": timeout_s}
+    entries: list[dict[str, object]] = []
+    prepared: list[_Prepared | None] = []
+    for spec in mutations:
+        ready: _Prepared | None = None
+        try:
+            ready = _prepare(spec, cwd)
+            entries.append(_entry(ready.label, "not_checked", prepared=ready, reason="not run"))
+        except ValueError as exc:
+            entries.append(_entry(spec, "not_checked", reason=f"bad --mutate: {exc}"))
+        prepared.append(ready)
+    report: dict[str, object] = {"argv": None, "cwd": str(cwd), "limits": limits,
+                                 "mutations": entries}
+
+    def refuse(failed_run: str, reason: str, message: str) -> tuple[int, dict[str, object]]:
+        for ready, entry in zip(prepared, entries, strict=True):
+            if ready is not None:
+                entry["reason"] = f"not run: {failed_run} {reason}"
+        return EXIT_NOT_CHECKED, {**report, "outcome": "not_checked", "failed_run": failed_run,
+                                  "reason": reason, "message": message}
+
+    paths = [piece for word in tests for piece in _split_joined_paths(word, cwd)]
+    words = split_quoted_command(command, cwd=cwd)
+    try:
+        command_for: CommandFor = (
+            (lambda extra: [*words, *extra]) if words else _adapter_command(project, cwd)
+        )
+        argv = command_for(paths)
+    except _NoCommand as exc:
+        return refuse("command", "no_command", str(exc))
+
+    if origin is not None:
+        found = probe_origin(origin, command_for, cwd=cwd, limit_s=baseline_limit_s,
+                             directory=_probe_dir([*paths, *words[1:]], cwd))
+        report["origin"] = found
+        if not found["inside_workspace"]:
+            return refuse("origin", "outside_workspace" if found["path"] else "undetermined",
+                          str(found["reason"]))
+        if not mutations:
+            return 0, {**report, "outcome": "origin_confirmed"}
+    if mutations and not any(prepared):
+        return EXIT_NOT_CHECKED, {**report, "outcome": "not_checked"}
+    if not words and not paths:
+        return refuse("command", "no_test_paths",
+                      "pass --test with the narrowest test file that covers the mutated line; "
+                      "the project's whole suite is not run here")
+
+    report["argv"] = argv
+    baseline = run_tests(argv, cwd=cwd, timeout_s=baseline_limit_s)
+    report["baseline"] = asdict(baseline)
+    if baseline.status == "timeout":
+        return refuse("baseline", "baseline_too_slow",
+                      f"the unmutated run took longer than {baseline_limit_s:g} s; pass the "
+                      "narrowest test file that covers the mutated line, or raise "
+                      "--baseline-limit")
+    if baseline.status != "passed":
+        return refuse("baseline", baseline.status, "the unmutated run was not a clean pass")
+    if not mutations:
+        return 0, {**report, "outcome": "baseline_passed"}
+
+    budget = timeout_s if timeout_s is not None else mutated_timeout_s(baseline.duration_s)
+    limits["mutated_s"] = round(budget, 3)
+    for i, ready in enumerate(prepared):
+        if ready is None:
+            continue
+        run, restored = _run_mutated(ready, argv, cwd=cwd, timeout_s=budget)
+        if not restored:  # every later run would test a tree nobody asked for
+            entries[i] = _entry(ready.label, "not_checked", prepared=ready, run=run,
+                                reason=f"{ready.target} was not restored byte-for-byte")
+            break
+        outcome = {"failed": "killed", "passed": "survived"}.get(run.status, "not_checked")
+        entries[i] = _entry(ready.label, outcome, prepared=ready, run=run,
+                            reason=run.status if outcome == "not_checked" else None)
+    unread = sum(entry["outcome"] == "not_checked" for entry in entries)
+    if not unread:
+        return 0, {**report, "outcome": "checked"}
+    return EXIT_NOT_CHECKED, {
+        **report, "outcome": "not_checked" if unread == len(entries) else "partly_checked"}
+
+
+def unread_runs(report: dict[str, object]) -> list[str]:
+    """One message per run in ``report`` that gave no verdict, with the runner's own last
+    output: what the CLI prints to stderr, so a ``not_checked`` is never quiet."""
+    def described(name: object, why: object, run: object) -> str:
+        tail = str(run.get("tail") or "").strip() if isinstance(run, dict) else ""
+        line = (f"mutation-check: NOT CHECKED: {name}: {why}. This is not a surviving mutation.")
+        return f"{line}\n{tail}" if tail else line
+
+    messages: list[str] = []
+    if (failed := report.get("failed_run")) is not None:
+        origin = report.get("origin")
+        run = report.get("baseline")
+        if failed == "origin" and isinstance(origin, dict):
+            run = origin.get("run")
+        messages.append(described(f"{failed} {report['reason']}", report["message"], run))
+    entries = report["mutations"]
+    for entry in entries if isinstance(entries, list) else []:
+        # An entry a failed shared step stopped is already covered by that step's message.
+        stopped = failed is not None and str(entry.get("reason")).startswith("not run")
+        if entry["outcome"] == "not_checked" and not stopped:
+            messages.append(described(entry["mutation"], entry.get("reason"), entry.get("run")))
+    return messages

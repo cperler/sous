@@ -219,3 +219,17 @@ def test_review_schemas_accept_the_survivor_blocking_fields_and_the_old_shape() 
         item = load_stage_schema(ref)["properties"]["mutation_checks"]["items"]
         assert {"blocking", "blocking_reason"} <= set(item["properties"])
         assert "blocking" not in item["required"]
+
+
+def test_review_schemas_accept_an_optional_tests_run_count() -> None:
+    """#675: `tests_run` lets the engine tell a run of nothing from a survivor. Optional, so an
+    output without it keeps working, and typed in both contracts."""
+    check = {"mutation": "a.py:1 drop the guard", "failed_tests": []}
+    base = {"approved": True, "issues": [], "tests_meaningful": True}
+    for ref, wrap in (("review", lambda c: {**base, "mutation_checks": [c]}),
+                      ("review_findings", lambda c: {"findings": [], "mutation_checks": [c]})):
+        validator = Draft202012Validator(load_stage_schema(ref))
+        assert not list(validator.iter_errors(wrap(check)))
+        assert not list(validator.iter_errors(wrap({**check, "tests_run": 0})))
+        assert list(validator.iter_errors(wrap({**check, "tests_run": -1})))
+        assert list(validator.iter_errors(wrap({**check, "tests_run": "12"})))

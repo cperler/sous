@@ -25,8 +25,8 @@ bottom of this file:
 
 * the origin check LEADS the unverified directive as an ordering ("before any command whose
   result you will rely on"), because ff-batch-20260903-1724 #232 skipped it exactly as a
-  trailing conditional invites — and the recipe itself now lives in ONE constant that both
-  directives compose, rather than being restated (and drifting) per site;
+  trailing conditional invites — and the check itself is one command, `mutation-check
+  --origin` (#672), rather than a recipe restated (and drifting) per site;
 * the reviewer REPORTS `workspace_origin`, and anything short of `confirmed` — including an
   omission — becomes a warning-grade `review_workspace_origin_unconfirmed` event. Report-only:
   a reviewer who ran nothing dynamic can still review a diff correctly, so the fix is to stop
@@ -36,13 +36,13 @@ bottom of this file:
 from __future__ import annotations
 
 from adapters.execution.base import SUPPORTED, CapabilityDescriptor, Registry
+from adapters.execution.runners import build_registry
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.engine import Engine
 from orchestrator.routing import Router
 from orchestrator.schemas.enums import ExecutionMode, Provider, Stage
 from orchestrator.stages import (
     _MUTATION_CHECK_TRUST,
-    _RUNNER_ORIGIN_CHECK,
     _WORKTREE_ORIGIN_UNVERIFIED_DIRECTIVE,
     render_prompt,
     render_review_plan,
@@ -77,21 +77,18 @@ def test_inconclusive_check_may_not_drive_a_rejection() -> None:
     assert "blocking issue" in _MUTATION_CHECK_TRUST
 
 
-def test_origin_probe_must_match_how_the_suite_runs() -> None:
-    """b24's root cause: `__file__` resolved correctly under `pytest tests/...` but pointed
-    at the implement worktree from a probe rooted outside it."""
-    assert "__file__" in _MUTATION_CHECK_TRUST
-    assert "rootdir" in _MUTATION_CHECK_TRUST
-
-
-def test_grounding_must_go_through_the_test_runner_not_python_c() -> None:
-    """#502: `python -c` puts cwd first on `sys.path`, so it agrees with the workspace even
-    when the runner imports a sibling worktree. Both places that ask the reviewer to ground a
-    result must name the runner, or the reviewer can "confirm" it with the check that lies."""
+def test_origin_is_settled_by_the_command_and_the_hand_rolled_recipe_is_gone() -> None:
+    """#672: the planted `__file__` test, the `python -c` warning and the edit-a-line-by-shell
+    instructions were each a technique reviewers got wrong. `mutation-check` runs through the
+    project's own test command, so both blocks that ask for origin name it and nothing else."""
     for directive in (_MUTATION_CHECK_TRUST, _WORKTREE_ORIGIN_UNVERIFIED_DIRECTIVE):
-        assert "TEST RUNNER" in directive.upper()
-        assert "python -c" in directive
-        assert "sys.path" in directive
+        assert "mutation-check --origin" in directive
+        assert "`killed`" in directive  # a flipped result is the same proof (#1175, #1857, #959)
+    plan = render_review_plan(task_id="t1", title="Fix the thing", body="do it")
+    finder = next(f for f in plan.finders if f.lens == "find:tests")
+    for prompt in (_review_prompt(worktree_origin_unverified=True), finder.prompt):
+        for gone in ("python -c", "__file__", "shell command, since", "undo each mutation"):
+            assert gone not in prompt
 
 
 def test_panel_tests_finder_shares_the_same_constant() -> None:
@@ -182,38 +179,33 @@ def test_engine_states_the_caveat_when_the_adapter_declares_no_hooks(tmp_path, p
     assert _UNVERIFIED_MARKER in _review_work(tmp_path, project).prompt
 
 
+def test_engine_names_the_runs_persisted_adapter_in_the_review_command(tmp_path, project) -> None:
+    """#672/#206: every CLI subcommand rebuilds the engine, so the adapter comes off the Run doc,
+    for the single reviewer and the panel alike. Other stages never see it."""
+    for workflow in (False, True):
+        root = tmp_path / str(workflow)
+        eng = Engine(
+            StatusStore(root), CostLedger(root / "stage-costs.jsonl"), project,
+            registry=build_registry(), router=Router(execution_mode=ExecutionMode.HEADLESS),
+        )
+        eng.create_run("r1", project_ref="some-adapter", review_workflow=workflow)
+        eng.add_task("r1", "t1")
+        while (w := eng.next_work("r1", "t1")) is not None and w.stage is not Stage.REVIEW:
+            assert "--project some-adapter" not in w.prompt
+            eng.record("r1", make_result(w))
+        assert w is not None
+        assert "mutation-check -C <workspace> --project some-adapter --test" in w.prompt
+        assert (w.plan is not None) is workflow
+        if w.plan is not None:
+            finder = next(f for f in w.plan.finders if f.lens == "find:tests")
+            assert "--project some-adapter --test" in finder.prompt
+
+
 def test_engine_omits_the_caveat_when_the_adapter_declares_hooks(tmp_path, project) -> None:
     assert _UNVERIFIED_MARKER not in _review_work(tmp_path, _OriginProject(project)).prompt
 
 
 # --- (d) #411: the check is an ORDERING, and its outcome is reported ----------------------
-
-def test_the_origin_check_is_stated_once_and_composed_by_both_directives() -> None:
-    """#411's subtractive half. The recipe was spelled out twice at length, and each copy is a
-    place the wording can drift from the invocation that actually proves the point — which is
-    how the pre-#502 `python -c` recipe survived in one directive after the other moved on."""
-    assert _RUNNER_ORIGIN_CHECK in _MUTATION_CHECK_TRUST
-    assert _RUNNER_ORIGIN_CHECK in _WORKTREE_ORIGIN_UNVERIFIED_DIRECTIVE
-
-
-def test_a_result_flipping_mutation_counts_as_origin_proof() -> None:
-    """pred-1159-1175-1178-1182 #1175: the runner-side `__file__` print came out empty under
-    pytest's output capture, while reverting the fix in the workspace failed 10 tests. Only a
-    runner importing this checkout sees such a flip, so it is accepted as the same proof — and
-    a mutation that changes nothing is explicitly not, since it cannot tell the trees apart."""
-    assert "FLIPS" in _RUNNER_ORIGIN_CHECK
-    assert "changes nothing proves nothing" in _RUNNER_ORIGIN_CHECK
-
-
-def test_the_mutation_flip_leads_and_the_probe_writes_to_a_file() -> None:
-    """The print probe came back empty three times (prediction #1175, #1857, #959: capture,
-    xdist, a conftest swallowing `-s`) while a flipping mutation worked each time. So the flip
-    is named first, and the fallback probe WRITES the path to a file instead of printing it."""
-    text = _RUNNER_ORIGIN_CHECK
-    assert text.index("FLIPS") < text.index("Fallback")
-    assert "WRITES" in text
-    assert "`-s`" not in text
-
 
 def test_unverified_workspace_orders_the_check_before_any_relied_on_command() -> None:
     """ff-batch-20260903-1724 #232: the reviewer DID have the probe available and caught a real

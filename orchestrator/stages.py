@@ -8,12 +8,14 @@ prompts stay repo-agnostic and the same engine drives any project.
 
 from __future__ import annotations
 
+import shlex
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from .model_table import Role
+from .mutation_check import DEFAULT_BASELINE_LIMIT_S
 from .pr_notes import render_notes_section
 from .schemas.enums import STAGE_ORDER, Effort, Stage
 from .schemas.work import FinderSpec, ReviewPlan, ToolPolicy
@@ -392,7 +394,8 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "suggested_fix}; a rejection re-runs implement→…→review with your issues as "
             "learnings, so make them concrete and actionable; suggestion-only rejections "
             "auto-approve), tests_meaningful (bool or null), mutation_checks (list of "
-            "{mutation, failed_tests, blocking?, blocking_reason?}), tests_not_checked_reason "
+            "{mutation, failed_tests, tests_run, blocking?, blocking_reason?}), "
+            "tests_not_checked_reason "
             "(string, when no mutation settled it), non_blocking (list of {title, detail, "
             "disposition: "
             "file|fixup|fix_now|drop}; empty if none), improvement ({title, detail, "
@@ -531,77 +534,61 @@ _DOCS_ONLY_DIRECTIVE = (
 )
 
 
-# #390/#411: the ONE recipe for proving that the code this workspace's tests import is this
-# workspace's own. Hoisted to its own constant because three prompts state it (the mutation-
-# check posture, the unverified-workspace directive, and — through the first — the panel's
-# `find:tests` lens); #411's evidence run is the reason it must be stated once rather than
-# re-derived per site, since each restatement drifted a little further from the invocation
-# that actually proves the point.
-#
-# The recipe is the #502 one: go through the TEST RUNNER. A bare `python -c` cannot prove it
-# and repeatedly gave reviewers a false confirmation — ff-batch-20260903-2004 #227 followed
-# the old wording exactly, got the right answer from `python -c`, and then ran every mutation
-# check against a sibling worktree's source anyway.
-#
-# A result-flipping mutation leads (#1175, #1857, #959 in prediction runs): a printed
-# `__file__` came out empty three times, under pytest's capture, xdist, or a conftest that
-# swallows `-s` output, while reverting or mutating this workspace's source and watching a
-# test flip settled origin every time. The print probe stays only as a fallback that WRITES
-# the path to a file, because only a file survives every capture mode (prediction #959).
-_RUNNER_ORIGIN_CHECK = (
-    "prove the test runner imports THIS workspace's source. The primary proof: mutate this "
-    "workspace's source so a runner result FLIPS (a passing test now fails), run by the "
-    "project's own test command, and name the mutation; only a runner importing this "
-    "checkout can see it. A `killed` outcome from `mutation-check` is that proof; no "
-    "separate check is needed. A mutation that changes nothing proves nothing about origin. "
-    "Fallback when no mutation flips: a collected test, run by the project's test command, "
-    "that WRITES an exercised module's `__file__` to a file (printed output can be swallowed "
-    "by the runner's capture), then confirm that path lies under this workspace. A bare "
-    "`python -c \"import pkg; print(pkg.__file__)\"` is NOT that check and can agree with "
-    "this workspace while the runner does not: `python -c` puts your cwd first on "
-    "`sys.path`, so it reports the local copy while the runner (different rootdir, "
-    "different install) imports another worktree's."
-)
-
-
-# #542 (d): the mutation check as ONE command, so "no tests ran" can never read as a survivor
-# (zsh's unsplit `pytest $T`, an `-n auto` that collected nothing, a grep printing nothing).
-# Named by the absolute path of the engine's own console script, because a review workspace
-# of another project has no `orchestrator` on its PATH.
+# #542 (d)/#672: the mutation check AND the test-runner origin check as ONE command. Both used to
+# be techniques the prompt described, and each hand-rolled version failed in a way that read as a
+# result (an unsplit zsh `pytest $T`, a `__file__` print swallowed by xdist). Named by the
+# absolute path of the engine's own console script, because a review workspace of another project
+# has no `orchestrator` on its PATH.
 def _orchestrator_cli() -> str:
     script = Path(sys.executable).with_name("orchestrator")
     return str(script) if script.is_file() else "orchestrator"
 
 
-_MUTATION_CHECK_COMMAND = (
-    f"Run each mutation with `{_orchestrator_cli()} mutation-check -C <workspace> --mutate "
-    "FILE:LINE:REPLACEMENT -- <the project's test command> <test paths>`: it runs the "
-    "unmutated baseline first, restores the file, and exits 2 with `not_checked` when a run "
-    "collected no tests, hit a usage error, printed no pass/fail count, or timed out. A "
-    "`not_checked` run is not a surviving mutation."
-)
+_MUTATION_CHECK_HEADING = "## The mutation-check command"
 
 
-# #390: the trust posture for a revert/mutation check the REVIEWER runs itself. Six
-# retrospectives across four runs report one failure mode: a review workspace whose
-# environment was provisioned by COPY resolves the package to a SIBLING worktree's absolute
-# path (a copied venv's launcher shebang, a stale editable-install .pth), so a
-# revert-and-rerun there can falsely PASS (the reverted file was never the one imported) or
-# falsely FAIL, and identical invocations can disagree run-to-run — ff-v1-b24 #145 traced
-# that last one to pytest's rootdir deciding which install answers the import. The
-# structural half is already fixed for adapters declaring the #381/#391 hooks (a disposable
-# REVIEW checkout discards declared artifacts, installs fresh, and origin probes fail
+def _mutation_check_directive(project_ref: str | None) -> str:
+    """The one place a REVIEW prompt says how to run the command; every other block names it.
+
+    ``project_ref`` is the run's persisted adapter. Without one the flag is omitted and the
+    command uses the workspace's own ``.orchestration``."""
+    project = f" --project {shlex.quote(project_ref)}" if project_ref else ""
+    return (
+        f"\n\n{_MUTATION_CHECK_HEADING}\n"
+        f"`{shlex.quote(_orchestrator_cli())} mutation-check -C <workspace>{project} "
+        "--test <test file> --mutate 'FILE:LINE:REPLACEMENT'`\n"
+        "It runs the project's own test command on the `--test` files, unmutated first and then "
+        "once per `--mutate` (repeat the flag for several; keep one call within your shell's time "
+        "limit), and restores the file each time. "
+        "Pass the narrowest test file that covers the mutated line: an unmutated run over "
+        f"{DEFAULT_BASELINE_LIMIT_S:g} s is refused. Each result is `killed`, `survived`, or "
+        "`not_checked` with the reason; `not_checked` is not a surviving mutation. "
+        "`--origin MODULE`, with or without `--mutate`, reports where the test runner imports "
+        "MODULE from and refuses when that is outside the workspace. To run another test "
+        "command, put it after `--`."
+    )
+
+
+# #390: the trust posture for a mutation check the REVIEWER runs itself. Six retrospectives
+# across four runs report one failure mode: a review workspace whose environment was provisioned
+# by COPY resolves the package to a SIBLING worktree's absolute path (a copied venv's launcher
+# shebang, a stale editable-install .pth), so a check there can falsely PASS (the mutated file was
+# never the one imported) or falsely FAIL, and identical invocations can disagree run-to-run —
+# ff-v1-b24 #145 traced that last one to pytest's rootdir deciding which install answers the
+# import. The structural half is already fixed for adapters declaring the #381/#391 hooks (a
+# disposable REVIEW checkout discards declared artifacts, installs fresh, and origin probes fail
 # closed); what the prompt still owed is the epistemics. Shared with the panel's `find:tests`
 # lens so the single-reviewer and finder wordings cannot drift.
 _MUTATION_CHECK_TRUST = (
     "The engine's own run of the declared test commands decided pass/fail at TEST, in the one "
     "worktree whose install is guaranteed to match its source. A review workspace can resolve "
     "the package to a SIBLING worktree, which fabricates a survived mutation and a spurious "
-    "failure alike. So before concluding anything from a check you run here, "
-    + _RUNNER_ORIGIN_CHECK + " If you cannot confirm it that way, or identical invocations "
-    "disagree, the check is INCONCLUSIVE: say so in `tests_not_checked_reason`, fall back to "
-    "reading the tests, and do not answer `tests_meaningful: false` or raise a blocking issue "
-    "on its strength alone. " + _MUTATION_CHECK_COMMAND
+    "failure alike. A `killed` result proves the runner imports THIS workspace's source; when "
+    "nothing was killed, run `mutation-check --origin` before trusting a survivor. If that "
+    "cannot confirm it, the command cannot read this project's test runner, or identical "
+    "invocations disagree, the check is INCONCLUSIVE: say so in `tests_not_checked_reason`, "
+    "fall back to reading the tests, and do not answer `tests_meaningful: false` or raise a "
+    "blocking issue on its strength alone."
 )
 
 
@@ -672,14 +659,10 @@ def _review_progress_directive(progress: str | None) -> str:
 # the lessons of #392 and #1028; what makes it stick is not this prose but the required
 # `mutation_checks` field and `state_machine.review_proof_gate`.
 _MUTATION_PROOF_RECIPE = (
-    "Prove the verdict: change one line of this change's source in this workspace with a "
-    "shell command, since file-editing tools are off in this stage (the workspace is "
-    "discarded after you finish; undo each mutation before the next), run the tests that "
-    "cover it with the project's own test runner, and record it in `mutation_checks` as "
-    "{mutation: file:line and what you changed, failed_tests: ids of the tests that failed, "
-    "empty if it survived}. Run only those targeted tests, in the foreground: the engine "
-    "already ran the declared suite, and this stage has a time limit, so never run the whole "
-    "suite or poll a background run.\n"
+    "Prove the verdict: run the `mutation-check` command below on lines of this change's "
+    "source, in the foreground, and copy each result's `mutation`, `failed_tests` and "
+    "`tests_run` into `mutation_checks`. The engine already ran the declared suite, and this "
+    "stage has a time limit, so never run the whole suite or poll a background run.\n"
     "Derive what to mutate from the diff and the task spec, NOT from the implementer's "
     "`summary`: the hazards it names are ones the implementer already checked. Aim at "
     "behavior the diff changes that the summary does not mention. Where the plan states an "
@@ -753,11 +736,12 @@ _WORKTREE_ORIGIN_UNVERIFIED_DIRECTIVE = (
     "runner and the imported source in this workspace come from THIS checkout rather than "
     "another worktree's copied environment.\n"
     "**Do this FIRST, before any test, lint, or mutation command whose result you will rely "
-    "on — not after one looks suspicious:** " + _RUNNER_ORIGIN_CHECK + "\n"
-    "If the runner reports a path OUTSIDE this workspace, every command result here is about "
+    "on — not after one looks suspicious:** run `mutation-check --origin` on a module this "
+    "change touches. A `killed` mutation is the same proof.\n"
+    "If it reports a path OUTSIDE this workspace, every command result here is about "
     "somebody else's code, and the mismatch is structural rather than a fluke of this task. "
     "Two remedies have worked: invoke the runner as a MODULE through the interpreter "
-    "(`python -m <runner>`) instead of its console-script shim, whose baked shebang is "
+    "(`-- python -m <runner>`) instead of its console-script shim, whose baked shebang is "
     "usually what points at the other worktree; or, when the tree the runner actually reads "
     "is clean and at the identical commit — check that, do not assume it — re-run the check "
     "there and say that is what you did. Where you can do neither, prefer reading the diff "
@@ -1044,6 +1028,7 @@ def render_prompt(
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
     pr_notes: str | None = None,
+    project_ref: str | None = None,
 ) -> str:
     """Assemble a stage prompt as ordered sections, stable parts FIRST for prompt-cache
     reuse (2026-07-01 context-plane design note §4):
@@ -1080,7 +1065,8 @@ def render_prompt(
       whenever there are tests to read, to prove it with a recorded mutation, and to answer
       null — rather than ``false`` — ONLY when the change has genuinely no test surface (a
       literal ``false`` there spuriously triggers the #13 independent-test-validate reject,
-      the #144 misfire). On a lane with no disposable workspace (``tool_posture_unenforced``)
+      the #144 misfire). States the ``mutation-check`` command once, with the run's adapter
+      (``project_ref``, #672) as its ``--project``. On a lane with no disposable workspace (``tool_posture_unenforced``)
       it also says not to mutate, and to state that as the reason.
 
     - REVIEW + stacked branch (#310): when the task was composed on unmerged batch
@@ -1171,7 +1157,7 @@ def render_prompt(
     # (rather than `false`) when there is no test surface. A literal `false` on a
     # no-test-surface change is what spuriously kicked #144 into a fix cycle.
     if stage is Stage.REVIEW:
-        instruction += _TESTS_MEANINGFUL_DIRECTIVE
+        instruction += _TESTS_MEANINGFUL_DIRECTIVE + _mutation_check_directive(project_ref)
         # #541: where the posture is unenforced REVIEW has no disposable copy to mutate in.
         if tool_posture_unenforced:
             instruction += _NO_DISPOSABLE_WORKSPACE_DIRECTIVE
@@ -1330,7 +1316,7 @@ _LENS_TESTS = _Lens(
         "reads as a rejection.\n"
         + _MUTATION_PROOF_RECIPE
         # #390: the same mutation-check trust posture the single-reviewer prompt states, from
-        # ONE constant — a finder that runs a revert check in its own disposable copy faces
+        # ONE constant — a finder that runs the command in its own disposable copy faces
         # the identical sibling-worktree aliasing.
         + _MUTATION_CHECK_TRUST
         + "\n"
@@ -1461,6 +1447,7 @@ def render_review_plan(
     no_disposable_workspace: bool = False,
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
+    project_ref: str | None = None,
 ) -> ReviewPlan:
     """Resolve the multi-agent REVIEW plan deterministically at ``next_work`` (design §1).
 
@@ -1522,6 +1509,8 @@ def render_review_plan(
     finders: list[FinderSpec] = []
     for lens in lenses:
         instruction = lens.body
+        if lens is _LENS_TESTS:
+            instruction += _mutation_check_directive(project_ref)
         if lens is _LENS_TESTS and no_disposable_workspace:
             instruction += _NO_DISPOSABLE_WORKSPACE_DIRECTIVE
         # #614: only the lens that mutates is told which survivors to re-apply.

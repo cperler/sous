@@ -36,36 +36,16 @@ adapter treats both as an origin-verification failure rather than a pass.
 
 from __future__ import annotations
 
-import re
 import shlex
 from collections.abc import Sequence
 
-#: Placeholder an adapter puts where the probe test file belongs in its test argv, so the
-#: probe runs through the SAME command the project's unit tests do (``test_unit_cmd`` may
-#: put the file before its flags). Appended if the caller leaves it out.
-PROBE_FILE = "__WORKTREE_ORIGIN_PROBE_FILE__"
+# The probe test, the module-name rule and the argv placeholder belong to the engine, whose
+# ``mutation-check --origin`` runs the same probe (#672). An adapter puts ``PROBE_FILE`` where the
+# probe test file belongs in its test argv, so the probe runs through the SAME command the
+# project's unit tests do (``test_unit_cmd`` may put the file before its flags).
+from orchestrator.mutation_check import MODULE_RE, PROBE_FILE, PROBE_TEST
 
-_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
-
-# The probe test. It writes to a file rather than stdout because a test runner CAPTURES
-# stdout by default: a printed path would be swallowed on the (normal) passing run.
-_PROBE_TEST = '''import os
-import pathlib
-
-
-def test_worktree_origin_probe() -> None:
-    """Record where this runner really imports {module} from (#502)."""
-    destination = os.environ.get("WORKTREE_ORIGIN_PROBE_OUT")
-    if not destination:
-        # Swept up by an unrelated run of the suite that overlapped this probe's brief
-        # lifetime: report nothing rather than failing somebody else's test run. The probe
-        # itself then finds no output file and fails closed, which is the safe direction.
-        return
-
-    import {module} as _probed_module
-
-    pathlib.Path(destination).write_text(str(_probed_module.__file__))
-'''
+__all__ = ["PROBE_FILE", "runner_source_probe"]
 
 # `$$` keeps two concurrent probes apart; the trap removes both files on any exit, so a
 # workspace is not left dirty. The runner's own output is held back unless it FAILS, where
@@ -118,7 +98,7 @@ def runner_source_probe(
     not sit can resolve the local copy while the suite resolves an installed one. Override it
     for a project whose tests live elsewhere.
     """
-    if not _MODULE_RE.match(module):
+    if not MODULE_RE.match(module):
         raise ValueError(f"probe module must be a dotted python name, got {module!r}")
     argv = [str(arg) for arg in test_argv]
     if not argv:
@@ -128,6 +108,6 @@ def runner_source_probe(
     command = shlex.join(argv).replace(shlex.quote(PROBE_FILE), '"$probe"')
     dirs = " ".join(shlex.quote(str(d)) for d in test_dirs) or "."
     script = _SCRIPT.format(
-        test_dirs=dirs, test_body=_PROBE_TEST.format(module=module), command=command
+        test_dirs=dirs, test_body=PROBE_TEST.format(module=module), command=command
     )
     return (name or f"{module} module (test-runner import)", ["sh", "-c", script], "runner-source")

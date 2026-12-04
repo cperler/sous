@@ -115,7 +115,7 @@ written.
   posture that a mutation check the reviewer runs there is only evidence once the runner is shown
   to import this checkout — an unattributable sandbox result is inconclusive (recorded in
   `tests_not_checked_reason`), not a `tests_meaningful: false`. #411 made that in-band block an ORDERING rather than a
-  caveat: the runner probe runs FIRST, before any command whose result the review relies on,
+  caveat: `mutation-check --origin` runs FIRST, before any command whose result the review relies on,
   because twenty-odd further retrospectives showed a check framed as a fallback gets skipped
   on a run where nothing looks anomalous. The reviewer reports the outcome as `workspace_origin`
   (confirmed/mismatched/not_checked), and anything short of confirmed — an omission included —
@@ -433,8 +433,11 @@ so its cost and failures are visible without restoring the old opaque quality lo
   re-review prompt (single reviewer and the `find:tests` lens) carries a "Named survivors to
   re-check" block telling it to re-apply those first, an approval clears the list, and a
   re-review whose `mutation_checks` match none of them is evented `named_survivor_unchecked`
-  (report-only). `status` adds `surviving_mutations` / `blocking_mutations` beside
-  `proving_mutations`.
+  (report-only). An entry with `tests_run: 0` ran nothing, so it is neither proof nor a survivor
+  (#675): it is evented `mutation_not_checked`, never becomes an issue or a noted gap, and does
+  not count as re-checking a named survivor. An entry without the field is judged on
+  `failed_tests` alone. `status` adds `surviving_mutations` / `blocking_mutations` /
+  `not_checked_mutations` beside `proving_mutations`.
 - **REVIEW starts a fresh provider session (#542).** Sessions chain across successful stages
   via `--resume`, which used to make REVIEW a continuation of the implementer's conversation.
   `next_work` now hands REVIEW a ref only when REVIEW itself minted it (`Task.session_stage`,
@@ -442,15 +445,28 @@ so its cost and failures are visible without restoring the old opaque quality lo
   nothing else does, and the warm-retry policy declines to "keep" a session REVIEW would not
   be given. The cost is REVIEW's cache hits; `events_audit`'s continuity block counts it as
   a fresh dispatch.
-- **Mutation checks fail loudly (#542 part d).** `orchestrator mutation-check -C <workspace>
-  --mutate FILE:LINE:REPLACEMENT -- <test argv>` (`orchestrator/mutation_check.py`) runs the
-  test argv without a shell, unmutated first, then with the line replaced, and restores the
-  file's bytes and mtime. Each run is classified from pytest's summary line and exit code; a
-  run that collected nothing, hit a usage error, printed no pass/fail count or timed out exits
-  2 as `not_checked`, never as a survivor. Each run gets one extra `-v` through
-  `PYTEST_ADDOPTS`, so a `-q` in both the command and the project's `addopts` cannot hide the
-  count (#700). The REVIEW template names the command by the
-  absolute path of the engine's console script.
+- **Mutation checks are one command that fails loudly (#542 part d, #672).** `orchestrator
+  mutation-check -C <workspace> [--project REF] --test PATH... --mutate FILE:LINE:REPLACEMENT...
+  [--origin MODULE]` (`orchestrator/mutation_check.py`) is the only way the REVIEW template
+  describes to prove a test or to check where the runner imports from.
+  - *Command:* the adapter's `test_unit_cmd(paths)`, with the paths appended when the adapter
+    ignores them, run without a shell. The adapter is `--project`, else the workspace's
+    `.orchestration`; the prompt fills in `--project` from the persisted `Run.project_ref`. A
+    command after `--` wins. Words quoted together are split only when that is unambiguous.
+  - *Origin:* a collected probe test writes the module's `__file__` to a file, so `-q`, capture
+    and xdist cannot hide it (the same probe test `adapters/project/origin_probes.py` uses). A
+    path outside the workspace, or none at all, refuses the whole check.
+  - *Runs:* the unmutated baseline once, then each mutation on its own, restoring the file's
+    bytes and mtime. A mutation that does not parse, apply or compile stops only itself.
+  - *Time:* a run of unmutated code gets `--baseline-limit` (30 s); a slower baseline is
+    `baseline_too_slow` and nothing is mutated. A mutated run gets 3x the measured baseline, at
+    least 20 s, so the baseline limit caps it too; `--timeout` overrides that one.
+  - *Verdicts:* each run is classified from pytest's summary line and exit code. One that
+    collected nothing, hit a usage error, printed no pass/fail count or timed out is
+    `not_checked` (exit 2), never a survivor. Each entry's `mutation`, `failed_tests` and
+    `tests_run` copy straight into `mutation_checks`, with `tests_run` 0 for every
+    `not_checked`. Each run gets one extra `-v` through `PYTEST_ADDOPTS`, so a `-q` in both the
+    command and the project's `addopts` cannot hide the count (#700).
 - **The declared commands decide a model TEST's verdict.** On the in-process model lanes
   (headless×claude, any×codex), `test_verdict.py` re-runs the ENGINE lane's evaluation
   (`DeterministicTestRunner.evaluate`) after the model: a claimed green that the declared
