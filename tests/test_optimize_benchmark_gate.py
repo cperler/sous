@@ -12,7 +12,8 @@ Two halves, tested separately:
   allowed to look like, and what counts as a regression;
 * the engine wiring, against a REAL git worktree, because "not kept" is a git reset and a
   dropped checkpoint, not a flag. Each outcome gets a case: improvement kept and reported,
-  flat kept, regression reverted, the change breaking the benchmark reverted, a benchmark
+  flat kept, regression reverted only when a re-run confirms it (#665), a commit the benchmark
+cannot reach kept unmeasured (#665), the change breaking the benchmark reverted, a benchmark
   already broken (or absent) kept unverified, and a no-op / ``impact: none`` pass skipped.
 """
 
@@ -25,17 +26,21 @@ import sys
 import pytest
 
 import orchestrator.engine as engine_module
+import orchestrator.test_selection as test_selection
 from orchestrator.benchmark_gate import (
     DEFAULT_BENCHMARK_TOLERANCE,
     Metric,
     compare_benchmarks,
+    confirmed_regressions,
     format_metric_rows,
+    format_regression,
     parse_benchmark_output,
 )
 from orchestrator.cost_ledger import CostLedger
 from orchestrator.engine import Engine
 from orchestrator.render import render_completion_note
 from orchestrator.schemas.enums import ExecutionLane, Stage
+from orchestrator.state_machine import _MAX_STR
 from orchestrator.status_store import StatusStore
 from tests.conftest import FakeProject, make_result
 
@@ -1089,3 +1094,373 @@ def test_a_failed_measurement_reset_that_moved_head_fails_the_stage(
     stage = _optimize_stage(eng)
     assert stage.status.value == "failed"
     assert "could not be restored" in (stage.error or "")
+
+
+# --- #665: a benchmark that cannot reach the commit is not run -----------------------------
+
+
+class SequencedProject(BenchmarkingProject):
+    """A benchmark whose Nth run prints the Nth scripted output, whatever is checked out, so a
+    test can make two measurements of the same commit disagree. ``runs()`` counts the runs."""
+
+    def __init__(self, tmp_path, outputs: list[object], *, bench_paths: object = None) -> None:
+        super().__init__()
+        self._log = tmp_path / "bench-runs.log"
+        script = tmp_path / "bench-outputs.json"
+        script.write_text(json.dumps(
+            [o if isinstance(o, str) else json.dumps(o) for o in outputs]))
+        self.benchmark_argv = [sys.executable, "-c", (
+            "import json,pathlib,sys;"
+            f"log=pathlib.Path({str(self._log)!r});"
+            "n=len(log.read_text()) if log.exists() else 0;"
+            "log.write_text('x'*(n+1));"
+            f"out=json.loads(pathlib.Path({str(script)!r}).read_text())[n];"
+            "sys.exit(3) if out=='CRASH' else print(out)"
+        )]
+        if bench_paths is not None:
+            self.bench_paths = bench_paths
+
+    def runs(self) -> int:
+        return len(self._log.read_text()) if self._log.exists() else 0
+
+
+_SLOWER = [{"hot": 100.0}, {"hot": 130.0}]  # one before/after pair
+
+
+def _commit_files(wt, names: list[str], message: str = "Optimize the loop") -> str:
+    for name in names:
+        (wt / name).parent.mkdir(parents=True, exist_ok=True)
+        (wt / name).write_text("x")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-qm", message)
+    return _head(wt)
+
+
+def _record_commit(eng: Engine, work, sha: str) -> None:
+    eng.record("r1", make_result(work, structured_output=_optimize_output(),
+                                 checkpoint={"tag": "task/r1/t1/optimize/0", "sha": sha}))
+
+
+def _run_gate(tmp_path, worktree, project, names: list[str]):
+    """Drive one OPTIMIZE commit touching ``names`` through the gate."""
+    wt, base = worktree
+    eng = _engine(tmp_path, project)
+    work = _to_optimize(eng, worktree=str(wt), base_sha=base)
+    sha = _commit_files(wt, names)
+    _record_commit(eng, work, sha)
+    (event,) = _gate_events(eng)
+    return eng, sha, event
+
+
+def test_a_commit_the_benchmark_cannot_reach_is_kept_unmeasured(tmp_path, worktree) -> None:
+    wt, base = worktree
+    project = SequencedProject(tmp_path, _SLOWER * 2, bench_paths=("src/taker",))
+
+    eng, sha, event = _run_gate(tmp_path, worktree, project, ["tools/report.py"])
+
+    assert project.runs() == 0  # it would have measured slower, and it was never started
+    assert _head(wt) == sha
+    assert event["type"] == "optimize_benchmark_skipped" and event["level"] == "info"
+    assert (event["status"], event["reason"]) == ("skipped", "bench_unreachable")
+    assert "src/taker" in event["detail"] and event["bench_paths"] == ["src/taker"]
+    assert event["changed_files"] == ["tools/report.py"] and event["changed_files_count"] == 1
+    assert event["reverted"] is False and (event["anchor"], event["head"]) == (base, sha)
+    task = eng.store.load_task("r1", "t1")
+    assert task.last_checkpoint["sha"] == sha and "optimize_reverted" not in task.context
+    note = render_completion_note(task)
+    assert "Speed pass kept, not measured" in note and "committed nothing" not in note
+
+
+def test_only_the_optimize_commits_own_files_decide_reachability(tmp_path, worktree) -> None:
+    """The task's earlier commits touched the benchmarked path; this pass did not."""
+    wt, base = worktree
+    project = SequencedProject(tmp_path, _SLOWER * 2, bench_paths=("src/taker",))
+    eng = _engine(tmp_path, project)
+    work = _to_optimize(eng, worktree=str(wt), base_sha=base)
+    implemented = _commit_files(wt, ["src/taker/book.py"], "Implement")
+    eng.store.update_task("r1", "t1", lambda t: setattr(
+        t, "last_checkpoint", {"tag": "task/r1/t1/implement/0", "sha": implemented}))
+    sha = _commit_files(wt, ["tools/report.py"])
+
+    _record_commit(eng, work, sha)
+
+    (event,) = _gate_events(eng)
+    assert event["reason"] == "bench_unreachable" and project.runs() == 0
+
+
+class _RaisingPaths(SequencedProject):
+    @property
+    def bench_paths(self):
+        raise RuntimeError("broken declaration")
+
+
+@pytest.mark.parametrize(
+    "declared", [None, "src/taker", [], ["src/taker", ""], ["src/taker", 3]],
+)
+def test_an_undeclared_or_malformed_bench_paths_still_measures(
+    tmp_path, worktree, declared
+) -> None:
+    project = SequencedProject(tmp_path, _SLOWER * 2, bench_paths=declared)
+    _, _, event = _run_gate(tmp_path, worktree, project, ["tools/report.py"])
+    assert event["type"] == "optimize_benchmark_regressed" and project.runs() == 4
+
+
+def test_a_bench_paths_property_that_raises_still_measures(tmp_path, worktree) -> None:
+    project = _RaisingPaths(tmp_path, _SLOWER * 2)
+    _, _, event = _run_gate(tmp_path, worktree, project, ["tools/report.py"])
+    assert event["type"] == "optimize_benchmark_regressed" and project.runs() == 4
+
+
+def test_an_unreadable_file_list_still_measures_and_says_so(
+    tmp_path, worktree, monkeypatch
+) -> None:
+    monkeypatch.setattr(engine_module, "committed_files", lambda *a: None)
+    project = SequencedProject(tmp_path, _SLOWER * 2, bench_paths=("src/taker",))
+
+    eng, _, event = _run_gate(tmp_path, worktree, project, ["tools/report.py"])
+
+    assert event["type"] == "optimize_benchmark_regressed" and event["reverted"] is True
+    assert "reverted_files" not in event and "could not list" in event["reverted_files_error"]
+    task = eng.store.load_task("r1", "t1")
+    assert "could not be read" in task.context["optimize_reverted"]
+    assert "reverted files: unknown" in render_completion_note(task)
+
+
+def test_committed_files_is_none_when_git_cannot_answer(worktree, monkeypatch) -> None:
+    wt, base = worktree
+    assert test_selection.committed_files(str(wt), base, "f" * 40) is None
+    for error in (OSError("gone"), subprocess.TimeoutExpired("git", 1),
+                  UnicodeDecodeError("utf-8", b"x", 0, 1, "bad")):
+        def broken(*args, error=error):
+            raise error
+        monkeypatch.setattr(test_selection, "run_git", broken)
+        assert test_selection.committed_files(str(wt), base, base) is None
+
+
+def test_a_module_moved_out_of_the_benchmarked_path_is_measured(tmp_path, worktree) -> None:
+    """Rename detection would list only ``tools/book.py`` and wrongly skip."""
+    wt, _ = worktree
+    (wt / "src/taker").mkdir(parents=True)
+    (wt / "tools").mkdir()
+    base = _commit(wt, "a module", name="src/taker/book.py", body="line\n" * 50)
+    project = SequencedProject(tmp_path, [{"hot": 1.0}] * 2, bench_paths=("src/taker",))
+    eng = _engine(tmp_path, project)
+    work = _to_optimize(eng, worktree=str(wt), base_sha=base)
+    _git(wt, "mv", "src/taker/book.py", "tools/book.py")
+    _git(wt, "commit", "-qm", "move it")
+
+    _record_commit(eng, work, _head(wt))
+
+    (event,) = _gate_events(eng)
+    assert event["type"] == "optimize_benchmark_verified" and project.runs() == 2
+
+
+def test_a_non_ascii_path_under_the_benchmarked_path_is_measured(tmp_path, worktree) -> None:
+    """Git quotes such a name without ``-z``, and the quoted form matches no declared path."""
+    project = SequencedProject(tmp_path, [{"hot": 1.0}] * 2, bench_paths=("src/taker",))
+    _, _, event = _run_gate(tmp_path, worktree, project, ["src/taker/caf\u00e9.py"])
+    assert event["type"] == "optimize_benchmark_verified" and project.runs() == 2
+
+
+# --- #665: a slower reading is measured again before it reverts anything --------------------
+
+
+def test_a_regression_confirmed_by_the_re_run_reverts_and_names_the_metric(
+    tmp_path, worktree
+) -> None:
+    wt, base = worktree
+
+    class Tolerant(SequencedProject):
+        benchmark_tolerance = 0.25
+
+    def reading(feed: float) -> dict:
+        return {"feed_books": {"value": feed, "unit": "us"}, "steady": 5.0}
+
+    project = Tolerant(
+        tmp_path, [reading(9.1), reading(11.8), reading(9.0), reading(12.0)],
+        bench_paths=("src/taker",))
+
+    eng, sha, event = _run_gate(
+        tmp_path, worktree, project, ["src/taker/feed.py", "src/taker/guard.py"])
+
+    assert project.runs() == 4 and _head(wt) == base
+    assert event["type"] == "optimize_benchmark_regressed" and event["reverted"] is True
+    (metric,) = event["regressed_metrics"]
+    assert metric["name"] == "feed_books" and metric["tolerance"] == 0.25
+    assert (metric["before"], metric["after"]) == (9.1, 11.8)
+    assert metric["ratio"] == pytest.approx(11.8 / 9.1)
+    assert (metric["rerun_before"], metric["rerun_after"]) == (9.0, 12.0)
+    # Both measurements are in the one event.
+    assert event["metrics"][0]["after"] == 11.8
+    assert event["rerun"]["reason"] == "regressed"
+    assert event["rerun"]["metrics"][0]["after"] == 12.0
+    assert len(event["legs"]) == len(event["rerun"]["legs"]) == 2
+    assert event["reverted_files"] == ["src/taker/feed.py", "src/taker/guard.py"]
+    assert event["reverted_files_count"] == 2 and event["reverted_files_truncated"] is False
+
+    task = eng.store.load_task("r1", "t1")
+    note = task.context["optimize_reverted"]
+    assert ("metric slower: `feed_books` 9.1 -> 11.8 us (1.297x, tolerance 1.25x; "
+            "re-run 9 -> 12 us, 1.333x)") in note
+    assert "steady" not in note
+    assert "2 file(s): src/taker/feed.py, src/taker/guard.py" in note
+    assert f"git diff {base[:12]} {sha[:12]}" in note
+    completion = render_completion_note(task)
+    assert "re-run: feed_books: 9.0 us -> 12.0 us" in completion
+    assert "reverted files: `src/taker/feed.py`, `src/taker/guard.py`" in completion
+
+
+@pytest.mark.parametrize(
+    ("second_pair", "rerun_reason", "said"),
+    [
+        ([{"hot": 100.0, "b": 1.0}, {"hot": 101.0, "b": 1.0}], "no_regression",
+         "did not measure it slower"),
+        # A different metric tripping each time is noise, not a confirmation.
+        ([{"hot": 100.0, "b": 1.0}, {"hot": 100.0, "b": 2.0}], "regressed",
+         "slower on a different metric (`b`)"),
+        ([{"x": 1.0}, {"y": 1.0}], "no_metrics_compared", "no comparable metric"),
+        ([{"hot": 100.0}, "CRASH"], "benchmark_red", "non-zero on the after run"),
+        ([{"hot": 100.0}, "not json"], "unreadable_output", "not JSON"),
+    ],
+)
+def test_a_regression_the_re_run_does_not_confirm_keeps_the_commit_unverified(
+    tmp_path, worktree, second_pair, rerun_reason, said
+) -> None:
+    wt, _ = worktree
+    first_pair = [{"hot": 100.0, "b": 1.0}, {"hot": 130.0, "b": 1.0}]
+    project = SequencedProject(tmp_path, first_pair + second_pair)
+
+    eng, sha, event = _run_gate(tmp_path, worktree, project, ["hot.py"])
+
+    assert project.runs() == 4 and _head(wt) == sha
+    assert event["type"] == "optimize_benchmark_unverified" and event["level"] == "warning"
+    assert (event["status"], event["reason"]) == ("unverified", "regression_not_confirmed")
+    assert event["reverted"] is False and "reverted_files" not in event
+    assert "`hot` measured slower once" in event["detail"] and said in event["detail"]
+    assert event["metrics"][1]["after"] == 130.0  # the first pair (rows are sorted by name)
+    assert event["rerun"]["reason"] == rerun_reason and len(event["rerun"]["legs"]) == 2
+    task = eng.store.load_task("r1", "t1")
+    assert task.last_checkpoint["sha"] == sha and "optimize_reverted" not in task.context
+    note = render_completion_note(task)
+    assert "kept UNVERIFIED — it measured slower once" in note and "REVERTED" not in note
+
+
+def test_only_a_regression_pays_for_a_second_measurement(tmp_path, worktree) -> None:
+    project = SequencedProject(tmp_path, [{"hot": 100.0}, "CRASH"])
+    _, _, event = _run_gate(tmp_path, worktree, project, ["hot.py"])
+    assert event["type"] == "optimize_benchmark_failed" and project.runs() == 2
+    assert "rerun" not in event and event["reverted_files"] == ["hot.py"]
+
+
+def _refuse_second_reset(monkeypatch, target: str) -> None:
+    """Fail the second ``git reset --hard <target>``, i.e. the one the re-run makes."""
+    real_run_git = engine_module.run_git
+    seen: list[int] = []
+
+    def run(cwd, *args, **kwargs):
+        if args == ("reset", "--hard", target):
+            seen.append(1)
+            if len(seen) == 2:
+                return subprocess.CompletedProcess(args, 1, "", "refused")
+        return real_run_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "run_git", run)
+
+
+def test_a_re_run_that_cannot_reach_the_anchor_keeps_the_commit(
+    tmp_path, worktree, monkeypatch
+) -> None:
+    wt, base = worktree
+    _refuse_second_reset(monkeypatch, base)
+    project = SequencedProject(tmp_path, _SLOWER * 2)
+
+    eng, sha, event = _run_gate(tmp_path, worktree, project, ["hot.py"])
+
+    assert project.runs() == 2 and _head(wt) == sha
+    assert event["reason"] == "regression_not_confirmed"
+    assert event["rerun"]["reason"] == "anchor_checkout_failed"
+    assert "refused" in event["detail"] and "head_unconfirmed" not in event
+    assert eng.store.load_task("r1", "t1").last_checkpoint["sha"] == sha
+
+
+def test_a_re_run_that_cannot_restore_the_commit_reports_it_gone(
+    tmp_path, worktree, monkeypatch
+) -> None:
+    wt, base = worktree
+    eng = _engine(tmp_path, SequencedProject(tmp_path, _SLOWER * 2))
+    work = _to_optimize(eng, worktree=str(wt), base_sha=base)
+    sha = _commit_files(wt, ["hot.py"])
+    _refuse_second_reset(monkeypatch, sha)
+
+    _record_commit(eng, work, sha)
+
+    (event,) = _gate_events(eng)
+    assert _head(wt) == base
+    assert event["type"] == "optimize_benchmark_failed"
+    assert event["reason"] == "head_restore_failed" and event["reverted"] is True
+    assert event["reverted_files"] == ["hot.py"]
+    assert event["metrics"][0]["after"] == 130.0  # the first reading is still on record
+    task = eng.store.load_task("r1", "t1")
+    assert task.last_checkpoint is None
+    assert "git could not restore" in task.context["optimize_reverted"]
+
+
+def test_a_long_revert_note_counts_what_it_leaves_out(tmp_path, worktree) -> None:
+    """The fold cuts a string at ``_MAX_STR`` mid-sentence, so the note has to bound itself."""
+    names = [f"src/{'d' * 60}/module_{i:03}.py" for i in range(130)]
+    slow = {f"metric_{i:02}_{'m' * 300}": 130.0 for i in range(20)}
+    fast = dict.fromkeys(slow, 100.0)
+    project = SequencedProject(tmp_path, [fast, slow, fast, slow])
+
+    eng, _, event = _run_gate(tmp_path, worktree, project, names)
+
+    assert len(event["reverted_files"]) == 100 and event["reverted_files_count"] == 130
+    assert event["reverted_files_truncated"] is True
+    note = eng.store.load_task("r1", "t1").context["optimize_reverted"]
+    assert len(note) < _MAX_STR and "[truncated]" not in note
+    shown = note.count("module_")
+    assert 0 < shown < 130 and f"and {130 - shown} more" in note
+    assert "git diff" in note and "not on this branch" in note
+
+
+def test_a_confirmed_regression_must_be_the_same_judged_metric() -> None:
+    slow_a = _verdict({"a": 100.0, "b": 100.0}, {"a": 130.0, "b": 100.0})
+    slow_b = _verdict({"a": 100.0, "b": 100.0}, {"a": 100.0, "b": 130.0})
+    both = _verdict({"a": 100.0, "b": 100.0}, {"a": 140.0, "b": 130.0})
+    assert confirmed_regressions(slow_a, slow_b) == []
+    assert [r["name"] for r in confirmed_regressions(slow_a, both)] == ["a"]
+    unjudged = _verdict({"a": (100.0, "ms")}, {"a": (130.0, "s")})
+    assert confirmed_regressions(slow_a, unjudged) == []
+
+
+def test_a_regression_line_states_the_limit_in_the_metrics_own_direction() -> None:
+    tps = _verdict({"tps": (100.0, "ops/s", False)}, {"tps": (50.0, "ops/s", False)})
+    (row,) = confirmed_regressions(tps, tps)
+    assert format_regression(row) == (
+        "`tps` 100 -> 50 ops/s (0.5x, tolerance 0.95x, higher is better; "
+        "re-run 100 -> 50 ops/s, 0.5x)")
+
+
+@pytest.mark.parametrize("before", [0.0, -2.0])
+def test_a_baseline_without_a_ratio_says_so(before) -> None:
+    verdict = _verdict({"hot": before}, {"hot": 3.0})
+    (row,) = confirmed_regressions(verdict, verdict)
+    assert row["ratio"] is None and row["rerun_ratio"] is None
+    assert "no ratio from this baseline" in format_regression(row)
+
+
+# --- #665 / #586: REVIEW looks at what went with the reverted commit ------------------------
+
+
+def test_review_is_told_to_read_the_reverted_commit(tmp_path, worktree) -> None:
+    wt, base = worktree
+    eng = _engine(tmp_path, BenchmarkingProject())
+    work = _to_optimize(eng, worktree=str(wt), base_sha=base)
+    sha, _ = _record_optimize(eng, work, wt, after={"hot": 130.0})
+
+    heading = "## The engine reverted an OPTIMIZE commit"
+    while (work := eng.next_work("r1", "t1")).stage is not Stage.REVIEW:
+        assert heading not in work.prompt
+        _record_no_claim(eng, work)
+
+    assert heading in work.prompt and f"git diff {base[:12]} {sha[:12]}" in work.prompt

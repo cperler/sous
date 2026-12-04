@@ -20,7 +20,8 @@ Two independent halves:
   files, ``bench_unreachable`` decides whether any changed file falls under them. If none
   does, ``run_bench_gate`` records a ``skipped`` verdict without starting the benchmark, so a
   tools-only change no longer spends two benchmark timeouts on the gate. Anything unknown
-  (no declaration, a broken one, changed files not read) runs the benchmark as before.
+  (no declaration, a broken one, changed files not read) runs the benchmark as before. The
+  engine's OPTIMIZE gate asks the same function about that stage's own commit (#665).
 
 The parsing and comparison functions are pure. ``run_bench_gate`` is the one function that
 touches the clock and the load average; its subprocess call is injected.

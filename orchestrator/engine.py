@@ -21,6 +21,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -44,9 +45,13 @@ from .base_sync import (
 )
 from .benchmark_gate import (
     DEFAULT_BENCHMARK_TOLERANCE,
+    Metric,
     compare_benchmarks,
+    confirmed_regressions,
     format_metric_rows,
+    format_regression,
     parse_benchmark_output,
+    unconfirmed_detail,
 )
 from .capacity import DEFAULT_CAPACITY, CapacityPolicy, DispatchBand
 from .commit_attribution import scan_commits
@@ -96,14 +101,17 @@ from .host_slots import (
     suite_slot,
 )
 from .learnings_kb import (
-    append_learnings as append_kb_learnings,
-)
-from .learnings_kb import (
+    append_amendments,
     harvest_from_task,
     harvest_process_retrospective,
     is_capacity_notice,
-    relevant_learnings,
+    is_merge_conflict_log,
+    outcome_amendments,
+    recall_learnings,
     resolve_kb_path,
+)
+from .learnings_kb import (
+    append_learnings as append_kb_learnings,
 )
 from .learnings_kb import (
     read_entries as read_kb_entries,
@@ -139,7 +147,7 @@ from .notification_facts import (
     run_duration_s,
     stage_facts,
 )
-from .policy_gate import apply_lint_baseline, hook_accepts_changed_files
+from .policy_gate import apply_lint_baseline, bench_unreachable, hook_accepts_changed_files
 from .port_registry import (
     port_env_for,
     project_needs_ports,
@@ -240,6 +248,7 @@ from .state_machine import (
     proving_mutation_count,
     remote_branch_sha,
     render_learnings,
+    reopen_failed_task,
     reset_for_fix_cycle,
     resolve_learnings,
     resume_point,
@@ -259,7 +268,7 @@ from .stream_probe import (
 )
 from .supervisor_context import DEFAULT_MIN_REMAINING_PCT, SupervisorContext
 from .test_selection import changed_files as test_changed_files
-from .test_selection import select_tests
+from .test_selection import committed_files, select_tests
 
 
 def _now() -> str:
@@ -450,6 +459,16 @@ def _in_future(iso: str | None, *, now: datetime | None = None) -> bool:
         return False
 
 
+def _not_before(later: str | None, earlier: str | None) -> bool:
+    """Is ``later`` at or after ``earlier``? Absent or unparsable stamps => False."""
+    if not later or not earlier:
+        return False
+    try:
+        return datetime.fromisoformat(later) >= datetime.fromisoformat(earlier)
+    except (TypeError, ValueError):
+        return False
+
+
 def _claim_modes(task: Task, paths: Sequence[str]) -> dict[str, str]:
     """The declared edit mode for each of ``paths``, for a contention event payload (#426).
 
@@ -577,13 +596,21 @@ class _SkipRaced(Exception):  # noqa: N818 - private control-flow signal, not an
 
 
 # Per-run wall-clock bound for ONE benchmark leg of the OPTIMIZE gate (#520); the gate runs
-# two. The benchmark is the PROJECT's, not the stage's, so this is sized to a slow project
+# two, or four when the first pair measured slower (#665). The benchmark is the PROJECT's, not the stage's, so this is sized to a slow project
 # benchmark rather than to the (shorter) OPTIMIZE stage timeout, and it matches the scaffolded
 # REVIEW benchmark gate's bound so one argv is not given two budgets. A leg that runs past it
 # is a red leg: at the anchor that leaves the pass unverified (kept); at the stage's commit,
 # after a green anchor run, it reads as the pass having broken the benchmark (reverted) —
 # either way record() is never wedged.
 _BENCHMARK_TIMEOUT_S = 1800
+
+# #665: how many file paths an OPTIMIZE gate event lists. The count is always exact.
+_OPTIMIZE_FILES_CAP = 100
+# The revert note is folded into the context, which cuts a string at 2000 characters. These keep
+# it under that, with whatever is left out counted rather than cut mid-sentence.
+_REVERT_NOTE_ITEM_CHARS = 250
+_REVERT_NOTE_METRIC_CHARS = 700
+_REVERT_NOTE_FILE_CHARS = 600
 
 # #500: the DELIVER push check's one network round trip. Bounded well under GIT_TIMEOUT_S so a
 # hung or credential-prompting remote reads as "unverified" quickly instead of stalling
@@ -620,31 +647,82 @@ _OPTIMIZE_UNRESTORED_VETO = (
 # a benchmark already broken at the anchor never reaches this note, because it keeps the commit.
 _OPTIMIZE_REVERT_CAUSE_RESTORE_FAILED = (
     "git could not restore the commit after the benchmark's baseline run, so the worktree stayed "
-    "at the earlier commit and the benchmark never judged the pass"
+    "at the earlier commit and the benchmark never finished judging the pass"
 )
 _OPTIMIZE_REVERT_CAUSES = {
-    "regressed": "metric slower: a benchmark metric got slower past the tolerance",
     "failed": "the benchmark ran at the earlier commit but could not run or be read at this "
               "commit, so the pass broke the measurement",
 }
+
+
+def _bounded_list(items: list[str], max_chars: int, *, total: int | None = None) -> str:
+    """``items`` joined until ``max_chars``, then "and N more" for the rest. ``total`` is the
+    real count when ``items`` is itself already capped."""
+    shown: list[str] = []
+    used = 0
+    for item in items:
+        if len(item) > _REVERT_NOTE_ITEM_CHARS:
+            item = item[:_REVERT_NOTE_ITEM_CHARS - 1] + "…"
+        if shown and used + len(item) > max_chars:
+            break
+        shown.append(item)
+        used += len(item) + 2
+    left = (len(items) if total is None else total) - len(shown)
+    return ", ".join(shown) + (f" and {left} more" if left > 0 else "")
 
 
 def _optimize_revert_note(block: dict) -> str | None:
     """The ``optimize_reverted`` context line for a gate verdict, or None if it kept the commit.
 
     Reads ``block['reverted']``, which is the gate's CONFIRMED answer, so the note never claims a
-    revert that did not happen."""
+    revert that did not happen. It names each metric that got slower with both readings, and the
+    files the commit changed (#665), so a later stage can judge the revert and see what else
+    went with it."""
     if block.get("reverted") is not True:
         return None
-    cause = (
-        _OPTIMIZE_REVERT_CAUSE_RESTORE_FAILED if block.get("reason") == "head_restore_failed"
-        else _OPTIMIZE_REVERT_CAUSES.get(str(block.get("status")), "the benchmark gate rejected it")
-    )
+    if block.get("reason") == "head_restore_failed":
+        cause = _OPTIMIZE_REVERT_CAUSE_RESTORE_FAILED
+    elif metrics := block.get("regressed_metrics"):
+        cause = "metric slower: " + _bounded_list(
+            [format_regression(row) for row in metrics], _REVERT_NOTE_METRIC_CHARS
+        )
+    else:
+        cause = _OPTIMIZE_REVERT_CAUSES.get(
+            str(block.get("status")), "the benchmark gate rejected it"
+        )
+    anchor, head = str(block.get("anchor"))[:12], str(block.get("head"))[:12]
+    if (files := block.get("reverted_files")) is None:
+        changed = "The files it changed could not be read"
+    else:
+        count = block.get("reverted_files_count", len(files))
+        changed = f"It changed {count} file(s)"
+        if files:
+            changed += f": {_bounded_list(files, _REVERT_NOTE_FILE_CHARS, total=count)}"
     return (
-        f"the engine reverted OPTIMIZE commit {str(block.get('head'))[:12]} back to "
-        f"{str(block.get('anchor'))[:12]}: {cause}. That commit is not on this branch, so do not "
-        "describe its changes as part of this work."
+        f"the engine reverted OPTIMIZE commit {head} back to {anchor}: {cause}. That commit is "
+        "not on this branch, so do not describe its changes as part of this work. "
+        f"{changed}. See what was removed with `git diff {anchor} {head}`."
     )
+
+
+def _capped_files(files: list[str], key: str) -> dict[str, object]:
+    """A file list as bounded event fields: the paths, the exact count, and whether it was cut."""
+    return {key: files[:_OPTIMIZE_FILES_CAP], f"{key}_count": len(files),
+            f"{key}_truncated": len(files) > _OPTIMIZE_FILES_CAP}
+
+
+@dataclass(frozen=True)
+class _BenchmarkPair:
+    """One before/after measurement of an OPTIMIZE commit. ``before``/``after`` are both set only
+    when ``reason`` is empty; otherwise ``reason`` and ``detail`` say why there is nothing to
+    compare, and ``before_ok`` whether the anchor run was green and readable."""
+
+    legs: list[dict]
+    before: dict[str, Metric] = field(default_factory=dict)
+    after: dict[str, Metric] = field(default_factory=dict)
+    reason: str = ""
+    detail: str = ""
+    before_ok: bool = False
 
 
 def _tail(text: str, n_lines: int = _TRUNK_GATE_TAIL_LINES) -> tuple[str, bool]:
@@ -774,6 +852,24 @@ def _has_started(task: Task) -> bool:
         rec.status not in (StageStatus.PENDING, StageStatus.SKIPPED) or rec.attempt > 0
         for rec in task.stages.values()
     )
+
+
+def _since_last_retry(events: list[dict]) -> tuple[list[dict], int]:
+    """The events after the latest ``task_retried``, and how many retries the run has had (#698).
+
+    A retry makes the finalize steps that already ran out of date, so their receipts count only
+    from here. Keyed on the retry rather than ``run_reopened``: the batch breaker can pause a
+    run after it finalized, and a retry of that run re-opens nothing."""
+    marks = [i for i, ev in enumerate(events) if ev.get("type") == "task_retried"]
+    return (events[marks[-1] + 1:] if marks else events), len(marks)
+
+
+def _state_before_cascade(task: Task) -> TaskState:
+    """The state a cascade-blocked task returns to (#698). It never started, so it was held by
+    a human, waiting as a decomposition umbrella, or simply pending."""
+    if task.pending_approval_what:
+        return TaskState.BLOCKED_ON_HUMAN
+    return TaskState.BLOCKED if task.decomposition_children else TaskState.PENDING
 
 
 def _tests_in_flight(tasks: Iterable[Task]) -> list[str]:
@@ -1842,7 +1938,8 @@ class Engine:
 
         The claim is stamped on the admitted task (``file_claim_acquired_at``) so two
         processes cannot both acquire the same path, and it is never cleared once the task
-        has started (``add_dependency`` releases an unstarted one's): a review fix cycle wipes the post-SCOPE stage records, so any
+        has started, unless it fails and is retried (``add_dependency`` releases an unstarted
+        one's, ``retry_task`` a failed one's): a review fix cycle wipes the post-SCOPE stage records, so any
         DERIVED "already implementing" signal would hand the claim back mid-task. Release
         is by reaching a terminal state — including FAILED, so a waiter is never starved
         behind a task that will never finish.
@@ -2423,7 +2520,11 @@ class Engine:
             # Anchor = last SUCCESSFUL checkpoint. Always handed to the runner (salvage_anchor)
             # so a failed attempt can report the commits it made past it (#59), independent
             # of whether this dispatch resets.
-            anchor = task.last_checkpoint.get("tag") if task.last_checkpoint else None
+            # After a retry of a failed task (#698) it is the commit that retry started from,
+            # until a stage checkpoints again, so the work already on the branch is kept.
+            anchor = task.retry_anchor or (
+                task.last_checkpoint.get("tag") if task.last_checkpoint else None
+            )
             salvage_anchor = anchor
             # Reset only a retry (FAILED) or crash-resume (RUNNING) — a first attempt
             # starts from a clean tree by construction — AND only when the prior attempt's
@@ -2439,21 +2540,27 @@ class Engine:
         # before any code exists), recall relevant PRIOR learnings and fold them into the
         # context plane under ``prior_learnings``. Once only per task (guarded on absence),
         # so a crash-resume/retry of the first stage doesn't re-query. Read-only advisory
-        # context; it renders (hedged) into this and every later stage's prompt.
-        prior_learnings: list[str] | None = None
+        # context; each hit renders (hedged) into the prompt of the stage it is about, or of
+        # every stage when it names none (#676, ``prompt_context``).
+        prior_learnings: list[dict] | None = None
         if (
             self._learnings_kb_enabled()
             and task.pipeline
             and stage is task.pipeline[0]
             and "prior_learnings" not in task.context
         ):
-            prior_learnings = self._recall_prior_learnings(task, stage)
+            prior_learnings = self._recall_prior_learnings(task)
             if prior_learnings:
                 task.context["prior_learnings"] = prior_learnings
+        # #698: a retried task lost its port block when it failed. Reserved here, not by the
+        # retry command, because the registry frees a block whose owning process is gone.
+        ports_event = (
+            self._reserve_ports_after_retry(run_id, task, stage) if task.retries else None
+        )
         # #666: resolved entries, and review findings outside IMPLEMENT/REVIEW, are left out of
         # the prompt. The count rides ``stage_dispatched`` so the omission is never silent.
         learnings, learnings_withheld = render_learnings(task, stage)
-        context = prompt_context(task, stage)
+        context, prior_learnings_withheld = prompt_context(task, stage)
         # Tool posture (#272): declared by the stage spec, attached on model lanes only (the
         # deterministic ENGINE lane runs no model, so there is no toolset to narrow). Purely
         # derived — nothing run-level to persist (#206), so re-reading the spec at every
@@ -2523,6 +2630,8 @@ class Engine:
             pr_base=self._expected_pr_base(task) if stage is Stage.DELIVER else None,
             # #614: a re-review after a survivor-driven fix cycle re-applies the named ones.
             open_mutants=task.open_mutants if stage is Stage.REVIEW else None,
+            # #672: which adapter REVIEW's mutation-check command names, off the Run doc (#206).
+            project_ref=run.project_ref if stage is Stage.REVIEW else None,
             # #624: a REVIEW after a timed-out one continues from what that attempt ran.
             review_progress=task.review_progress if stage is Stage.REVIEW else None,
             pr_notes=task.pr_notes,  # #661: rendered for IMPLEMENT and DELIVER only
@@ -2623,10 +2732,7 @@ class Engine:
             # #272: dispatch metadata like cwd/env — hash-excluded (see the field docstring).
             tool_policy=tool_policy,
             permission_posture=permission_posture,  # #304, hash-excluded for the same reason
-            # #546: names this fix cycle's log files. A TEST-driven cycle (#541) and a
-            # base-sync re-run (#585) restart the same stages at attempt 0, so they count
-            # too; the sum only ever grows.
-            review_cycle=task.review_cycles + task.test_fix_cycles + task.base_sync_cycles,
+            review_cycle=task.log_cycle,  # #546: names this pass's log files
         )
         # #314: persist the prompt that produced this dispatch, and fingerprint it, BEFORE
         # the commit below — evidence-first, matching commit_task_events' events-before-doc
@@ -2684,6 +2790,9 @@ class Engine:
             # disk and renders in the later stages' prompts too (not just this dispatch's).
             if prior_learnings and "prior_learnings" not in t.context:
                 t.context["prior_learnings"] = prior_learnings
+            if ports_event is not None and ports_event["type"] == "ports_allocated":
+                t.context["port_base"] = ports_event["port_base"]
+                t.context["port_count"] = ports_event["port_count"]
 
         # #174: commit the task mutation and its bookkeeping events transactionally —
         # events appended FIRST, the task doc written LAST as the single durable commit
@@ -2693,7 +2802,7 @@ class Engine:
         # runs so they can read `superseded_lease`, which the mutator captures under the
         # lock.
         def _dispatch_events(_t: Task) -> list[dict]:
-            evs: list[dict] = []
+            evs: list[dict] = [ports_event] if ports_event is not None else []
             # #142: when a resume supersedes an outstanding lease, retire the old
             # work_item_id with its own event FIRST — so a consumer scanning the timeline
             # sees the superseded dispatch closed out before the re-dispatch, and never
@@ -2735,6 +2844,8 @@ class Engine:
                 "prompt_file": prompt_file,
                 # #666: how many of the task's learnings this prompt left out (0 included).
                 "learnings_withheld": learnings_withheld,
+                # #676: how many recalled cross-run lessons are about another stage.
+                "prior_learnings_withheld": prior_learnings_withheld,
             }
             # #642: TEST only, so every other stage's dispatch event stays byte-identical.
             if test_load is not None:
@@ -3431,6 +3542,7 @@ class Engine:
             no_disposable_workspace=not self._lane_enforces_tool_policy(lane),
             open_mutants=task.open_mutants,
             review_progress=task.review_progress,
+            project_ref=run.project_ref,
             cut_work=task.cut_work,
         )
 
@@ -4168,6 +4280,7 @@ class Engine:
                     # may those of an IMPLEMENT that reported itself blocked (#707).
                     if effective.checkpoint and implement_blocked_reason is None:
                         t.last_checkpoint = effective.checkpoint
+                        t.retry_anchor = None  # #698: superseded by the newer checkpoint
                     # #666: retire what this success settled. Before the review verdict below
                     # appends its own entries, which the NEXT review is the one to settle. A
                     # checkpoint that did not move means the stage committed nothing. A blocked
@@ -5590,21 +5703,25 @@ class Engine:
         makes. Every other survivor joins ``non_blocking`` as a ``drop`` entry, deduped the
         same way against entries already there (a panel may have listed one). A flag with no
         reason is demoted, and that is evented per entry because it is the reviewer asking for
-        a cycle the engine refused. Returns the result plus the events for the caller's
-        atomic batch (#277); byte-identical and event-free when nothing survived.
+        a cycle the engine refused. A mutation whose run collected no tests is neither proof nor
+        a survivor (#675): evented as ``mutation_not_checked`` and otherwise left alone. Returns
+        the result plus the events for the caller's atomic batch (#277); the result is
+        byte-identical when nothing survived.
         """
         if result.stage is not Stage.REVIEW or result.status is not ResultStatus.SUCCESS:
             return result, []
         out = dict(result.structured_output or {})
-        blocking, noted, demoted = surviving_mutant_disposition(out)
-        if not (blocking or noted or demoted):
-            return result, []
+        blocking, noted, demoted, not_checked = surviving_mutant_disposition(out)
         events: list[dict] = [
-            {"ts": _now(), "type": "surviving_mutant_demoted", "level": "warning",
+            {"ts": _now(), "type": kind, "level": "warning",
              "run_id": run_id, "task_id": task.task_id, "stage": result.stage.value,
              **entry}
-            for entry in demoted
+            for kind, entries in (("mutation_not_checked", not_checked),
+                                  ("surviving_mutant_demoted", demoted))
+            for entry in entries
         ]
+        if not (blocking or noted):  # every demoted entry is also noted
+            return result, events
         added_blocking = 0
         if blocking:
             raw = out.get("issues")
@@ -5712,7 +5829,10 @@ class Engine:
 
         * no judged metric regressed past the tolerance → KEPT, ``verified`` (``reason``
           says ``improved`` or ``no_regression``, so a measured speedup still reads as one);
-        * a judged metric regressed → NOT kept, ``regressed``;
+        * a judged metric regressed, and the SAME metric regressed again when the pair was
+          measured a second time → NOT kept, ``regressed``. If the re-run does not confirm it,
+          the commit is KEPT but ``unverified`` (``regression_not_confirmed``), because one
+          slower reading on a shared machine is usually load (#665);
         * the benchmark was readable and green at the anchor but red or unreadable at the
           stage's commit → NOT kept, ``failed``: the change broke the measurement itself;
         * nothing could be measured (no benchmark declared, a benchmark already broken at
@@ -5720,6 +5840,11 @@ class Engine:
           → KEPT but ``unverified``, warning-grade. Unverified is no longer a reason to
           revert, because keeping no longer needs proof — the project's review-time gates
           still run over the change, and the warning keeps it from reading as green.
+
+        Nothing is measured when the adapter's ``bench_paths`` say the benchmark cannot reach
+        the files this commit changed (#665, the rule REVIEW's benchmark leg has used since
+        #634): a slower metric would then be noise, so the commit is KEPT and the verdict is
+        ``skipped`` (``bench_unreachable``).
 
         Not kept means the worktree is hard-reset to the anchor and the returned result
         carries no ``checkpoint``, so ``task.last_checkpoint`` keeps naming the last good
@@ -5732,9 +5857,11 @@ class Engine:
         Every path writes a verdict block into ``structured_output['benchmark']`` and emits
         exactly one event, because "verified green" and "never measured" must not read alike:
         ``optimize_benchmark_verified`` (info, kept), ``optimize_benchmark_skipped`` (info,
-        the pass committed nothing — the stage's ``impact: none`` exit lands here), or
+        the pass committed nothing — the stage's ``impact: none`` exit lands here — or the
+        benchmark cannot reach what it committed), or
         warning-grade ``optimize_benchmark_regressed`` / ``optimize_benchmark_failed``
-        (reverted) / ``optimize_benchmark_unverified`` (kept, unmeasured).
+        (reverted) / ``optimize_benchmark_unverified`` (kept, unmeasured or unconfirmed). A
+        re-run adds a ``rerun`` block to that one event, so both measurements are on record.
         """
         worktree = str(task.context.get("worktree") or "").strip()
         anchor = (prior_checkpoint_sha or str(task.context.get("base_sha") or "")).strip()
@@ -5814,94 +5941,72 @@ class Engine:
                 detail="benchmark_cmd is the no-op sentinel",
             )
 
+        # The commit's own files: what decides whether the benchmark can judge it, and what a
+        # revert takes away. Read before anything moves the tree.
+        changed = committed_files(worktree, anchor, head)
+        bench_paths = self._declared_bench_paths()
+        if (unreachable := bench_unreachable(changed, bench_paths)) is not None:
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_skipped", level="info",
+                block={"status": "skipped", "reason": "bench_unreachable",
+                       "detail": unreachable, "reverted": False,
+                       "anchor": anchor, "head": head, "argv": argv,
+                       "bench_paths": list(bench_paths or ()),
+                       **_capped_files(changed or [], "changed_files")},
+                strip_checkpoint=False,
+            )
+
         tolerance, tolerance_notice = self._benchmark_tolerance()
         notices = [tolerance_notice] if tolerance_notice else []
+        measured = {"anchor": anchor, "head": head, "argv": argv, "tolerance": tolerance}
 
-        reset = run_git(worktree, "reset", "--hard", anchor)
-        if reset.returncode != 0:
+        pair = self._measure_optimize_pair(worktree, argv, anchor=anchor, head=head)
+        if pair.reason == "anchor_checkout_failed":
             # Nothing was measured, so the commit is kept unverified — but the gate just
             # tried to move the tree, so it must CONFIRM the commit is still checked out
             # before calling it kept (``restore_head``).
             return self._optimize_gate_unverified(
-                run_id, task, result, reason="anchor_checkout_failed",
-                detail=f"git reset --hard {anchor} failed: "
-                       f"{(reset.stderr or '').strip()[:200]}",
+                run_id, task, result, reason=pair.reason, detail=pair.detail,
                 notices=notices, restore_head=(worktree, head),
             )
-        before_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
-        before_metrics, before_error = parse_benchmark_output(before_leg["stdout"])
-
-        restore = run_git(worktree, "reset", "--hard", head)
-        if restore.returncode != 0:
+        if pair.reason == "head_restore_failed":
             # The tree is stuck at the anchor: the commit is already not kept, and saying so
             # honestly beats reporting a keep that did not happen.
             return self._optimize_gate_result(
                 run_id, task, result, event="optimize_benchmark_failed", level="warning",
-                block={"status": "failed", "reason": "head_restore_failed", "reverted": True,
-                       "anchor": anchor, "head": head, "argv": argv,
-                       "tolerance": tolerance, "notices": notices,
-                       "detail": f"git reset --hard {head} failed: "
-                                 f"{(restore.stderr or '').strip()[:200]}",
-                       "legs": [_benchmark_leg_summary("before", before_leg)]},
-                strip_checkpoint=True, worktree=worktree, anchor=anchor, revert=False,
+                block={"status": "failed", "reason": pair.reason, "reverted": True, **measured,
+                       "notices": notices, "detail": pair.detail, "legs": pair.legs},
+                strip_checkpoint=True, worktree=worktree, anchor=anchor, changed=changed,
             )
-        after_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
-        after_metrics, after_error = parse_benchmark_output(after_leg["stdout"])
-
-        legs = [
-            _benchmark_leg_summary("before", before_leg),
-            _benchmark_leg_summary("after", after_leg),
-        ]
-        red = [leg["phase"] for leg in legs if leg["rc"] != 0]
-        errors = [
-            f"{phase}: {err}"
-            for phase, err in (("before", before_error), ("after", after_error)) if err
-        ]
-        if red or errors or before_metrics is None or after_metrics is None:
-            detail = "; ".join(
-                ([f"benchmark exited non-zero on the {'/'.join(red)} run"] if red else [])
-                + errors
-            ) or "the benchmark produced no readable metrics"
-            base_block = {
-                "reason": "benchmark_red" if red else "unreadable_output",
-                "anchor": anchor, "head": head, "argv": argv, "tolerance": tolerance,
-                "notices": notices, "detail": detail, "legs": legs,
-            }
-            before_ok = before_leg["rc"] == 0 and before_metrics is not None
-            if before_ok:
+        if pair.reason:
+            base_block = {"reason": pair.reason, "reverted": False, **measured,
+                          "notices": notices, "detail": pair.detail, "legs": pair.legs}
+            if pair.before_ok:
                 # Green and readable at the anchor, broken at the stage's commit: the pass
                 # broke the measurement itself (a crash, a hang past the bound, garbled
                 # output). That is a regression the benchmark DID observe — not kept.
                 return self._optimize_gate_result(
                     run_id, task, result,
                     event="optimize_benchmark_failed", level="warning",
-                    block={"status": "failed", "reverted": False, **base_block},
-                    strip_checkpoint=True, worktree=worktree, anchor=anchor, revert=True,
+                    block={"status": "failed", **base_block}, strip_checkpoint=True,
+                    worktree=worktree, anchor=anchor, revert=True, changed=changed,
                 )
             # Already broken at the anchor: the benchmark cannot judge this pass either way,
             # so the reasoned change is kept, marked unverified.
             return self._optimize_gate_result(
                 run_id, task, result,
                 event="optimize_benchmark_unverified", level="warning",
-                block={"status": "unverified", "reverted": False, **base_block},
+                block={"status": "unverified", **base_block},
                 strip_checkpoint=False,
             )
 
-        verdict = compare_benchmarks(before_metrics, after_metrics, tolerance=tolerance)
+        verdict = compare_benchmarks(pair.before, pair.after, tolerance=tolerance)
         block = {
-            "reason": verdict["reason"], "reverted": not verdict["kept"],
-            "anchor": anchor, "head": head, "argv": argv,
-            "tolerance": tolerance, "metrics": verdict["metrics"],
-            "notices": notices + verdict["notices"],
+            "reason": verdict["reason"], "reverted": False, **measured,
+            "metrics": verdict["metrics"], "notices": notices + verdict["notices"],
             "summary": format_metric_rows(verdict["metrics"]),
-            "legs": legs,
+            "legs": pair.legs,
         }
-        if not verdict["kept"]:
-            return self._optimize_gate_result(
-                run_id, task, result, event="optimize_benchmark_regressed", level="warning",
-                block={"status": "regressed", **block}, strip_checkpoint=True,
-                worktree=worktree, anchor=anchor, revert=True,
-            )
         if verdict["reason"] == "no_metrics_compared":
             return self._optimize_gate_result(
                 run_id, task, result, event="optimize_benchmark_unverified", level="warning",
@@ -5910,10 +6015,97 @@ class Engine:
                        **block},
                 strip_checkpoint=False,
             )
-        return self._optimize_gate_result(
-            run_id, task, result, event="optimize_benchmark_verified", level="info",
-            block={"status": "verified", **block}, strip_checkpoint=False,
+        if verdict["kept"]:
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_verified", level="info",
+                block={"status": "verified", **block}, strip_checkpoint=False,
+            )
+
+        # #665: slower once. Measure the whole pair again, back to back, before taking a
+        # commit away for it. Exactly one re-run, and only on this path.
+        again = self._measure_optimize_pair(worktree, argv, anchor=anchor, head=head)
+        second: dict | None = None
+        if again.reason:
+            block["rerun"] = {"reason": again.reason, "detail": again.detail,
+                              "legs": again.legs}
+        else:
+            second = compare_benchmarks(again.before, again.after, tolerance=tolerance)
+            block["rerun"] = {
+                "reason": second["reason"], "metrics": second["metrics"],
+                "summary": format_metric_rows(second["metrics"]),
+                "notices": second["notices"], "legs": again.legs,
+            }
+        if again.reason == "head_restore_failed":
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_failed", level="warning",
+                block={**block, "status": "failed", "reason": again.reason, "reverted": True,
+                       "detail": again.detail},
+                strip_checkpoint=True, worktree=worktree, anchor=anchor, changed=changed,
+            )
+        if second is not None and (confirmed := confirmed_regressions(verdict, second)):
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_regressed", level="warning",
+                block={"status": "regressed", **block, "regressed_metrics": confirmed},
+                strip_checkpoint=True, worktree=worktree, anchor=anchor, revert=True,
+                changed=changed,
+            )
+        return self._optimize_gate_unverified(
+            run_id, task, result, reason="regression_not_confirmed",
+            detail=unconfirmed_detail(verdict, second, again.detail),
+            restore_head=(worktree, head), measured=block,
         )
+
+    def _declared_bench_paths(self) -> Sequence[str] | None:
+        """The adapter's ``bench_paths``, or None when it has none or reading it raises.
+        ``bench_unreachable`` judges the shape: anything malformed means measure."""
+        try:
+            return getattr(self.project, "bench_paths", None)
+        except Exception:  # noqa: BLE001 - an adapter property cannot break record()
+            return None
+
+    def _measure_optimize_pair(
+        self, worktree: str, argv: list[str], *, anchor: str, head: str
+    ) -> _BenchmarkPair:
+        """Benchmark ``anchor``, then ``head``, leaving the tree at ``head``.
+
+        A reset git refuses ends the pair: ``anchor_checkout_failed`` before anything ran, or
+        ``head_restore_failed`` with the tree still at the anchor. The caller decides what
+        each reason costs."""
+        reset = run_git(worktree, "reset", "--hard", anchor)
+        if reset.returncode != 0:
+            return _BenchmarkPair(
+                legs=[], reason="anchor_checkout_failed",
+                detail=f"git reset --hard {anchor} failed: {(reset.stderr or '').strip()[:200]}",
+            )
+        before_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
+        before, before_error = parse_benchmark_output(before_leg["stdout"])
+        legs = [_benchmark_leg_summary("before", before_leg)]
+
+        restore = run_git(worktree, "reset", "--hard", head)
+        if restore.returncode != 0:
+            return _BenchmarkPair(
+                legs=legs, reason="head_restore_failed",
+                detail=f"git reset --hard {head} failed: {(restore.stderr or '').strip()[:200]}",
+            )
+        after_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
+        after, after_error = parse_benchmark_output(after_leg["stdout"])
+        legs.append(_benchmark_leg_summary("after", after_leg))
+
+        red = [leg["phase"] for leg in legs if leg["rc"] != 0]
+        if red or before is None or after is None:
+            errors = [
+                f"{phase}: {err}"
+                for phase, err in (("before", before_error), ("after", after_error)) if err
+            ]
+            return _BenchmarkPair(
+                legs=legs, reason="benchmark_red" if red else "unreadable_output",
+                detail="; ".join(
+                    ([f"benchmark exited non-zero on the {'/'.join(red)} run"] if red else [])
+                    + errors
+                ),
+                before_ok=before_leg["rc"] == 0 and before is not None,
+            )
+        return _BenchmarkPair(legs=legs, before=before, after=after, before_ok=True)
 
     def _discard_optimize_leftovers(
         self, run_id: str, task: Task, result: StageResult, worktree: str
@@ -5970,22 +6162,26 @@ class Engine:
     def _optimize_gate_unverified(
         self, run_id: str, task: Task, result: StageResult, *,
         reason: str, detail: str, notices: list[dict[str, str]] | None = None,
-        restore_head: tuple[str, str] | None = None,
+        restore_head: tuple[str, str] | None = None, measured: dict | None = None,
     ) -> StageResult:
-        """The advisory path: nothing could be measured, so the commit is KEPT, unverified.
+        """The advisory path: nothing could be measured, or a slower reading was not confirmed
+        (#665), so the commit is KEPT, unverified.
 
         Keeping no longer needs proof — only a measured regression reverts — so an
         unmeasurable pass keeps its reasoned change and says loudly that nobody checked it
         (warning event, ``unverified`` status, an explicit PR heading). The project's
         review-time policy gates still run over the change.
 
-        ``restore_head=(worktree, head)`` is for the one caller that already TRIED to move the
-        tree (a failed measurement reset): the commit is only "kept" if HEAD is confirmed at
+        ``measured`` is the evidence block of a caller that did measure. ``reason``, ``detail``
+        and the verdict fields here replace its own.
+
+        ``restore_head=(worktree, head)`` is for a caller that already moved, or TRIED to move,
+        the tree (a failed measurement reset, an unconfirmed regression): the commit is only "kept" if HEAD is confirmed at
         ``head``, so the gate re-asserts it and, if it cannot, fails the stage — calling a
         commit kept while the tree sits somewhere else would hand TEST/DELIVER a different
         tree than the verdict describes."""
-        block: dict = {"status": "unverified", "reason": reason, "detail": detail,
-                       "reverted": False, "notices": notices or []}
+        block: dict = {"notices": notices or [], **(measured or {}), "status": "unverified",
+                       "reason": reason, "detail": detail, "reverted": False}
         veto: str | None = None
         if restore_head is not None:
             worktree, head = restore_head
@@ -6047,7 +6243,7 @@ class Engine:
         self, run_id: str, task: Task, result: StageResult, *,
         event: str, level: str, block: dict, strip_checkpoint: bool,
         worktree: str | None = None, anchor: str = "", revert: bool = False,
-        veto: str | None = None,
+        veto: str | None = None, changed: list[str] | None = None,
     ) -> StageResult:
         """Apply one gate outcome: revert if asked, CONFIRM the revert, emit its single event,
         and fold the verdict block into the stage output.
@@ -6068,7 +6264,9 @@ class Engine:
         is the block verbatim rather than a thinned copy of it.
 
         A confirmed revert also puts ``optimize_reverted`` in the stage output (#564), which
-        the fold carries into every later stage's context with its cause."""
+        the fold carries into every later stage's context with its cause. ``changed`` is what
+        the commit changed: a confirmed revert lists it, because a commit that measured slower
+        may also have carried a fix nobody else will see go (#665)."""
         if revert and worktree and anchor:
             reset = run_git(worktree, "reset", "--hard", anchor)
             if reset.returncode != 0:
@@ -6085,6 +6283,10 @@ class Engine:
                 # commit may still be on it — that one must not report SUCCESS.
                 if confirmed is False:
                     veto = f"{_OPTIMIZE_UNREVERTED_VETO} ({why})"
+            elif changed is None:
+                block["reverted_files_error"] = "git could not list the files the commit changed"
+            else:
+                block.update(_capped_files(changed, "reverted_files"))
         self.store.append_event(
             run_id,
             {"ts": _now(), "type": event, "level": level, "run_id": run_id,
@@ -6931,7 +7133,7 @@ class Engine:
                  "from": previous.value if previous is not None else None,
                  "to": ReviewBudget.LONG.value, "reason": "review_timed_out"},
             )
-        cycle = task.review_cycles + task.test_fix_cycles + task.base_sync_cycles
+        cycle = task.log_cycle
         root = Path(self.store.root)
         streams: list[tuple[str, str]] = []
         unreadable = 0
@@ -8147,6 +8349,147 @@ class Engine:
         self._finalize_task_terminal(run_id, task, disposition=disposition, reason=reason)
         return task
 
+    # --- retry a failed task in its own run (#698) ------------------------------
+    def retry_task(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        reason: str,
+        retried_by: str | None = None,
+        alive: Callable[[int], bool] | None = None,
+    ) -> dict:
+        """Re-open a FAILED task at the stage that failed, with a fresh retry budget, and free
+        the dependents its failure blocked. Returns what changed; the caller then re-runs the
+        driver, because nothing is dispatched here.
+
+        The branch, its commits, the worktree and every completed stage are kept (see
+        ``reopen_failed_task``). A dependent that another dead task also blocks stays blocked.
+        A finalized run goes back to RUNNING, and finalizes again later: the integration gate,
+        the retrospective and the ``run_finalized`` alert all run anew. A PAUSED or PARKED run
+        stays so, for its own command to release.
+
+        Raises ``ContractError``, having written nothing, when the task is not FAILED, the run
+        was retired, a driver still owns the run, or the task's worktree is gone.
+
+        The failed task's document is written LAST, after the run document and the dependents.
+        Until then it still reads FAILED, so running the command again after a crash finishes
+        the job. States are read from the task documents, since the run's refs are a cache the
+        interrupted call may already have moved. The dispatch lock is held throughout, so no
+        dispatch sees the half-written state."""
+        run = self.store.load_run(run_id)
+        if task_id not in {ref.task_id for ref in run.task_refs}:
+            raise ContractError(f"task {task_id} is not registered in run {run_id}")
+        # Git is read before the lock, so it never makes another dispatch wait.
+        head, clean, head_problem = self._worktree_commit(self.store.load_task(run_id, task_id))
+
+        with self.store.with_dispatch_lock(run_id):
+            run = self.store.load_run(run_id)
+            docs = {ref.task_id: self.store.load_task(run_id, ref.task_id)
+                    for ref in run.task_refs}
+            states = {tid: doc.state for tid, doc in docs.items()}
+            dag = Dag(run.dependency_graph)
+            task = docs[task_id]
+            if task.state is not TaskState.FAILED:
+                hint = ""
+                if task.state is TaskState.CASCADE_BLOCKED:
+                    blockers = ", ".join(dag.dead_upstream(task_id, states))
+                    hint = f"; it is blocked by {blockers}, so retry that instead"
+                raise ContractError(
+                    f"task {task_id} is not failed (state {task.state.value}){hint}"
+                )
+            stage = next_stage(task)
+            if stage is None:
+                raise ContractError(f"task {task_id} has no stage left to retry")
+            worktree = task.context.get("worktree")  # unset when INTAKE is what failed
+            if worktree and not Path(str(worktree)).is_dir():
+                raise ContractError(
+                    f"the worktree of task {task_id} is gone; restore it with "
+                    f"`git worktree add {worktree} {task.context.get('branch')}`, then retry"
+                )
+            released, still_blocked = dag.release_on_retry(task_id, states)
+            restored = {tid: _state_before_cascade(docs[tid]) for tid in released}
+            failed_record = task.stages[stage]
+            previous_error = failed_record.error or task.last_error
+            previous_state = run.state
+
+            def _reopen_run(r: Run) -> None:
+                nonlocal previous_state
+                # Checked under the run lock: a driver stamps its claim under it too.
+                self._refuse_retry_of_run(r, alive=alive)
+                previous_state = r.state
+                for ref in r.task_refs:
+                    if ref.task_id == task_id:
+                        ref.state = TaskState.PENDING
+                    elif ref.task_id in restored:
+                        ref.state = restored[ref.task_id]
+                if r.state in TERMINAL_RUN_STATES:
+                    r.state = RunState.RUNNING
+
+            def _run_events(r: Run) -> list[dict]:
+                if r.state is previous_state:
+                    return []
+                return [{"ts": _now(), "type": "run_reopened", "run_id": run_id,
+                         "previous_state": previous_state.value, "retried": task_id}]
+
+            run = self.store.commit_run_events(run_id, _reopen_run, _run_events)
+            for tid, state in restored.items():
+
+                def _unblock(t: Task, state: TaskState = state) -> None:
+                    t.state = state
+
+                docs[tid] = self.store.commit_task_events(
+                    run_id, tid, _unblock,
+                    [{"ts": _now(), "type": "cascade_unblocked", "run_id": run_id,
+                      "task_id": tid, "retried": task_id, "state": state.value}],
+                )
+            event = {
+                "ts": _now(), "type": "task_retried", "run_id": run_id, "task_id": task_id,
+                "stage": stage.value, "reason": reason, "retried_by": retried_by,
+                "retry": task.retries + 1, "failed_attempt": failed_record.attempt,
+                "previous_error": previous_error[:500] if previous_error else None,
+                "kept_commit": head, "unblocked": released, "still_blocked": still_blocked,
+            }
+            if head is None and worktree:
+                event["kept_commit_unknown"] = head_problem
+            elif head is not None and not clean:
+                event["uncommitted_changes"] = True
+
+            def _reopen_task(t: Task) -> None:
+                reopen_failed_task(t, anchor=head)
+
+            docs[task_id] = self.store.commit_task_events(
+                run_id, task_id, _reopen_task, [event]
+            )
+        for tid in (task_id, *released):
+            self.store.write_task_index(tid, render_task_index(docs[tid]))
+        return {
+            "task_id": task_id, "stage": stage.value, "retry": docs[task_id].retries,
+            "run_state": run.state.value, "unblocked": released, "still_blocked": still_blocked,
+        }
+
+    def _refuse_retry_of_run(self, run: Run, *, alive: Callable[[int], bool] | None) -> None:
+        """Raise when ``run`` cannot take a retry (#698): it was retired, or a driver owns it.
+
+        A claim on a running process, or on another machine, still counts as owned unless that
+        driver logged its own exit. The exit must belong to the claim: the log also holds
+        earlier drivers', and a new driver claims the run before it logs its start. A stale
+        heartbeat proves nothing, since a loaded machine can delay one."""
+        if run.state is RunState.SUPERSEDED:
+            raise ContractError(
+                f"run {run.run_id} was retired as superseded; retry the work in its successor"
+            )
+        claim = self.driver_claim(run.run_id, alive=alive, run=run)
+        if claim["state"] not in ("live", "foreign_host"):
+            return
+        log = liveness_from_log(self.store.root, claim, run_id=run.run_id)
+        if log["exited"] and _not_before(log["started_at"], claim["claimed_at"]):
+            return
+        raise ContractError(
+            f"run {run.run_id} still has a driver (pid {claim['pid']} on {claim['host']}, "
+            f"{claim['state']}); stop it before retrying a task"
+        )
+
     # --- retire a superseded run (#257) ----------------------------------------
     def retire(
         self,
@@ -8896,6 +9239,7 @@ class Engine:
                     len(survivors.blocking) + len(survivors.noted)
                 )
                 task_status["blocking_mutations"] = len(survivors.blocking)
+                task_status["not_checked_mutations"] = len(survivors.not_checked)
             if task.quality_tier is not None:
                 task_status.update({
                     "agent_role": task.agent_role,
@@ -9504,6 +9848,34 @@ class Engine:
             return port_env_for(self.project, int(base), count)
         except (TypeError, ValueError):
             return None
+
+    def _reserve_ports_after_retry(self, run_id: str, task: Task, stage: Stage) -> dict | None:
+        """Reserve a new port block for a retried task that has none (#698), as INTAKE did the
+        first time, and put it in ``task.context`` so this dispatch's prompt and env carry it.
+
+        Returns the event to commit with the dispatch, or None when there is nothing to do. A
+        failure is reported in that event and never stops the dispatch."""
+        if (
+            stage is Stage.INTAKE
+            or task.context.get("port_base") is not None
+            or not project_needs_ports(self.project)
+        ):
+            return None
+        event: dict = {"ts": _now(), "run_id": run_id, "task_id": task.task_id,
+                       "stage": stage.value, "retry": task.retries}
+        try:
+            registry = registry_for_project(self.project)
+            base = registry.allocate(run_id, task.task_id, pid=os.getpid())
+        except Exception as exc:  # noqa: BLE001 - ports are best-effort, as they are at INTAKE
+            return {**event, "type": "ports_allocation_failed", "level": "warning",
+                    "error": str(exc)}
+        if base is None:
+            return {**event, "type": "ports_allocation_failed", "level": "warning",
+                    "error": "no free port block in the project's range"}
+        task.context["port_base"] = base
+        task.context["port_count"] = registry.block_size
+        return {**event, "type": "ports_allocated", "port_base": base,
+                "port_count": registry.block_size}
 
     def _release_ports(self, run_id: str, task: Task) -> None:
         """Best-effort release of a terminal task's port block (#5). Guarded on the task
@@ -10606,6 +10978,8 @@ class Engine:
 
         A dedicated lock spans composition through filing. Concurrent/repeated finalizers
         therefore run the expensive gate once and cannot create duplicate tracker issues.
+        A retry of a failed task (#698) changes what the batch contains, so a receipt from
+        before the latest one does not count and the gate runs again.
         The detailed result is retained as ``batch-integration-gate.json`` in the run log.
         """
         artifact = self.store.root / "batch-integration-gate.json"
@@ -10614,7 +10988,7 @@ class Engine:
             prior_receipt = next(
                 (
                     event
-                    for event in self.store.read_events(run_id)
+                    for event in _since_last_retry(self.store.read_events(run_id))[0]
                     if event.get("type")
                     in {"batch_integration_gate_ran", "batch_integration_gate_skipped"}
                 ),
@@ -10750,8 +11124,13 @@ class Engine:
         The intent is durable before the external side effect. A recovery that finds an
         intent without a receipt asks the task source to create-or-look-up the follow-up
         under the same key, closing the crash window between those two operations.
+
+        After a retry of a failed task (#698) the gate runs again: red for the same operations
+        is the bug already filed, so that one is returned, and anything else files a new bug
+        under its own key.
         """
-        events = self.store.read_events(run_id)
+        all_events = self.store.read_events(run_id)
+        events, retry_round = _since_last_retry(all_events)
         prior = next(
             (
                 event
@@ -10762,6 +11141,22 @@ class Engine:
         )
         if prior is not None:
             return prior.get("ref")
+        same = next(
+            (
+                event
+                for event in reversed(all_events)
+                if event.get("type") == "batch_integration_gate_fix_filed"
+                and sorted(event.get("failing") or []) == sorted(failing)
+            ),
+            None,
+        )
+        if same is not None:
+            self.store.append_event(
+                run_id,
+                {"ts": _now(), "type": "batch_integration_gate_fix_reused", "run_id": run_id,
+                 "ref": same.get("ref"), "failing": failing, "retry_round": retry_round},
+            )
+            return same.get("ref")
         task_source = getattr(self.project, "task_source", None)
         file_followup = getattr(task_source, "file_followup", None)
         file_followup_keyed = getattr(task_source, "file_followup_keyed", None)
@@ -10806,6 +11201,7 @@ class Engine:
             str(intent["idempotency_key"])
             if intent is not None and intent.get("idempotency_key")
             else f"batch-integration-gate-fix:{run_id}"
+            + (f":retry{retry_round}" if retry_round else "")
         )
         recovering = intent is not None
         if not recovering:
@@ -11176,10 +11572,15 @@ class Engine:
         except Exception:  # noqa: BLE001 - recall enrichment must never break next_work
             return []
 
-    def _recall_prior_learnings(self, task: Task, stage: Stage) -> list[str] | None:
+    def _recall_prior_learnings(self, task: Task) -> list[dict] | None:
         """Deterministic KB recall for a fresh task at intake: query by the task's title
-        tokens (+ any reachable issue labels) and the dispatched stage. Best-effort — a
-        missing/corrupt KB or a raising query yields None (no fold), never an exception."""
+        tokens (+ any reachable issue labels). Best-effort — a missing/corrupt KB or a raising
+        query yields None (no fold), never an exception.
+
+        This one recall serves every stage's prompt, and each stage is shown only its own
+        lessons (#676). So the query names no stage, and at most two of the five hits may be
+        about the same one; otherwise lessons for one stage can leave the others none.
+        What matched but was left out is counted on ``prior_learnings_recalled``."""
         try:
             path = self._learnings_kb_path()
             if not path.exists():
@@ -11189,11 +11590,18 @@ class Engine:
                 title_tokens.extend(_kb_tokenize(label))
             query = {
                 "files": list(task.context.get("files_changed") or []),
-                "stage": stage.value,
+                "stage": None,
                 "failure_kind": None,
                 "title_tokens": title_tokens,
             }
-            hits = relevant_learnings(path, query, limit=5)
+            hits, skipped = recall_learnings(path, query, limit=5, per_stage=2)
+            if hits or any(skipped.values()):
+                self.store.append_event(
+                    task.run_id,
+                    {"ts": _now(), "type": "prior_learnings_recalled", "run_id": task.run_id,
+                     "task_id": task.task_id, "count": len(hits),
+                     **{f"skipped_{reason}": n for reason, n in skipped.items()}},
+                )
             return hits or None
         except Exception as exc:  # noqa: BLE001 - recall must never break a dispatch
             self.store.append_event(
@@ -11209,15 +11617,22 @@ class Engine:
         harvests nothing (harvest_from_task returns []), so no noise and no event. NEVER
         breaks finalize: a raising/corrupt KB is swallowed + evented.
 
-        #384: capacity/rate-limit notices are dropped at harvest rather than persisted as
-        learnings. That drop is not silent — the receipt carries ``skipped_capacity``, and it
-        is emitted even when EVERY learning was a notice (written empty), so "harvested
-        nothing" and "filtered everything" never read alike."""
+        #384/#676: capacity/rate-limit notices and merge-conflict logs are dropped at harvest
+        rather than persisted as learnings. That drop is not silent — the receipt carries
+        ``skipped_capacity`` and ``skipped_merge_conflict``, and it is emitted even when EVERY
+        learning was dropped (written empty), so "harvested nothing" and "filtered everything"
+        never read alike."""
         if not self._learnings_kb_enabled():
             return
         skipped = sum(1 for text in task.learning_texts if is_capacity_notice(text))
+        conflicts = sum(1 for text in task.learning_texts if is_merge_conflict_log(text))
+        amended: list[dict] = []
         try:
-            written = harvest_from_task(self._learnings_kb_path(), task, run_id)
+            kb_path = self._learnings_kb_path()
+            written = harvest_from_task(kb_path, task, run_id)
+            if task.retries:  # #698: rows from the earlier ending still carry its outcome
+                amended = append_amendments(kb_path, outcome_amendments(
+                    read_kb_entries(kb_path), run_id=run_id, task=task))
         except Exception as exc:  # noqa: BLE001 - KB harvest must never break finalize
             self.store.append_event(
                 run_id,
@@ -11225,12 +11640,19 @@ class Engine:
                  "task_id": task.task_id, "error": str(exc)},
             )
             return
-        if written or skipped:
+        if written or skipped or conflicts:
             self.store.append_event(
                 run_id,
                 {"ts": _now(), "type": "learnings_harvested", "run_id": run_id,
                  "task_id": task.task_id, "count": len(written),
-                 "skipped_capacity": skipped},
+                 "skipped_capacity": skipped, "skipped_merge_conflict": conflicts},
+            )
+        if amended:
+            self.store.append_event(
+                run_id,
+                {"ts": _now(), "type": "learnings_outcome_amended", "run_id": run_id,
+                 "task_id": task.task_id, "count": len(amended),
+                 "task_outcome": task.state.value},
             )
 
     def _harvest_process_retrospective(self, run_id: str, task: Task) -> None:
@@ -11461,7 +11883,8 @@ class Engine:
         must never break finalize, since the run's real work is already done and its state
         already written. The emission event is deduped on a prior one so a repeat
         ``_maybe_finalize_run`` (an out-of-band ``reject()`` after every task went terminal)
-        rewrites the artifact idempotently without appending a second receipt."""
+        rewrites the artifact idempotently without appending a second receipt. A finalize
+        after a retry (#698) covers new work, so it does get its own."""
         try:
             retro = self.retrospective(run_id)
             self.store.write_run_artifact("retrospective.md", render_retrospective(retro))
@@ -11474,7 +11897,7 @@ class Engine:
             return
         already = any(
             ev.get("type") == "retrospective_emitted"
-            for ev in self.store.read_events(run_id)
+            for ev in _since_last_retry(self.store.read_events(run_id))[0]
         )
         if not already:
             self.store.append_event(
@@ -11494,6 +11917,7 @@ class Engine:
         if not self._learnings_kb_enabled():
             return
         entries: list[dict] = []
+        conflicts = 0
         for pat in retro.get("patterns", []):
             # Only genuinely distilled patterns are worth persisting cross-run: a signature
             # that recurred (breaker plateau) or spanned tasks (systemic) — not a one-off.
@@ -11511,11 +11935,14 @@ class Engine:
             text = f"recurring failure at {stage} ({pat.get('occurrences')}x{span}): {sample}"
             if is_capacity_notice(text):
                 continue
+            if is_merge_conflict_log(text):  # #676: one old branch's conflict, not a lesson
+                conflicts += 1
+                continue
             entries.append(
                 {"run_id": run_id, "task_id": None, "kind": "failure", "stage": stage,
                  "failure_kind": None, "files": [], "text": text}
             )
-        if not entries:
+        if not entries and not conflicts:
             return
         try:
             written = append_kb_learnings(self._learnings_kb_path(), entries)
@@ -11526,11 +11953,12 @@ class Engine:
                  "error": str(exc)},
             )
             return
-        if written:
+        if written or conflicts:
             self.store.append_event(
                 run_id,
                 {"ts": _now(), "type": "learnings_harvested", "run_id": run_id,
-                 "source": "retrospective", "count": len(written)},
+                 "source": "retrospective", "count": len(written),
+                 "skipped_merge_conflict": conflicts},
             )
 
     def _cascade_from(self, run_id: str, failed_task_id: str) -> None:

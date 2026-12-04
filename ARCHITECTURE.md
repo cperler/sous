@@ -115,7 +115,7 @@ written.
   posture that a mutation check the reviewer runs there is only evidence once the runner is shown
   to import this checkout — an unattributable sandbox result is inconclusive (recorded in
   `tests_not_checked_reason`), not a `tests_meaningful: false`. #411 made that in-band block an ORDERING rather than a
-  caveat: the runner probe runs FIRST, before any command whose result the review relies on,
+  caveat: `mutation-check --origin` runs FIRST, before any command whose result the review relies on,
   because twenty-odd further retrospectives showed a check framed as a fallback gets skipped
   on a run where nothing looks anomalous. The reviewer reports the outcome as `workspace_origin`
   (confirmed/mismatched/not_checked), and anything short of confirmed — an omission included —
@@ -209,6 +209,12 @@ so its cost and failures are visible without restoring the old opaque quality lo
   (tracked files reset to the stage's commit, untracked non-ignored files cleaned, the paths
   named in a warning-grade `optimize_leftovers_discarded`), so TEST and DELIVER never run or
   ship code the commit does not contain, and the measurement then proceeds on the clean tree.
+  One slower reading is not enough to revert (#665): the engine measures the pair once more,
+  and only a metric that regressed both times reverts the commit. Otherwise the commit is kept
+  UNVERIFIED (`regression_not_confirmed`), with both measurements in the one event. When the
+  adapter's `bench_paths` say the benchmark cannot reach any file the OPTIMIZE commit changed
+  (`policy_gate.bench_unreachable`, the rule REVIEW's benchmark leg uses), it is not run at all
+  and the commit is kept as `optimize_benchmark_skipped`.
   When nothing can be measured — no benchmark declared, one already broken at the anchor, no
   shared metric, leftovers git would not discard, unreadable git plumbing — the
   commit is kept but marked UNVERIFIED (warning event, explicit PR heading); keeping needs no
@@ -227,8 +233,9 @@ so its cost and failures are visible without restoring the old opaque quality lo
   real `reverted` flag, so it cannot print "REVERTED" over a commit still on the branch. The
   model's own `measurements` stay in the output as profiling detail and decide nothing.
   A confirmed revert also folds an engine-written `optimize_reverted` line into the context
-  later stages read (the commit, and why: metric slower vs benchmark broken at that commit),
-  and the next pass that reports no revert, or a non-code skip, clears it (#564).
+  later stages read (the commit, the files it changed, and why: each slower metric with both
+  readings and the tolerance, vs a benchmark broken at that commit). REVIEW is told to read the
+  removed diff for anything that was not speed work, so a bundled fix is not lost (#586). The next pass that reports no revert, or a non-code skip, clears the line (#564).
   Because the opt-in inserts OPTIMIZE into EVERY task's pipeline, a task that changed only
   non-code files would still pay a high-effort dispatch to hear `impact: none`. So at
   dispatch time `next_work` reads the task's own change (`base_sha`..worktree — `base_sha`
@@ -449,8 +456,11 @@ so its cost and failures are visible without restoring the old opaque quality lo
   re-review prompt (single reviewer and the `find:tests` lens) carries a "Named survivors to
   re-check" block telling it to re-apply those first, an approval clears the list, and a
   re-review whose `mutation_checks` match none of them is evented `named_survivor_unchecked`
-  (report-only). `status` adds `surviving_mutations` / `blocking_mutations` beside
-  `proving_mutations`.
+  (report-only). An entry with `tests_run: 0` ran nothing, so it is neither proof nor a survivor
+  (#675): it is evented `mutation_not_checked`, never becomes an issue or a noted gap, and does
+  not count as re-checking a named survivor. An entry without the field is judged on
+  `failed_tests` alone. `status` adds `surviving_mutations` / `blocking_mutations` /
+  `not_checked_mutations` beside `proving_mutations`.
 - **REVIEW starts a fresh provider session (#542).** Sessions chain across successful stages
   via `--resume`, which used to make REVIEW a continuation of the implementer's conversation.
   `next_work` now hands REVIEW a ref only when REVIEW itself minted it (`Task.session_stage`,
@@ -458,15 +468,28 @@ so its cost and failures are visible without restoring the old opaque quality lo
   nothing else does, and the warm-retry policy declines to "keep" a session REVIEW would not
   be given. The cost is REVIEW's cache hits; `events_audit`'s continuity block counts it as
   a fresh dispatch.
-- **Mutation checks fail loudly (#542 part d).** `orchestrator mutation-check -C <workspace>
-  --mutate FILE:LINE:REPLACEMENT -- <test argv>` (`orchestrator/mutation_check.py`) runs the
-  test argv without a shell, unmutated first, then with the line replaced, and restores the
-  file's bytes and mtime. Each run is classified from pytest's summary line and exit code; a
-  run that collected nothing, hit a usage error, printed no pass/fail count or timed out exits
-  2 as `not_checked`, never as a survivor. Each run gets one extra `-v` through
-  `PYTEST_ADDOPTS`, so a `-q` in both the command and the project's `addopts` cannot hide the
-  count (#700). The REVIEW template names the command by the
-  absolute path of the engine's console script.
+- **Mutation checks are one command that fails loudly (#542 part d, #672).** `orchestrator
+  mutation-check -C <workspace> [--project REF] --test PATH... --mutate FILE:LINE:REPLACEMENT...
+  [--origin MODULE]` (`orchestrator/mutation_check.py`) is the only way the REVIEW template
+  describes to prove a test or to check where the runner imports from.
+  - *Command:* the adapter's `test_unit_cmd(paths)`, with the paths appended when the adapter
+    ignores them, run without a shell. The adapter is `--project`, else the workspace's
+    `.orchestration`; the prompt fills in `--project` from the persisted `Run.project_ref`. A
+    command after `--` wins. Words quoted together are split only when that is unambiguous.
+  - *Origin:* a collected probe test writes the module's `__file__` to a file, so `-q`, capture
+    and xdist cannot hide it (the same probe test `adapters/project/origin_probes.py` uses). A
+    path outside the workspace, or none at all, refuses the whole check.
+  - *Runs:* the unmutated baseline once, then each mutation on its own, restoring the file's
+    bytes and mtime. A mutation that does not parse, apply or compile stops only itself.
+  - *Time:* a run of unmutated code gets `--baseline-limit` (30 s); a slower baseline is
+    `baseline_too_slow` and nothing is mutated. A mutated run gets 3x the measured baseline, at
+    least 20 s, so the baseline limit caps it too; `--timeout` overrides that one.
+  - *Verdicts:* each run is classified from pytest's summary line and exit code. One that
+    collected nothing, hit a usage error, printed no pass/fail count or timed out is
+    `not_checked` (exit 2), never a survivor. Each entry's `mutation`, `failed_tests` and
+    `tests_run` copy straight into `mutation_checks`, with `tests_run` 0 for every
+    `not_checked`. Each run gets one extra `-v` through `PYTEST_ADDOPTS`, so a `-q` in both the
+    command and the project's `addopts` cannot hide the count (#700).
 - **The declared commands decide a model TEST's verdict.** On the in-process model lanes
   (headless×claude, any×codex), `test_verdict.py` re-runs the ENGINE lane's evaluation
   (`DeterministicTestRunner.evaluate`) after the model: a claimed green that the declared
@@ -661,6 +684,22 @@ never satisfy.
   process; the operator does that separately. If it reports later, `record` refuses the result
   (`result_rejected` event, `StaleResultError`) and the scheduler keeps driving the other tasks
   (#594). A result that garbles a lease still held stays fatal to the driver.
+- **Retry path for a failed task** (#698). `Engine.retry_task()` (`orchestrator retry`) re-opens a
+  `failed` task at the stage that failed; it dispatches nothing, so the driver is re-run after it.
+  **Kept:** the branch and its commits, the worktree, finished stages, the PR, approvals and
+  learnings. The worktree's HEAD becomes `Task.retry_anchor`, which later attempts reset to until a
+  stage checkpoints again, so a second failure cannot drop the earlier commits. **Renewed:** the
+  attempt count, the breaker streak, and the infra, rate-limit, salvage, test-fix and base-conflict
+  budgets. `review_cycles` is not: running out of those parks a task, it does not fail it. The file
+  claim and the port block were given up at the failure and are won again at dispatch.
+  **Dependents:** a cascade-blocked one returns to its earlier state once no other dead task is
+  above it (`Dag.release_on_retry`, decided from current states). **Refused:** a task that is not
+  `failed`, a retired run, a missing worktree, and a run whose driver is alive or on another
+  machine, unless that driver logged its own exit. **Write order:** run document, dependents, then
+  the failed task last, so running the command again completes an interrupted one. **Finalize:** a
+  finished run goes back to `running` (`run_reopened`), and the integration gate and the
+  retrospective ignore receipts older than the latest `task_retried`. A gate that is red for the
+  same operations keeps the bug it already filed.
 - **No-change ending** (#682). When IMPLEMENT returns `committed: false`, the task has no PR, and
   git confirms it (`Engine._confirm_no_change`: no commits in `base_sha..HEAD` and a clean
   worktree), the task ends in the terminal `no_change_needed` state and its remaining stages are
@@ -710,16 +749,22 @@ never satisfy.
   `<runs-root>/learnings-kb.jsonl` across runs: terminal tasks harvest their learnings
   (classified, fingerprint-deduped), and each new task's FIRST stage recalls relevant prior
   entries into the `prior_learnings` context key — read-only advisory text, folded once
-  per task, rendered (hedged) into every stage prompt. The manual surface is `orchestrator
-  kb show|add|prune|backfill-outcomes`. Two filters keep the recall pool honest (#384): a
-  provider capacity/rate-limit notice is not a learning — it is an infra event already
-  durable in `events.jsonl`/`stage-costs.jsonl`, so `is_capacity_notice` drops it at
+  per task as `{stage, text}` hits. `prompt_context` renders a hit (hedged) only into the
+  prompt of the stage it is about, or of every stage when it names none, and
+  `stage_dispatched.prior_learnings_withheld` counts the rest (#676). That one recall serves
+  every stage, so its query names no stage and at most two of its five hits are about the same
+  one. The manual surface is `orchestrator kb show|add|prune|backfill-outcomes`. These filters
+  keep the recall pool honest (the first two from #384): a provider capacity/rate-limit notice
+  is not a learning — it is an infra event already durable in `events.jsonl`/`stage-costs.jsonl`, so `is_capacity_notice` drops it at
   harvest AND at recall (the KB is append-only, so pre-filter rows can only be neutralised
   at read time), and the drop is evented as `learnings_harvested.skipped_capacity` rather
   than being silent; and an entry is tagged with only the changed files its own text NAMES
   (`mentioned_files`), never the task's whole `files_changed` list, because file overlap
   strictly dominates `_score` and an inherited path list let a contentless failure outrank
-  every real lesson in that package. A third signal DEMOTES rather than filters (#393):
+  every real lesson in that package. `is_merge_conflict_log` drops the harness's own record of
+  a branch merge that conflicted at both ends in the same way (#676), and a "recurring failure
+  at X" row shares one recall slot with the row it summarizes; `prior_learnings_recalled` and
+  `learnings_harvested` carry the counts. A third signal DEMOTES rather than filters (#393):
   harvest runs at task finalize, so the task's terminal state is a fact by the time a row is
   written and is stamped on it as `task_outcome`. A `review` entry from a COMPLETED task
   therefore describes a defect that the same task's fix cycle closed (`resolved_defect`),

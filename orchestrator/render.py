@@ -770,6 +770,16 @@ _BENCHMARK_IMPROVED_HEADING = "### Speed pass kept — measured faster, no regre
 _BENCHMARK_SKIPPED_NO_IMPACT_HEADING = (
     "### Speed pass committed nothing — not on a latency-sensitive path"
 )
+# #665: verdicts whose REASON changes what happened to the commit, so the status heading above
+# would be wrong ("committed nothing") or would hide why it is unverified.
+_BENCHMARK_REASON_HEADINGS = {
+    "bench_unreachable":
+        "### Speed pass kept, not measured — the benchmark does not cover the changed files",
+    "regression_not_confirmed":
+        "### Speed pass kept UNVERIFIED — it measured slower once and a re-run did not confirm it",
+}
+# Reverted files listed in the note; the rest are counted.
+_REVERTED_FILES_SHOWN = 20
 # OPTIMIZE never dispatched: every changed file matched a non-code glob (orchestrator/non_code.py).
 _OPTIMIZE_SKIPPED_NON_CODE_HEADING = "### Speed pass skipped — only non-code files changed"
 # Statuses whose commit the engine did NOT keep: only these claim a revert in their heading.
@@ -783,6 +793,20 @@ _BENCHMARK_LEGACY = frozenset({"no_win", "unavailable"})
 _BENCHMARK_UNREVERTED_HEADING = (
     "### Speed pass NOT KEPT and NOT REVERTED — its commit is still on the branch"
 )
+
+
+def _reverted_file_lines(benchmark: dict) -> list[str]:
+    """What a confirmed revert took off the branch (#665). Nothing for a run recorded before
+    the engine listed the files."""
+    if error := benchmark.get("reverted_files_error"):
+        return [f"- reverted files: unknown ({error})"]
+    files = benchmark.get("reverted_files")
+    if not isinstance(files, list) or not files:
+        return []
+    shown = files[:_REVERTED_FILES_SHOWN]
+    left = int(benchmark.get("reverted_files_count") or len(files)) - len(shown)
+    return ["- reverted files: " + ", ".join(f"`{f}`" for f in shown)
+            + (f" and {left} more" if left > 0 else "")]
 
 
 def _benchmark_lines(benchmark: object) -> list[str]:
@@ -804,6 +828,8 @@ def _benchmark_lines(benchmark: object) -> list[str]:
     heading = _BENCHMARK_HEADINGS.get(status, f"### Speed pass ({status})")
     if status == "verified" and reason in ("improved", "win"):  # "win": pre-redesign runs
         heading = _BENCHMARK_IMPROVED_HEADING
+    elif reason in _BENCHMARK_REASON_HEADINGS:
+        heading = _BENCHMARK_REASON_HEADINGS[reason]
     elif status == "skipped" and benchmark.get("impact") == "none":
         heading = _BENCHMARK_SKIPPED_NO_IMPACT_HEADING
     elif status in _BENCHMARK_NOT_KEPT and not benchmark.get("reverted"):
@@ -811,6 +837,10 @@ def _benchmark_lines(benchmark: object) -> list[str]:
     lines = ["", heading]
     rows = [r for r in (benchmark.get("metrics") or []) if isinstance(r, dict)]
     lines += [f"- {line}" for line in format_metric_rows(rows)]
+    rerun = benchmark.get("rerun")
+    if isinstance(rerun, dict):
+        again = [r for r in (rerun.get("metrics") or []) if isinstance(r, dict)]
+        lines += [f"- re-run: {line}" for line in format_metric_rows(again)]
     tolerance = benchmark.get("tolerance")
     if isinstance(tolerance, (int, float)) and not isinstance(tolerance, bool):
         pct = f"{float(tolerance) * 100:.1f}%"
@@ -821,6 +851,8 @@ def _benchmark_lines(benchmark: object) -> list[str]:
     detail = str(benchmark.get("detail") or "").strip()
     if status != "verified" and (detail or reason):
         lines.append(f"- reason: {detail or reason}")
+    if benchmark.get("reverted"):
+        lines += _reverted_file_lines(benchmark)
     if benchmark.get("head_unconfirmed"):
         lines.append(
             "- WARNING: the engine could not confirm the kept commit is still checked out "
@@ -1359,6 +1391,8 @@ def render_progress(task: Task, *, now: str | None = None) -> str:
         notes.append(f"{task.review_cycles} review cycle(s)")
     if task.test_fix_cycles:
         notes.append(f"{task.test_fix_cycles} test or policy-gate fix cycle(s)")
+    if task.retries:
+        notes.append(f"{task.retries} retry(s) after the task failed")
     if task.salvage_count:
         notes.append(f"{task.salvage_count} salvage-keep(s)")
     if task.infra_resets:

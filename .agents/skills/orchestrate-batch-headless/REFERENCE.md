@@ -39,6 +39,12 @@ FAILS the task (`--min-idle-s` / `--force` govern its own liveness guard). There
 `watch --activity` distinguishes the two shapes of a frozen stream: `STREAM STALLED` (the
 model went quiet) vs `NO LIVE DRIVER` (the claiming process is gone — re-invoke the driver).
 
+To try a FAILED task again in the same run, abandoned ones included, fix the cause and use
+`orchestrator --run RUN retry --task <id> --reason "what was fixed"` (#698), then re-invoke the
+same `run-headless`. It restarts at the stage that failed with a fresh retry budget, keeps the
+branch and its commits, unblocks the dependents that failure blocked, and re-opens a run that had
+already finished. It is refused while a driver is running the run. Do not build a new run for this.
+
 When you are not rescuing the run but RETIRING it — the issue was amended and the batch
 rebuilt as a successor — use `orchestrator retire --run RUN --reason "..." --by <who>
 [--superseded-by <successor-run>] [--force]` (#257). It is run-level, needs no lease, drives

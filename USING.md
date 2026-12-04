@@ -508,6 +508,22 @@ foreign host), it exits non-zero with
 `scheduler.exit_reason = blocked_on_orphaned_dispatches` rather than looking finished. The
 terminal escape hatch is `orchestrator abandon`.
 
+### If a task failed
+
+Fix what made it fail, then re-open it in the same run and re-invoke the same `run-headless`
+command:
+
+```bash
+uv run orchestrator --root runs --shared-root --run RUN --project PROJECT \
+  retry --task "#7" --reason "what was fixed"
+```
+
+The task restarts at the stage that failed, with a fresh retry budget. Its branch, commits and
+finished stages are kept, and the dependents its failure blocked are unblocked, unless another
+failed task blocks them too. A run that had already finished goes back to running, and its
+integration gate runs again at the end. The command is refused while a driver is running the
+run, and when the task's worktree has been removed (restore it with `git worktree add` first).
+
 ### Reading the result
 
 ```bash

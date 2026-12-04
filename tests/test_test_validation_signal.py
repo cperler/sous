@@ -252,7 +252,7 @@ def test_review_prompt_requires_a_recorded_mutation_and_scopes_the_carve_out() -
     assert "## Reporting tests_meaningful" in prompt
     # #390 replaced the one-direction mutation sentence this used to assert; its own
     # regression coverage lives in tests/test_review_worktree_trust.py.
-    assert "prove the test runner imports THIS workspace's source" in prompt
+    assert "proves the runner imports THIS workspace's source" in prompt
     assert "JUDGE `tests_meaningful` whenever this change has tests you can read" in prompt
     assert "Answer null ONLY when there is genuinely NO test surface" in prompt
     assert "reads as a rejection" in prompt  # the #144 misfire guard is NOT relaxed
@@ -642,9 +642,9 @@ def test_surviving_mutant_disposition_tolerates_any_shape() -> None:
         unchecked_named_survivors,
     )
 
-    assert surviving_mutant_disposition({}) == ([], [], [])
-    assert surviving_mutant_disposition({"mutation_checks": "ran some"}) == ([], [], [])
-    blocking, noted, demoted = surviving_mutant_disposition({"mutation_checks": [
+    assert surviving_mutant_disposition({}) == ([], [], [], [])
+    assert surviving_mutant_disposition({"mutation_checks": "ran some"}) == ([], [], [], [])
+    blocking, noted, demoted, not_checked = surviving_mutant_disposition({"mutation_checks": [
         "oops", {"failed_tests": []}, {"mutation": "   ", "failed_tests": []},
         {"mutation": "a.py:1 x", "failed_tests": ["t"]},  # proving: untouched
         {"mutation": "b.py:2 y", "failed_tests": "none"},  # malformed proof: a survivor
@@ -657,7 +657,77 @@ def test_surviving_mutant_disposition_tolerates_any_shape() -> None:
     assert [b["mutation"] for b in blocking] == ["drop the guard"]
     assert "file" not in blocking[0] and "line" not in blocking[0]
     assert [d["mutation"] for d in demoted] == ["c.py:3 z"]
+    assert not_checked == []  # no entry carries tests_run
     assert unchecked_named_survivors([], {"mutation_checks": []}) == []
     assert unchecked_named_survivors(["A.py:1  x", "b.py:2 y"], {
         "mutation_checks": [{"mutation": "a.py:1 x", "failed_tests": []}, "oops"],
     }) == ["b.py:2 y"]
+
+
+# --- #675: a run that collected no tests is neither proof nor a survivor ---------------------
+def test_a_blocking_survivor_that_ran_no_tests_opens_no_cycle(tmp_path, project) -> None:
+    """Four prediction reviews read "no tests ran" as a surviving mutant. Even flagged blocking
+    with a reason, it is evented and left out of issues, non_blocking and the verdict."""
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1", ExecutionLane.LITE)
+    eng.add_task("r1", "t1")
+    w = _lite_to_review(eng)
+    out = eng.record("r1", make_result(w, structured_output={
+        "approved": True, "issues": [], "tests_meaningful": True,
+        "mutation_checks": [PROOF["mutation_checks"][0], {**BLOCKING_SURVIVOR, "tests_run": 0}],
+    }))
+    assert out["outcome"] == "task_completed"
+    [event] = _survivor_events(eng, "mutation_not_checked")
+    assert event["level"] == "warning"
+    assert event["mutation"] == BLOCKING_SURVIVOR["mutation"]
+    assert _survivor_events(eng, "surviving_mutants_disposed") == []
+    review = eng.store.load_task("r1", "t1").stages[Stage.REVIEW].output
+    assert review["issues"] == [] and "non_blocking" not in review
+    status = eng.status("r1")["tasks"]["t1"]
+    assert (status["not_checked_mutations"], status["surviving_mutations"]) == (1, 0)
+
+
+def test_a_real_survivor_beside_one_that_ran_no_tests_is_still_disposed(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1", ExecutionLane.LITE)
+    eng.add_task("r1", "t1")
+    w = _lite_to_review(eng)
+    eng.record("r1", make_result(w, structured_output={
+        "approved": True, "issues": [], "tests_meaningful": True,
+        "mutation_checks": [
+            PROOF["mutation_checks"][0],
+            {"mutation": "b.py:4 x", "failed_tests": [], "tests_run": 0},
+            {"mutation": "c.py:9 y", "failed_tests": [], "tests_run": 12},
+        ],
+    }))
+    assert [e["mutation"] for e in _survivor_events(eng, "mutation_not_checked")] == ["b.py:4 x"]
+    [receipt] = _survivor_events(eng, "surviving_mutants_disposed")
+    assert receipt["noted"] == 1
+
+
+def test_an_approval_whose_only_proof_ran_no_tests_is_sent_back(tmp_path, project) -> None:
+    eng = _engine(tmp_path, project)
+    eng.create_run("r1", ExecutionLane.LITE)
+    eng.add_task("r1", "t1")
+    w = _lite_to_review(eng)
+    eng.record("r1", make_result(w, structured_output={
+        "approved": True, "issues": [], "tests_meaningful": True,
+        "mutation_checks": [{**PROOF["mutation_checks"][0], "tests_run": 0}],
+    }))
+    again = eng.next_work("r1", "t1")
+    assert (again.stage, again.attempt) == (Stage.REVIEW, w.attempt + 1)
+    assert "review proof gate" in again.prompt
+
+
+def test_tests_run_is_read_only_when_it_is_the_number_zero() -> None:
+    from orchestrator.state_machine import surviving_mutant_disposition, unchecked_named_survivors
+
+    proof = PROOF["mutation_checks"][0]
+    for count in (None, 3, False, "0", "none"):
+        assert proving_mutation_count({"mutation_checks": [{**proof, "tests_run": count}]}) == 1
+        survivor = {"mutation": "a.py:1 x", "failed_tests": [], "tests_run": count}
+        assert len(surviving_mutant_disposition({"mutation_checks": [survivor]}).noted) == 1
+    assert proving_mutation_count({"mutation_checks": [{**proof, "tests_run": 0}]}) == 0
+    # A named survivor re-run over nothing was not re-checked.
+    rerun = {"mutation": "a.py:1 x", "failed_tests": [], "tests_run": 0}
+    assert unchecked_named_survivors(["a.py:1 x"], {"mutation_checks": [rerun]}) == ["a.py:1 x"]

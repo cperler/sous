@@ -168,6 +168,7 @@ Via `/batch-plan` these are **plan fields** — hand-writing `add-task --model` 
 | Task parked at the approval gate | `$O approve --task "#7" --by craig --note "..."` |
 | Park a task for sign-off | `$O hold --task "#7" --reason "..."` |
 | Dispatch died, lease stuck | `$O abandon --task "#7" --reason "..."` |
+| Task failed and the cause is fixed | `$O retry --task "#7" --reason "..."`, then re-run the driver |
 | Issue body changed mid-run | `$O refresh-spec --task "#7"` |
 | Run superseded by the human | `$O retire` |
 | Interactive run out of context | `$O park-supervisor` → `resume-supervisor` in a fresh session |
