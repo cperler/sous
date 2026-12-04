@@ -35,6 +35,8 @@ bottom of this file:
 
 from __future__ import annotations
 
+import pytest
+
 from adapters.execution.base import SUPPORTED, CapabilityDescriptor, Registry
 from adapters.execution.runners import build_registry
 from orchestrator.cost_ledger import CostLedger
@@ -199,6 +201,26 @@ def test_engine_names_the_runs_persisted_adapter_in_the_review_command(tmp_path,
         if w.plan is not None:
             finder = next(f for f in w.plan.finders if f.lens == "find:tests")
             assert "--project some-adapter --test" in finder.prompt
+
+
+@pytest.mark.parametrize(
+    ("project_ref", "command"),
+    [
+        (None, "mutation-check -C <workspace> --test"),
+        (
+            "/a b/.orchestration",
+            "mutation-check -C <workspace> --project '/a b/.orchestration' --test",
+        ),
+    ],
+    ids=["no-project-ref", "path-with-a-space"],
+)
+def test_review_command_omits_or_quotes_the_adapter(project_ref: str | None, command: str) -> None:
+    """#672: the rendered command is copied into a shell as is. A run with no `project_ref` must
+    not name an adapter called `None`, and a path with a space must stay one argument."""
+    plan = render_review_plan(task_id="t1", title="t", body="b", project_ref=project_ref)
+    finder = next(f for f in plan.finders if f.lens == "find:tests")
+    for prompt in (_review_prompt(project_ref=project_ref), finder.prompt):
+        assert command in prompt
 
 
 def test_engine_omits_the_caveat_when_the_adapter_declares_hooks(tmp_path, project) -> None:
