@@ -2520,6 +2520,8 @@ class Engine:
             pr_base=self._expected_pr_base(task) if stage is Stage.DELIVER else None,
             # #614: a re-review after a survivor-driven fix cycle re-applies the named ones.
             open_mutants=task.open_mutants if stage is Stage.REVIEW else None,
+            # #672: which adapter REVIEW's mutation-check command names, off the Run doc (#206).
+            project_ref=run.project_ref if stage is Stage.REVIEW else None,
             # #624: a REVIEW after a timed-out one continues from what that attempt ran.
             review_progress=task.review_progress if stage is Stage.REVIEW else None,
             pr_notes=task.pr_notes,  # #661: rendered for IMPLEMENT and DELIVER only
@@ -3427,6 +3429,7 @@ class Engine:
             no_disposable_workspace=not self._lane_enforces_tool_policy(lane),
             open_mutants=task.open_mutants,
             review_progress=task.review_progress,
+            project_ref=run.project_ref,
         )
 
     @staticmethod
@@ -5579,21 +5582,25 @@ class Engine:
         makes. Every other survivor joins ``non_blocking`` as a ``drop`` entry, deduped the
         same way against entries already there (a panel may have listed one). A flag with no
         reason is demoted, and that is evented per entry because it is the reviewer asking for
-        a cycle the engine refused. Returns the result plus the events for the caller's
-        atomic batch (#277); byte-identical and event-free when nothing survived.
+        a cycle the engine refused. A mutation whose run collected no tests is neither proof nor
+        a survivor (#675): evented as ``mutation_not_checked`` and otherwise left alone. Returns
+        the result plus the events for the caller's atomic batch (#277); the result is
+        byte-identical when nothing survived.
         """
         if result.stage is not Stage.REVIEW or result.status is not ResultStatus.SUCCESS:
             return result, []
         out = dict(result.structured_output or {})
-        blocking, noted, demoted = surviving_mutant_disposition(out)
-        if not (blocking or noted or demoted):
-            return result, []
+        blocking, noted, demoted, not_checked = surviving_mutant_disposition(out)
         events: list[dict] = [
-            {"ts": _now(), "type": "surviving_mutant_demoted", "level": "warning",
+            {"ts": _now(), "type": kind, "level": "warning",
              "run_id": run_id, "task_id": task.task_id, "stage": result.stage.value,
              **entry}
-            for entry in demoted
+            for kind, entries in (("mutation_not_checked", not_checked),
+                                  ("surviving_mutant_demoted", demoted))
+            for entry in entries
         ]
+        if not (blocking or noted):  # every demoted entry is also noted
+            return result, events
         added_blocking = 0
         if blocking:
             raw = out.get("issues")
@@ -8885,6 +8892,7 @@ class Engine:
                     len(survivors.blocking) + len(survivors.noted)
                 )
                 task_status["blocking_mutations"] = len(survivors.blocking)
+                task_status["not_checked_mutations"] = len(survivors.not_checked)
             if task.quality_tier is not None:
                 task_status.update({
                     "agent_role": task.agent_role,
