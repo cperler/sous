@@ -21,6 +21,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -44,9 +45,13 @@ from .base_sync import (
 )
 from .benchmark_gate import (
     DEFAULT_BENCHMARK_TOLERANCE,
+    Metric,
     compare_benchmarks,
+    confirmed_regressions,
     format_metric_rows,
+    format_regression,
     parse_benchmark_output,
+    unconfirmed_detail,
 )
 from .capacity import DEFAULT_CAPACITY, CapacityPolicy, DispatchBand
 from .commit_attribution import scan_commits
@@ -138,7 +143,7 @@ from .notification_facts import (
     run_duration_s,
     stage_facts,
 )
-from .policy_gate import apply_lint_baseline, hook_accepts_changed_files
+from .policy_gate import apply_lint_baseline, bench_unreachable, hook_accepts_changed_files
 from .port_registry import (
     port_env_for,
     project_needs_ports,
@@ -256,7 +261,7 @@ from .stream_probe import (
 )
 from .supervisor_context import DEFAULT_MIN_REMAINING_PCT, SupervisorContext
 from .test_selection import changed_files as test_changed_files
-from .test_selection import select_tests
+from .test_selection import committed_files, select_tests
 
 
 def _now() -> str:
@@ -574,13 +579,21 @@ class _SkipRaced(Exception):  # noqa: N818 - private control-flow signal, not an
 
 
 # Per-run wall-clock bound for ONE benchmark leg of the OPTIMIZE gate (#520); the gate runs
-# two. The benchmark is the PROJECT's, not the stage's, so this is sized to a slow project
+# two, or four when the first pair measured slower (#665). The benchmark is the PROJECT's, not the stage's, so this is sized to a slow project
 # benchmark rather than to the (shorter) OPTIMIZE stage timeout, and it matches the scaffolded
 # REVIEW benchmark gate's bound so one argv is not given two budgets. A leg that runs past it
 # is a red leg: at the anchor that leaves the pass unverified (kept); at the stage's commit,
 # after a green anchor run, it reads as the pass having broken the benchmark (reverted) —
 # either way record() is never wedged.
 _BENCHMARK_TIMEOUT_S = 1800
+
+# #665: how many file paths an OPTIMIZE gate event lists. The count is always exact.
+_OPTIMIZE_FILES_CAP = 100
+# The revert note is folded into the context, which cuts a string at 2000 characters. These keep
+# it under that, with whatever is left out counted rather than cut mid-sentence.
+_REVERT_NOTE_ITEM_CHARS = 250
+_REVERT_NOTE_METRIC_CHARS = 700
+_REVERT_NOTE_FILE_CHARS = 600
 
 # #500: the DELIVER push check's one network round trip. Bounded well under GIT_TIMEOUT_S so a
 # hung or credential-prompting remote reads as "unverified" quickly instead of stalling
@@ -617,31 +630,82 @@ _OPTIMIZE_UNRESTORED_VETO = (
 # a benchmark already broken at the anchor never reaches this note, because it keeps the commit.
 _OPTIMIZE_REVERT_CAUSE_RESTORE_FAILED = (
     "git could not restore the commit after the benchmark's baseline run, so the worktree stayed "
-    "at the earlier commit and the benchmark never judged the pass"
+    "at the earlier commit and the benchmark never finished judging the pass"
 )
 _OPTIMIZE_REVERT_CAUSES = {
-    "regressed": "metric slower: a benchmark metric got slower past the tolerance",
     "failed": "the benchmark ran at the earlier commit but could not run or be read at this "
               "commit, so the pass broke the measurement",
 }
+
+
+def _bounded_list(items: list[str], max_chars: int, *, total: int | None = None) -> str:
+    """``items`` joined until ``max_chars``, then "and N more" for the rest. ``total`` is the
+    real count when ``items`` is itself already capped."""
+    shown: list[str] = []
+    used = 0
+    for item in items:
+        if len(item) > _REVERT_NOTE_ITEM_CHARS:
+            item = item[:_REVERT_NOTE_ITEM_CHARS - 1] + "…"
+        if shown and used + len(item) > max_chars:
+            break
+        shown.append(item)
+        used += len(item) + 2
+    left = (len(items) if total is None else total) - len(shown)
+    return ", ".join(shown) + (f" and {left} more" if left > 0 else "")
 
 
 def _optimize_revert_note(block: dict) -> str | None:
     """The ``optimize_reverted`` context line for a gate verdict, or None if it kept the commit.
 
     Reads ``block['reverted']``, which is the gate's CONFIRMED answer, so the note never claims a
-    revert that did not happen."""
+    revert that did not happen. It names each metric that got slower with both readings, and the
+    files the commit changed (#665), so a later stage can judge the revert and see what else
+    went with it."""
     if block.get("reverted") is not True:
         return None
-    cause = (
-        _OPTIMIZE_REVERT_CAUSE_RESTORE_FAILED if block.get("reason") == "head_restore_failed"
-        else _OPTIMIZE_REVERT_CAUSES.get(str(block.get("status")), "the benchmark gate rejected it")
-    )
+    if block.get("reason") == "head_restore_failed":
+        cause = _OPTIMIZE_REVERT_CAUSE_RESTORE_FAILED
+    elif metrics := block.get("regressed_metrics"):
+        cause = "metric slower: " + _bounded_list(
+            [format_regression(row) for row in metrics], _REVERT_NOTE_METRIC_CHARS
+        )
+    else:
+        cause = _OPTIMIZE_REVERT_CAUSES.get(
+            str(block.get("status")), "the benchmark gate rejected it"
+        )
+    anchor, head = str(block.get("anchor"))[:12], str(block.get("head"))[:12]
+    if (files := block.get("reverted_files")) is None:
+        changed = "The files it changed could not be read"
+    else:
+        count = block.get("reverted_files_count", len(files))
+        changed = f"It changed {count} file(s)"
+        if files:
+            changed += f": {_bounded_list(files, _REVERT_NOTE_FILE_CHARS, total=count)}"
     return (
-        f"the engine reverted OPTIMIZE commit {str(block.get('head'))[:12]} back to "
-        f"{str(block.get('anchor'))[:12]}: {cause}. That commit is not on this branch, so do not "
-        "describe its changes as part of this work."
+        f"the engine reverted OPTIMIZE commit {head} back to {anchor}: {cause}. That commit is "
+        "not on this branch, so do not describe its changes as part of this work. "
+        f"{changed}. See what was removed with `git diff {anchor} {head}`."
     )
+
+
+def _capped_files(files: list[str], key: str) -> dict[str, object]:
+    """A file list as bounded event fields: the paths, the exact count, and whether it was cut."""
+    return {key: files[:_OPTIMIZE_FILES_CAP], f"{key}_count": len(files),
+            f"{key}_truncated": len(files) > _OPTIMIZE_FILES_CAP}
+
+
+@dataclass(frozen=True)
+class _BenchmarkPair:
+    """One before/after measurement of an OPTIMIZE commit. ``before``/``after`` are both set only
+    when ``reason`` is empty; otherwise ``reason`` and ``detail`` say why there is nothing to
+    compare, and ``before_ok`` whether the anchor run was green and readable."""
+
+    legs: list[dict]
+    before: dict[str, Metric] = field(default_factory=dict)
+    after: dict[str, Metric] = field(default_factory=dict)
+    reason: str = ""
+    detail: str = ""
+    before_ok: bool = False
 
 
 def _tail(text: str, n_lines: int = _TRUNK_GATE_TAIL_LINES) -> tuple[str, bool]:
@@ -5701,7 +5765,10 @@ class Engine:
 
         * no judged metric regressed past the tolerance → KEPT, ``verified`` (``reason``
           says ``improved`` or ``no_regression``, so a measured speedup still reads as one);
-        * a judged metric regressed → NOT kept, ``regressed``;
+        * a judged metric regressed, and the SAME metric regressed again when the pair was
+          measured a second time → NOT kept, ``regressed``. If the re-run does not confirm it,
+          the commit is KEPT but ``unverified`` (``regression_not_confirmed``), because one
+          slower reading on a shared machine is usually load (#665);
         * the benchmark was readable and green at the anchor but red or unreadable at the
           stage's commit → NOT kept, ``failed``: the change broke the measurement itself;
         * nothing could be measured (no benchmark declared, a benchmark already broken at
@@ -5709,6 +5776,11 @@ class Engine:
           → KEPT but ``unverified``, warning-grade. Unverified is no longer a reason to
           revert, because keeping no longer needs proof — the project's review-time gates
           still run over the change, and the warning keeps it from reading as green.
+
+        Nothing is measured when the adapter's ``bench_paths`` say the benchmark cannot reach
+        the files this commit changed (#665, the rule REVIEW's benchmark leg has used since
+        #634): a slower metric would then be noise, so the commit is KEPT and the verdict is
+        ``skipped`` (``bench_unreachable``).
 
         Not kept means the worktree is hard-reset to the anchor and the returned result
         carries no ``checkpoint``, so ``task.last_checkpoint`` keeps naming the last good
@@ -5721,9 +5793,11 @@ class Engine:
         Every path writes a verdict block into ``structured_output['benchmark']`` and emits
         exactly one event, because "verified green" and "never measured" must not read alike:
         ``optimize_benchmark_verified`` (info, kept), ``optimize_benchmark_skipped`` (info,
-        the pass committed nothing — the stage's ``impact: none`` exit lands here), or
+        the pass committed nothing — the stage's ``impact: none`` exit lands here — or the
+        benchmark cannot reach what it committed), or
         warning-grade ``optimize_benchmark_regressed`` / ``optimize_benchmark_failed``
-        (reverted) / ``optimize_benchmark_unverified`` (kept, unmeasured).
+        (reverted) / ``optimize_benchmark_unverified`` (kept, unmeasured or unconfirmed). A
+        re-run adds a ``rerun`` block to that one event, so both measurements are on record.
         """
         worktree = str(task.context.get("worktree") or "").strip()
         anchor = (prior_checkpoint_sha or str(task.context.get("base_sha") or "")).strip()
@@ -5803,94 +5877,72 @@ class Engine:
                 detail="benchmark_cmd is the no-op sentinel",
             )
 
+        # The commit's own files: what decides whether the benchmark can judge it, and what a
+        # revert takes away. Read before anything moves the tree.
+        changed = committed_files(worktree, anchor, head)
+        bench_paths = self._declared_bench_paths()
+        if (unreachable := bench_unreachable(changed, bench_paths)) is not None:
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_skipped", level="info",
+                block={"status": "skipped", "reason": "bench_unreachable",
+                       "detail": unreachable, "reverted": False,
+                       "anchor": anchor, "head": head, "argv": argv,
+                       "bench_paths": list(bench_paths or ()),
+                       **_capped_files(changed or [], "changed_files")},
+                strip_checkpoint=False,
+            )
+
         tolerance, tolerance_notice = self._benchmark_tolerance()
         notices = [tolerance_notice] if tolerance_notice else []
+        measured = {"anchor": anchor, "head": head, "argv": argv, "tolerance": tolerance}
 
-        reset = run_git(worktree, "reset", "--hard", anchor)
-        if reset.returncode != 0:
+        pair = self._measure_optimize_pair(worktree, argv, anchor=anchor, head=head)
+        if pair.reason == "anchor_checkout_failed":
             # Nothing was measured, so the commit is kept unverified — but the gate just
             # tried to move the tree, so it must CONFIRM the commit is still checked out
             # before calling it kept (``restore_head``).
             return self._optimize_gate_unverified(
-                run_id, task, result, reason="anchor_checkout_failed",
-                detail=f"git reset --hard {anchor} failed: "
-                       f"{(reset.stderr or '').strip()[:200]}",
+                run_id, task, result, reason=pair.reason, detail=pair.detail,
                 notices=notices, restore_head=(worktree, head),
             )
-        before_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
-        before_metrics, before_error = parse_benchmark_output(before_leg["stdout"])
-
-        restore = run_git(worktree, "reset", "--hard", head)
-        if restore.returncode != 0:
+        if pair.reason == "head_restore_failed":
             # The tree is stuck at the anchor: the commit is already not kept, and saying so
             # honestly beats reporting a keep that did not happen.
             return self._optimize_gate_result(
                 run_id, task, result, event="optimize_benchmark_failed", level="warning",
-                block={"status": "failed", "reason": "head_restore_failed", "reverted": True,
-                       "anchor": anchor, "head": head, "argv": argv,
-                       "tolerance": tolerance, "notices": notices,
-                       "detail": f"git reset --hard {head} failed: "
-                                 f"{(restore.stderr or '').strip()[:200]}",
-                       "legs": [_benchmark_leg_summary("before", before_leg)]},
-                strip_checkpoint=True, worktree=worktree, anchor=anchor, revert=False,
+                block={"status": "failed", "reason": pair.reason, "reverted": True, **measured,
+                       "notices": notices, "detail": pair.detail, "legs": pair.legs},
+                strip_checkpoint=True, worktree=worktree, anchor=anchor, changed=changed,
             )
-        after_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
-        after_metrics, after_error = parse_benchmark_output(after_leg["stdout"])
-
-        legs = [
-            _benchmark_leg_summary("before", before_leg),
-            _benchmark_leg_summary("after", after_leg),
-        ]
-        red = [leg["phase"] for leg in legs if leg["rc"] != 0]
-        errors = [
-            f"{phase}: {err}"
-            for phase, err in (("before", before_error), ("after", after_error)) if err
-        ]
-        if red or errors or before_metrics is None or after_metrics is None:
-            detail = "; ".join(
-                ([f"benchmark exited non-zero on the {'/'.join(red)} run"] if red else [])
-                + errors
-            ) or "the benchmark produced no readable metrics"
-            base_block = {
-                "reason": "benchmark_red" if red else "unreadable_output",
-                "anchor": anchor, "head": head, "argv": argv, "tolerance": tolerance,
-                "notices": notices, "detail": detail, "legs": legs,
-            }
-            before_ok = before_leg["rc"] == 0 and before_metrics is not None
-            if before_ok:
+        if pair.reason:
+            base_block = {"reason": pair.reason, "reverted": False, **measured,
+                          "notices": notices, "detail": pair.detail, "legs": pair.legs}
+            if pair.before_ok:
                 # Green and readable at the anchor, broken at the stage's commit: the pass
                 # broke the measurement itself (a crash, a hang past the bound, garbled
                 # output). That is a regression the benchmark DID observe — not kept.
                 return self._optimize_gate_result(
                     run_id, task, result,
                     event="optimize_benchmark_failed", level="warning",
-                    block={"status": "failed", "reverted": False, **base_block},
-                    strip_checkpoint=True, worktree=worktree, anchor=anchor, revert=True,
+                    block={"status": "failed", **base_block}, strip_checkpoint=True,
+                    worktree=worktree, anchor=anchor, revert=True, changed=changed,
                 )
             # Already broken at the anchor: the benchmark cannot judge this pass either way,
             # so the reasoned change is kept, marked unverified.
             return self._optimize_gate_result(
                 run_id, task, result,
                 event="optimize_benchmark_unverified", level="warning",
-                block={"status": "unverified", "reverted": False, **base_block},
+                block={"status": "unverified", **base_block},
                 strip_checkpoint=False,
             )
 
-        verdict = compare_benchmarks(before_metrics, after_metrics, tolerance=tolerance)
+        verdict = compare_benchmarks(pair.before, pair.after, tolerance=tolerance)
         block = {
-            "reason": verdict["reason"], "reverted": not verdict["kept"],
-            "anchor": anchor, "head": head, "argv": argv,
-            "tolerance": tolerance, "metrics": verdict["metrics"],
-            "notices": notices + verdict["notices"],
+            "reason": verdict["reason"], "reverted": False, **measured,
+            "metrics": verdict["metrics"], "notices": notices + verdict["notices"],
             "summary": format_metric_rows(verdict["metrics"]),
-            "legs": legs,
+            "legs": pair.legs,
         }
-        if not verdict["kept"]:
-            return self._optimize_gate_result(
-                run_id, task, result, event="optimize_benchmark_regressed", level="warning",
-                block={"status": "regressed", **block}, strip_checkpoint=True,
-                worktree=worktree, anchor=anchor, revert=True,
-            )
         if verdict["reason"] == "no_metrics_compared":
             return self._optimize_gate_result(
                 run_id, task, result, event="optimize_benchmark_unverified", level="warning",
@@ -5899,10 +5951,97 @@ class Engine:
                        **block},
                 strip_checkpoint=False,
             )
-        return self._optimize_gate_result(
-            run_id, task, result, event="optimize_benchmark_verified", level="info",
-            block={"status": "verified", **block}, strip_checkpoint=False,
+        if verdict["kept"]:
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_verified", level="info",
+                block={"status": "verified", **block}, strip_checkpoint=False,
+            )
+
+        # #665: slower once. Measure the whole pair again, back to back, before taking a
+        # commit away for it. Exactly one re-run, and only on this path.
+        again = self._measure_optimize_pair(worktree, argv, anchor=anchor, head=head)
+        second: dict | None = None
+        if again.reason:
+            block["rerun"] = {"reason": again.reason, "detail": again.detail,
+                              "legs": again.legs}
+        else:
+            second = compare_benchmarks(again.before, again.after, tolerance=tolerance)
+            block["rerun"] = {
+                "reason": second["reason"], "metrics": second["metrics"],
+                "summary": format_metric_rows(second["metrics"]),
+                "notices": second["notices"], "legs": again.legs,
+            }
+        if again.reason == "head_restore_failed":
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_failed", level="warning",
+                block={**block, "status": "failed", "reason": again.reason, "reverted": True,
+                       "detail": again.detail},
+                strip_checkpoint=True, worktree=worktree, anchor=anchor, changed=changed,
+            )
+        if second is not None and (confirmed := confirmed_regressions(verdict, second)):
+            return self._optimize_gate_result(
+                run_id, task, result, event="optimize_benchmark_regressed", level="warning",
+                block={"status": "regressed", **block, "regressed_metrics": confirmed},
+                strip_checkpoint=True, worktree=worktree, anchor=anchor, revert=True,
+                changed=changed,
+            )
+        return self._optimize_gate_unverified(
+            run_id, task, result, reason="regression_not_confirmed",
+            detail=unconfirmed_detail(verdict, second, again.detail),
+            restore_head=(worktree, head), measured=block,
         )
+
+    def _declared_bench_paths(self) -> Sequence[str] | None:
+        """The adapter's ``bench_paths``, or None when it has none or reading it raises.
+        ``bench_unreachable`` judges the shape: anything malformed means measure."""
+        try:
+            return getattr(self.project, "bench_paths", None)
+        except Exception:  # noqa: BLE001 - an adapter property cannot break record()
+            return None
+
+    def _measure_optimize_pair(
+        self, worktree: str, argv: list[str], *, anchor: str, head: str
+    ) -> _BenchmarkPair:
+        """Benchmark ``anchor``, then ``head``, leaving the tree at ``head``.
+
+        A reset git refuses ends the pair: ``anchor_checkout_failed`` before anything ran, or
+        ``head_restore_failed`` with the tree still at the anchor. The caller decides what
+        each reason costs."""
+        reset = run_git(worktree, "reset", "--hard", anchor)
+        if reset.returncode != 0:
+            return _BenchmarkPair(
+                legs=[], reason="anchor_checkout_failed",
+                detail=f"git reset --hard {anchor} failed: {(reset.stderr or '').strip()[:200]}",
+            )
+        before_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
+        before, before_error = parse_benchmark_output(before_leg["stdout"])
+        legs = [_benchmark_leg_summary("before", before_leg)]
+
+        restore = run_git(worktree, "reset", "--hard", head)
+        if restore.returncode != 0:
+            return _BenchmarkPair(
+                legs=legs, reason="head_restore_failed",
+                detail=f"git reset --hard {head} failed: {(restore.stderr or '').strip()[:200]}",
+            )
+        after_leg = self._run_benchmark(worktree, argv, timeout_s=_BENCHMARK_TIMEOUT_S)
+        after, after_error = parse_benchmark_output(after_leg["stdout"])
+        legs.append(_benchmark_leg_summary("after", after_leg))
+
+        red = [leg["phase"] for leg in legs if leg["rc"] != 0]
+        if red or before is None or after is None:
+            errors = [
+                f"{phase}: {err}"
+                for phase, err in (("before", before_error), ("after", after_error)) if err
+            ]
+            return _BenchmarkPair(
+                legs=legs, reason="benchmark_red" if red else "unreadable_output",
+                detail="; ".join(
+                    ([f"benchmark exited non-zero on the {'/'.join(red)} run"] if red else [])
+                    + errors
+                ),
+                before_ok=before_leg["rc"] == 0 and before is not None,
+            )
+        return _BenchmarkPair(legs=legs, before=before, after=after, before_ok=True)
 
     def _discard_optimize_leftovers(
         self, run_id: str, task: Task, result: StageResult, worktree: str
@@ -5959,22 +6098,26 @@ class Engine:
     def _optimize_gate_unverified(
         self, run_id: str, task: Task, result: StageResult, *,
         reason: str, detail: str, notices: list[dict[str, str]] | None = None,
-        restore_head: tuple[str, str] | None = None,
+        restore_head: tuple[str, str] | None = None, measured: dict | None = None,
     ) -> StageResult:
-        """The advisory path: nothing could be measured, so the commit is KEPT, unverified.
+        """The advisory path: nothing could be measured, or a slower reading was not confirmed
+        (#665), so the commit is KEPT, unverified.
 
         Keeping no longer needs proof — only a measured regression reverts — so an
         unmeasurable pass keeps its reasoned change and says loudly that nobody checked it
         (warning event, ``unverified`` status, an explicit PR heading). The project's
         review-time policy gates still run over the change.
 
-        ``restore_head=(worktree, head)`` is for the one caller that already TRIED to move the
-        tree (a failed measurement reset): the commit is only "kept" if HEAD is confirmed at
+        ``measured`` is the evidence block of a caller that did measure. ``reason``, ``detail``
+        and the verdict fields here replace its own.
+
+        ``restore_head=(worktree, head)`` is for a caller that already moved, or TRIED to move,
+        the tree (a failed measurement reset, an unconfirmed regression): the commit is only "kept" if HEAD is confirmed at
         ``head``, so the gate re-asserts it and, if it cannot, fails the stage — calling a
         commit kept while the tree sits somewhere else would hand TEST/DELIVER a different
         tree than the verdict describes."""
-        block: dict = {"status": "unverified", "reason": reason, "detail": detail,
-                       "reverted": False, "notices": notices or []}
+        block: dict = {"notices": notices or [], **(measured or {}), "status": "unverified",
+                       "reason": reason, "detail": detail, "reverted": False}
         veto: str | None = None
         if restore_head is not None:
             worktree, head = restore_head
@@ -6036,7 +6179,7 @@ class Engine:
         self, run_id: str, task: Task, result: StageResult, *,
         event: str, level: str, block: dict, strip_checkpoint: bool,
         worktree: str | None = None, anchor: str = "", revert: bool = False,
-        veto: str | None = None,
+        veto: str | None = None, changed: list[str] | None = None,
     ) -> StageResult:
         """Apply one gate outcome: revert if asked, CONFIRM the revert, emit its single event,
         and fold the verdict block into the stage output.
@@ -6057,7 +6200,9 @@ class Engine:
         is the block verbatim rather than a thinned copy of it.
 
         A confirmed revert also puts ``optimize_reverted`` in the stage output (#564), which
-        the fold carries into every later stage's context with its cause."""
+        the fold carries into every later stage's context with its cause. ``changed`` is what
+        the commit changed: a confirmed revert lists it, because a commit that measured slower
+        may also have carried a fix nobody else will see go (#665)."""
         if revert and worktree and anchor:
             reset = run_git(worktree, "reset", "--hard", anchor)
             if reset.returncode != 0:
@@ -6074,6 +6219,10 @@ class Engine:
                 # commit may still be on it — that one must not report SUCCESS.
                 if confirmed is False:
                     veto = f"{_OPTIMIZE_UNREVERTED_VETO} ({why})"
+            elif changed is None:
+                block["reverted_files_error"] = "git could not list the files the commit changed"
+            else:
+                block.update(_capped_files(changed, "reverted_files"))
         self.store.append_event(
             run_id,
             {"ts": _now(), "type": event, "level": level, "run_id": run_id,

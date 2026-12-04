@@ -725,3 +725,22 @@ def test_capacity_policy_band_edge_is_the_one_the_gate_uses(tmp_path, project) -
     w = _drive_to_review(eng, util_pct=75.0)
     assert w.plan is not None
     assert _skip_reasons(eng) == []
+
+
+# --- #665: a reverted OPTIMIZE commit is put in front of every reviewer ------------------
+
+
+def test_every_finder_is_told_about_a_reverted_optimize_commit() -> None:
+    heading = "## The engine reverted an OPTIMIZE commit"
+    plan = _plan(diff_stat=_BIG, context={"optimize_reverted": "reverted abc: metric slower"})
+    assert len(plan.finders) == 3
+    assert all(f.prompt.count(heading) == 1 for f in plan.finders)
+
+
+def test_review_prompts_without_a_revert_are_unchanged() -> None:
+    def prompts(context: dict) -> list[str]:
+        single = render_prompt(Stage.REVIEW, task_id="t1", title="T", body="B", context=context)
+        return [single, *(f.prompt for f in _plan(diff_stat=_BIG, context=context).finders)]
+
+    for prompt in prompts({}) + prompts({"optimize_reverted": "  "}):
+        assert "reverted an OPTIMIZE commit" not in prompt

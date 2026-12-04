@@ -209,6 +209,12 @@ so its cost and failures are visible without restoring the old opaque quality lo
   (tracked files reset to the stage's commit, untracked non-ignored files cleaned, the paths
   named in a warning-grade `optimize_leftovers_discarded`), so TEST and DELIVER never run or
   ship code the commit does not contain, and the measurement then proceeds on the clean tree.
+  One slower reading is not enough to revert (#665): the engine measures the pair once more,
+  and only a metric that regressed both times reverts the commit. Otherwise the commit is kept
+  UNVERIFIED (`regression_not_confirmed`), with both measurements in the one event. When the
+  adapter's `bench_paths` say the benchmark cannot reach any file the OPTIMIZE commit changed
+  (`policy_gate.bench_unreachable`, the rule REVIEW's benchmark leg uses), it is not run at all
+  and the commit is kept as `optimize_benchmark_skipped`.
   When nothing can be measured — no benchmark declared, one already broken at the anchor, no
   shared metric, leftovers git would not discard, unreadable git plumbing — the
   commit is kept but marked UNVERIFIED (warning event, explicit PR heading); keeping needs no
@@ -227,8 +233,9 @@ so its cost and failures are visible without restoring the old opaque quality lo
   real `reverted` flag, so it cannot print "REVERTED" over a commit still on the branch. The
   model's own `measurements` stay in the output as profiling detail and decide nothing.
   A confirmed revert also folds an engine-written `optimize_reverted` line into the context
-  later stages read (the commit, and why: metric slower vs benchmark broken at that commit),
-  and the next pass that reports no revert, or a non-code skip, clears it (#564).
+  later stages read (the commit, the files it changed, and why: each slower metric with both
+  readings and the tolerance, vs a benchmark broken at that commit). REVIEW is told to read the
+  removed diff for anything that was not speed work, so a bundled fix is not lost (#586). The next pass that reports no revert, or a non-code skip, clears the line (#564).
   Because the opt-in inserts OPTIMIZE into EVERY task's pipeline, a task that changed only
   non-code files would still pay a high-effort dispatch to hear `impact: none`. So at
   dispatch time `next_work` reads the task's own change (`base_sha`..worktree — `base_sha`

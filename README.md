@@ -63,7 +63,8 @@ agent-roster entry (it skips work off the hot path, fixes clear local slowness, 
 cross-cutting changes it declines to make as enhancement issues). SCOPE feeds it a short
 `performance` design note. The engine checks `optimize` rather than trusting it: it runs the
 project's own declared benchmark before and after the stage and reverts the commit only on a
-measured regression.
+regression that a second measurement confirms. A commit the benchmark cannot reach is kept
+unmeasured.
 
 ## The load-bearing idea: engine / adapter split
 

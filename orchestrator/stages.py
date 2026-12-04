@@ -266,7 +266,9 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "maintainer would not independently prioritize is a `drop`.\n"
             "The engine CHECKS this stage for regressions: it runs the project's declared "
             "benchmark before and after your commit and reverts the commit only if a metric "
-            "gets slower beyond the project's tolerance (or the change breaks the benchmark). "
+            "gets slower beyond the project's tolerance twice in a row (or the change breaks "
+            "the benchmark). A commit the project says its benchmark cannot reach is kept "
+            "unmeasured. "
             "Commit everything you mean to keep: the engine discards uncommitted leftovers.\n"
             f"Return: impact (none|local|hot_path), files_changed, {_COMMITS_FIELD}, summary, "
             "committed, "
@@ -907,6 +909,26 @@ _STACKED_DIFF_NO_BASE = (
 )
 
 
+# #665: a reverted OPTIMIZE commit may have carried a correctness fix along with its speed work
+# (#586), and nothing after the revert would look for it. Conditional, and it only ADDS something
+# to check, so reading it from the context is the safe direction (see the stacked block above).
+_OPTIMIZE_REVERTED_DIRECTIVE = (
+    "\n\n## The engine reverted an OPTIMIZE commit\n"
+    "`optimize_reverted` in the context above names a commit the engine took off this branch, "
+    "why, and the files it changed. Read its diff with the `git diff` command given there. Look "
+    "for changes that were not about speed: a correctness fix, a guard, a test. If this task "
+    "needs one of them and the branch does not have it, report that as an issue. Do not ask for "
+    "the speed change itself back. If git no longer has the commit, say so in your review "
+    "rather than assuming it held only speed work."
+)
+
+
+def _optimize_reverted_directive(context: dict | None) -> str:
+    """The #665 block for REVIEW, or ``""`` when no OPTIMIZE commit was reverted."""
+    note = (context or {}).get("optimize_reverted")
+    return _OPTIMIZE_REVERTED_DIRECTIVE if isinstance(note, str) and note.strip() else ""
+
+
 def _inherited_changes_present(context: dict | None) -> bool:
     """True when intake reported uncommitted work the worktree inherited (#385).
 
@@ -1088,6 +1110,10 @@ def render_prompt(
       ``base_sha..HEAD`` — this task's own commits — because the PR's trunk-relative diff
       carries the dependencies' commits too.
 
+    - REVIEW + a reverted OPTIMIZE commit (#665, ``optimize_reverted`` in context): tells the
+      reviewer to read that commit's diff for changes that were not about speed, so a fix
+      bundled into it is missed before merge rather than after.
+
     - REVIEW + frontend change (#62): appends the design-review lens when folded context
       signals a frontend file was changed.
 
@@ -1184,6 +1210,8 @@ def render_prompt(
         # carries the dependencies' commits too — as if it were this task's change. Empty
         # for an unstacked task, so its prompt is byte-identical to the pre-#310 one.
         instruction += _stacked_diff_directive(context)
+        # #665: look at what went with a reverted OPTIMIZE commit. Empty when none was.
+        instruction += _optimize_reverted_directive(context)
     # #62: a frontend change (deterministic signal on files_changed folded from IMPLEMENT)
     # gets the design-review criteria block appended to the REVIEW prompt. Project-agnostic
     # wording; a project's own design tokens live in its adapter's design agent.
@@ -1500,7 +1528,8 @@ def render_review_plan(
     finder — the same block the single-reviewer path appends. It reads model-writable
     context for the same reason ``find:design`` may: it tells a finder which commits are the
     task's own, and explicitly does not narrow the criteria applied to them, so it cannot be
-    used to talk the panel into judging less.
+    used to talk the panel into judging less. A task whose OPTIMIZE commit the engine reverted
+    gets the same kind of block on every finder (#665), for the same reason.
 
     ``agent_for`` is the project's roster resolver; a lens whose sub-role the roster does not
     define resolves to None, which the runner reads as "the base reviewer persona".
@@ -1537,6 +1566,7 @@ def render_review_plan(
         # stacked-branch scoping the single reviewer gets — otherwise a panel finder files
         # findings against the dependency's commits.
         instruction += _stacked_diff_directive(context)
+        instruction += _optimize_reverted_directive(context)  # #665
         if learnings:
             instruction += f"\n\n## Prior attempts (learn from these)\n{learnings}"
         finders.append(
