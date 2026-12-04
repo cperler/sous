@@ -69,28 +69,33 @@ def classify_non_code(changed: Sequence[str], globs: Sequence[str]) -> NonCodeVe
     return NonCodeVerdict(all_non_code=not code, non_code=tuple(non_code), code=tuple(code))
 
 
-def resolve_non_code_globs(project: object) -> tuple[tuple[str, ...], str | None]:
-    """The project's non-code globs and a notice when its declaration was unusable.
+def read_globs(
+    project: object, hook: str, default: tuple[str, ...]
+) -> tuple[tuple[str, ...], str | None]:
+    """The globs an optional adapter hook declares, and a notice when they were unusable.
 
-    Reads the optional ``non_code_globs`` hook (a sequence attribute or a zero-arg
-    callable). Absent → the defaults, no notice. A hook that raises or returns something
-    other than a sequence of strings → the defaults plus a notice naming why, which the
-    engine events (a broken declaration is never silently ignored). An explicitly empty
-    list is honoured: the project says nothing is non-code, and the engine then never
-    skips OPTIMIZE (not even over an empty change)."""
-    value = getattr(project, "non_code_globs", None)
-    if value is None:
-        return DEFAULT_NON_CODE_GLOBS, None
+    ``hook`` names a sequence attribute or a zero-arg callable. Absent → ``default``, no
+    notice. A hook that raises or returns something other than a sequence of strings →
+    ``default`` plus a notice naming why, which the caller events (a broken declaration is
+    never silently ignored). An explicitly empty list is honoured."""
     try:
+        value = getattr(project, hook, None)
+        if value is None:
+            return default, None
         if callable(value):
             value = value()
     except Exception as exc:  # noqa: BLE001 - an adapter declaration must never crash dispatch
-        return DEFAULT_NON_CODE_GLOBS, f"non_code_globs raised {type(exc).__name__}: {exc}"
+        return default, f"{hook} raised {type(exc).__name__}: {exc}"
     if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
-        return DEFAULT_NON_CODE_GLOBS, (
-            f"non_code_globs returned {type(value).__name__}, not a list of globs"
-        )
+        return default, f"{hook} returned {type(value).__name__}, not a list of globs"
     items = list(value)
     if not all(isinstance(g, str) for g in items):
-        return DEFAULT_NON_CODE_GLOBS, "non_code_globs contained a non-string entry"
+        return default, f"{hook} contained a non-string entry"
     return tuple(g for g in items if g), None
+
+
+def resolve_non_code_globs(project: object) -> tuple[tuple[str, ...], str | None]:
+    """The project's non-code globs and a notice when its declaration was unusable (see
+    ``read_globs``). An explicitly empty list says nothing is non-code, and the engine then
+    never skips OPTIMIZE (not even over an empty change)."""
+    return read_globs(project, "non_code_globs", DEFAULT_NON_CODE_GLOBS)

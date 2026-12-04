@@ -26,6 +26,13 @@ raising, returning None, a global test input touched, an empty set — runs the 
 (``orchestrator.test_selection``), and the result records ``test_scope`` (impacted|full),
 ``tests_selected`` and ``test_scope_reason`` so a green subset never reads as a full green.
 
+Review fix cycles (#655): when nothing but tests or docs changed since the commit a review
+rejected (``orchestrator.fix_cycle``), the branch's product code already passed TEST as it is.
+A tests-only cycle then selects from its own files instead of the whole task's, with the same
+fallbacks to the full suite. A docs-only or empty one runs no test command. Either way the
+result says so and carries a ``fix_cycle_narrowed`` notice. ``change_class`` still describes the
+whole task, because ``docs-only`` there exempts REVIEW from proving the tests.
+
 Timeout (#642): each command may run ``resolve_test_timeout(project)`` seconds, the
 project's optional ``test_timeout_s`` or 900. A command that exceeds it, or cannot start,
 is reported as ``failure_kinds: ["infra"]``, which the engine re-runs without spending an
@@ -61,11 +68,12 @@ from __future__ import annotations
 
 import subprocess
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from orchestrator.failure_classifier import Failure
+from orchestrator.fix_cycle import FixCycle, read_fix_cycle, resolve_test_file_globs
 from orchestrator.host_slots import EventSink, SlotUser, resolve_suite_limit, suite_slot
 from orchestrator.schemas.enums import ExecutionMode, Provider, ResultStatus
 from orchestrator.schemas.work import StageResult, WorkItem
@@ -278,8 +286,9 @@ class DeterministicTestRunner:
                                     "results", False, notices=origin.notices, refused=True)
             return TestRun(None, "worktree toolchain origin mismatch; refusing to trust test "
                                  "results", False, notices=origin.notices, refused=True)
+        cycle, cycle_notices = self._fix_cycle(work)
         try:
-            out, error, ok = self._run_tests(work, refresh)
+            out, error, ok = self._run_tests(work, refresh, cycle)
         except Exception as exc:  # noqa: BLE001 - every dispatch MUST yield a StageResult,
             # never an escaped exception (which would leave the dispatch lease held with no
             # path to clear it). Mirror deterministic_setup's convert-to-FAILURE contract.
@@ -288,14 +297,43 @@ class DeterministicTestRunner:
         notices += tuple(
             n for n in (self._timeout_notice, self._limit_notice) if n is not None
         )
+        notices += cycle_notices
+        if cycle is not None and out.get("test_scope") == "impacted":
+            notices += ({"notice": "fix_cycle_narrowed", "level": "info",
+                         **cycle.event_fields(), "reason": out["test_scope_reason"],
+                         "tests_selected": out["tests_selected"]},)
         known_flaky = set(_as_ids((work.context or {}).get("baseline_flaky")))
         if refresh is not None:
             known_flaky |= refresh.flaky_at_base
         notices = notices + _flaky_notices(_as_ids(out.get("flaky_failures")), known_flaky)
         return TestRun(out, error, ok, notices=notices)
 
+    def _fix_cycle(
+        self, work: WorkItem
+    ) -> tuple[FixCycle | None, tuple[dict[str, object], ...]]:
+        """The review fix cycle this run may be narrowed to (#655), and what to report about
+        reading it. Read here rather than at dispatch, because a model TEST may have committed
+        product code by the time this runner judges it."""
+        ctx = work.context or {}
+        reviewed = ctx.get("review_fix_base_sha")
+        if not reviewed:
+            return None, ()
+        globs, glob_notice = resolve_test_file_globs(self._project)
+        notices: tuple[dict[str, object], ...] = ()
+        if glob_notice is not None:
+            notices += ({"notice": "test_file_globs_invalid", "detail": glob_notice,
+                         "globs": list(globs)},)
+        cycle, why = read_fix_cycle(work.cwd, str(reviewed), ctx.get("base_sha"), globs)
+        if why is not None:
+            notices += ({"notice": "fix_cycle_check_failed", "level": "info",
+                         "diff_from": str(reviewed), "reason": why,
+                         "detail": "could not tell what the fix cycle changed; "
+                                   "TEST was not narrowed to it"},)
+        return cycle, notices
+
     def _run_tests(
-        self, work: WorkItem, refresh: BaselineRefresher | None = None
+        self, work: WorkItem, refresh: BaselineRefresher | None = None,
+        cycle: FixCycle | None = None,
     ) -> tuple[dict, str | None, bool]:
         baseline = set(_as_ids((work.context or {}).get("baseline_failures")))
         # #607: tests INTAKE saw fail at base and then pass on a re-run. A failure here is
@@ -335,10 +373,31 @@ class DeterministicTestRunner:
         # log; "code" is the normal path — it changes no downstream behavior).
         extra = {"change_class": change_class} if change_class else {}
 
+        # #655: the product code and its tests are what the rejecting review saw, and TEST
+        # passed on them before that review. There is nothing new to run.
+        if cycle is not None and cycle.kind != "tests-only":
+            reason = f"{cycle.reason}; the suite passed before that review"
+            out = {
+                "passed": True,
+                "failures": [],
+                "skipped": f"{cycle.kind} review fix cycle",
+                "validation_notes": f"no test was run in this pass ({reason}).",
+                "test_scope": "impacted",
+                "tests_selected": 0,
+                "test_scope_reason": reason,
+                **extra,
+            }
+            return out, None, True
+
         # #558: narrow the UNIT command to the tests the adapter maps from this diff, or run
         # the full suite on every fallback. Resolved after the docs-only skip, so an empty
         # impacted set here always means "no mapping" (→ full), never "nothing to test".
-        commands, selection = self._commands(select_tests(self._project, changed, cwd=work.cwd))
+        # #655: a tests-only fix cycle maps only the files it touched.
+        commands, selection = self._commands(select_tests(
+            self._project, changed if cycle is None else list(cycle.changed_files), cwd=work.cwd
+        ))
+        if cycle is not None:
+            selection = replace(selection, reason=f"{cycle.reason}; {selection.reason}")
 
         if refresh is not None and not any(label == "unit" for label, _ in commands):
             refresh.tests_green()  # INTAKE's baseline covers the unit command only

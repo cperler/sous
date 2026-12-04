@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fix_cycle import FixCycle
 from .model_table import Role
 from .mutation_check import DEFAULT_BASELINE_LIMIT_S
 from .pr_notes import render_notes_section
@@ -906,6 +907,16 @@ def _inherited_changes_present(context: dict | None) -> bool:
     return any(str(entry).strip() for entry in raw)
 
 
+def _composed_deps(context: dict | None) -> list[str]:
+    """The unmerged dependency branches this task was composed on, from the folded context."""
+    raw = (context or {}).get("composed_deps") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(d).strip() for d in raw if str(d).strip()]
+
+
 def _stacked_diff_directive(context: dict | None) -> str:
     """The #310 stacked-branch scoping block, or ``""`` for an unstacked task.
 
@@ -914,12 +925,7 @@ def _stacked_diff_directive(context: dict | None) -> str:
     shapes the context plane can actually hold — a bare string dep, a non-sequence, blank
     entries — because ``composed_deps`` is folded from a stage output rather than typed.
     """
-    raw = (context or {}).get("composed_deps") or []
-    if isinstance(raw, str):
-        raw = [raw]
-    if not isinstance(raw, (list, tuple)):
-        return ""
-    deps = [str(d).strip() for d in raw if str(d).strip()]
+    deps = _composed_deps(context)
     if not deps:
         return ""
     base_sha = str((context or {}).get("base_sha") or "").strip()
@@ -930,6 +936,60 @@ def _stacked_diff_directive(context: dict | None) -> str:
         deps=", ".join(f"`{d}`" for d in deps),
         scope=scope,
     )
+
+
+# #655: a re-review whose fix changed only tests, only docs or nothing reads that fix, not the
+# whole branch again. ENGINE-trusted: the range and the files come from the engine's own git
+# read. It takes the place of the stacked-branch block (#310), whose wider range contradicts it.
+_FIX_CYCLE_HEADING = "## Re-review: read the fix, not the whole PR"
+_FIX_CYCLE_FILES_SHOWN = 20
+_FIX_CYCLE_CHANGED = {
+    "tests-only": "only test files (and possibly docs)",
+    "docs-only": "only documentation",
+    "empty": "no file at all",
+}
+
+
+def _fix_cycle_review_directive(
+    cycle: FixCycle | None, context: dict | None, *, proof: bool
+) -> str:
+    """The #655 range block, or ``""`` for a review that reads the whole change. ``proof`` adds
+    the mutation-proof paragraph, for a prompt that asks for one."""
+    if cycle is None:
+        return ""
+    files = cycle.changed_files
+    listed = ", ".join(f"`{f}`" for f in files[:_FIX_CYCLE_FILES_SHOWN])
+    if len(files) > _FIX_CYCLE_FILES_SHOWN:
+        listed += f" and {len(files) - _FIX_CYCLE_FILES_SHOWN} more"
+    text = (
+        f"\n\n{_FIX_CYCLE_HEADING}\n"
+        f"This task was already reviewed up to `{cycle.diff_from}`, and that review asked for "
+        f"fixes. The engine checked what changed since: {_FIX_CYCLE_CHANGED[cycle.kind]}"
+        f"{f' ({listed})' if listed else ''}.\n"
+        f"Review that range: `git diff {cycle.diff_from}..{cycle.diff_to}` in the task's "
+        "worktree, plus the product code the changed files exercise or describe. Do not "
+        "re-read the rest of the PR. The findings this fix answers are `issues` in the context "
+        "above and the review entries under Prior attempts below. Check each one. A finding "
+        "that needed a product-code change cannot have been fixed by this range, so it is "
+        "still open unless the code shows otherwise. Still report a real problem you notice "
+        "outside the range.\n"
+    )
+    if proof:
+        text += (
+            "The proof requirement above is unchanged: an approval needs a mutation that "
+            "failed a test, or a stated `tests_not_checked_reason`. The line to mutate is "
+            "normally PRODUCT code outside this range, covered by "
+            + ("the changed tests. " if cycle.kind == "tests-only"
+               else "the tests this task already has. ")
+            + "If survivors are named above, re-apply those first.\n"
+        )
+    if deps := _composed_deps(context):
+        text += (
+            "Commits from this task's dependency branches ("
+            + ", ".join(f"`{d}`" for d in deps)
+            + ") are not this task's change: do not reject it for them.\n"
+        )
+    return text.rstrip("\n")
 
 
 def _render_value(v: object) -> str:
@@ -1029,6 +1089,7 @@ def render_prompt(
     review_progress: str | None = None,
     pr_notes: str | None = None,
     project_ref: str | None = None,
+    fix_cycle: FixCycle | None = None,
 ) -> str:
     """Assemble a stage prompt as ordered sections, stable parts FIRST for prompt-cache
     reuse (2026-07-01 context-plane design note §4):
@@ -1073,6 +1134,11 @@ def render_prompt(
       dependencies (``composed_deps`` non-empty), names them and scopes the review to
       ``base_sha..HEAD`` — this task's own commits — because the PR's trunk-relative diff
       carries the dependencies' commits too.
+
+    - REVIEW + ``fix_cycle`` (#655): the fix since the last review changed no product code, so
+      the reviewer is given that range and told to check the findings it answers. Takes the
+      place of the stacked-branch block. The proof requirement stays. Default None, so every
+      other review's prompt is byte-identical.
 
     - REVIEW + frontend change (#62): appends the design-review lens when folded context
       signals a frontend file was changed.
@@ -1169,7 +1235,10 @@ def render_prompt(
         # are its own, so the reviewer doesn't judge the PR's trunk-relative diff — which
         # carries the dependencies' commits too — as if it were this task's change. Empty
         # for an unstacked task, so its prompt is byte-identical to the pre-#310 one.
-        instruction += _stacked_diff_directive(context)
+        # #655: a fix cycle with no product code in it names its own, smaller range instead.
+        instruction += _fix_cycle_review_directive(
+            fix_cycle, context, proof=(context or {}).get("change_class") != "docs-only"
+        ) or _stacked_diff_directive(context)
     # #62: a frontend change (deterministic signal on files_changed folded from IMPLEMENT)
     # gets the design-review criteria block appended to the REVIEW prompt. Project-agnostic
     # wording; a project's own design tokens live in its adapter's design agent.
@@ -1448,6 +1517,7 @@ def render_review_plan(
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
     project_ref: str | None = None,
+    fix_cycle: FixCycle | None = None,
 ) -> ReviewPlan:
     """Resolve the multi-agent REVIEW plan deterministically at ``next_work`` (design §1).
 
@@ -1489,6 +1559,9 @@ def render_review_plan(
     task's own, and explicitly does not narrow the criteria applied to them, so it cannot be
     used to talk the panel into judging less.
 
+    ``fix_cycle`` (#655) puts the fix-range block on every finder in place of that one, with the
+    proof paragraph only on ``find:tests``. It does not change which finders run.
+
     ``agent_for`` is the project's roster resolver; a lens whose sub-role the roster does not
     define resolves to None, which the runner reads as "the base reviewer persona".
     """
@@ -1524,8 +1597,10 @@ def render_review_plan(
             instruction += _DOCS_ONLY_DIRECTIVE
         # #310: every finder reads the same working tree, so every finder needs the same
         # stacked-branch scoping the single reviewer gets — otherwise a panel finder files
-        # findings against the dependency's commits.
-        instruction += _stacked_diff_directive(context)
+        # findings against the dependency's commits. #655: or the fix cycle's smaller range.
+        instruction += _fix_cycle_review_directive(
+            fix_cycle, context, proof=lens is _LENS_TESTS
+        ) or _stacked_diff_directive(context)
         if learnings:
             instruction += f"\n\n## Prior attempts (learn from these)\n{learnings}"
         finders.append(

@@ -29,12 +29,12 @@
     },
     "skipped": {
       "type": "string",
-      "description": "#41: reason this stage was short-circuited without running the suite (e.g. 'docs-only'). Present only on a skip; never a faked green run — 'passed' means 'nothing to fail'."
+      "description": "#41: reason this stage was short-circuited without running the suite (e.g. 'docs-only', or 'docs-only review fix cycle' / 'empty review fix cycle' when nothing testable changed since the reviewed commit, #655). Present only on a skip; never a faked green run — 'passed' means 'nothing to fail'."
     },
     "test_scope": {
       "type": "string",
       "enum": ["impacted", "full"],
-      "description": "#558: whether the unit suite ran only the tests the project adapter mapped from the diff ('impacted') or the whole suite ('full'). Set ONLY by the ENGINE-lane runner — a model claim here is ignored at the context fold. An 'impacted' green is a green on a SUBSET, not a full green."
+      "description": "#558: whether the unit suite ran only the tests the project adapter mapped from the diff ('impacted') or the whole suite ('full'). Set ONLY by the ENGINE-lane runner — a model claim here is ignored at the context fold. An 'impacted' green is a green on a SUBSET, not a full green. A review fix cycle that changed only tests maps just those files, and one that changed only docs or nothing is 'impacted' with 0 tests (#655)."
     },
     "tests_selected": {
       "type": "integer",

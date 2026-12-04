@@ -490,6 +490,21 @@ so its cost and failures are visible without restoring the old opaque quality lo
   the reason; `status` and the dashboard show it, and the model TEST prompt gets the same
   list. Known gap: a regression the mapping misses passes TEST and is caught only by the
   batch-integration gate's full run, which reports and files but does not block the PR.
+- **A fix with no product code in it gets a smaller re-run (#655).** On a review fix cycle,
+  `orchestrator/fix_cycle.py` reads what changed since the commit the review rejected
+  (`Task.review_fix_base_sha`). When that is only tests, only docs or nothing: SIMPLIFY is
+  skipped; TEST selects from the touched test files (docs-only or empty runs no test), and any
+  #558 fallback still means the full suite; REVIEW is given the fix's commit range and the
+  findings to check, and must still prove the tests (`review_proof_gate`) and re-apply
+  `Task.open_mutants`. Everything else keeps the full path: a product file in the diff, an
+  unreadable range, rewritten history, or a merge or new base since the review. The range is read
+  again at each stage, so a DELIVER that edits source brings the full REVIEW back. Test files are
+  those in `tests/`, `test/` and `__tests__/` directories, or the adapter's `test_file_globs`.
+  The project's `non_code_globs` is not used, because it may list scripts that still need tests.
+  Each narrowing is recorded as `fix_cycle_narrowed` with its kind, range and reason (an event
+  for SIMPLIFY and REVIEW, an info-grade `execution_notice` for TEST), and a range that could not
+  be trusted as `fix_cycle_check_failed`. Lint and types still run before REVIEW (#688), and the
+  integration and post-merge gates still run the full suite.
 - **Dispatch/record contract.** `Engine.next_work()` emits an immutable `WorkItem` whose
   `content_hash` (over stage+prompt+schema+model+lane+attempt) is its idempotency key; the
   task holds a **dispatch lease** (`pending_work_item_id`) so an in-flight or crashed-mid-stage

@@ -963,7 +963,10 @@ class {cls}:
     # changed source file to the test files that exercise it (``cwd`` is the task worktree,
     # so you can check which exist) and return None for any file you can't map. Touching a
     # ``test_global_paths`` glob (conftest, dependency/config files) always runs the full
-    # suite. The TEST result records ``test_scope`` (impacted|full) either way.
+    # suite. The TEST result records ``test_scope`` (impacted|full) either way. Mapping a test
+    # file to itself also lets a review fix cycle that changed only tests run just those.
+    # Both need ``test_unit_cmd`` to put ``files`` in its command. Test files are the ones in
+    # ``tests/``, ``test/`` and ``__tests__/`` directories unless you declare ``test_file_globs``.
     def impacted_tests(self, changed: list[str], *, cwd: str | None = None) -> list[str] | None:
         return None
 
