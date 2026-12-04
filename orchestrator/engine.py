@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -52,6 +52,7 @@ from .capacity import DEFAULT_CAPACITY, CapacityPolicy, DispatchBand
 from .commit_attribution import scan_commits
 from .cost_ledger import CostLedger, cost_mismatch, estimated_share
 from .cost_policy import BUDGET_SOFT_FRACTION, DEFAULT_COST_ROUTER, CostRouter
+from .cut_work import filing_order, issue_body
 from .dag import Dag, DagError
 from .decomposition import (
     ChildTaskPlan,
@@ -149,6 +150,7 @@ from .ports.project import ProjectConfig, TaskSource
 from .pr_notes import find_pr_ask, resolve_ask_pattern
 from .project_loader import normalize_project_ref
 from .render import (
+    filed_cut_work,
     format_review_issue,
     no_change_summary,
     render_completion_note,
@@ -161,6 +163,7 @@ from .render import (
     render_stage,
     render_task_index,
     suggestion_title,
+    unfiled_cut_work,
     unfiled_findings,
 )
 from .retrospective import build_retrospective
@@ -2523,6 +2526,7 @@ class Engine:
             # #624: a REVIEW after a timed-out one continues from what that attempt ran.
             review_progress=task.review_progress if stage is Stage.REVIEW else None,
             pr_notes=task.pr_notes,  # #661: rendered for IMPLEMENT and DELIVER only
+            cut_work=task.cut_work,  # #604: rendered for IMPLEMENT and REVIEW only
         )
         role = task.agent_role if stage is Stage.IMPLEMENT and task.agent_role else spec.agent_role
         agent = self.project.agent_for(stage, role)
@@ -3427,6 +3431,7 @@ class Engine:
             no_disposable_workspace=not self._lane_enforces_tool_policy(lane),
             open_mutants=task.open_mutants,
             review_progress=task.review_progress,
+            cut_work=task.cut_work,
         )
 
     @staticmethod
@@ -4128,6 +4133,12 @@ class Engine:
                     {"ts": _now(), "run_id": run_id, "task_id": effective.task_id,
                      "stage": effective.stage.value, **notice}
                     for notice in fold_notices.baseline_refreshes
+                )
+                # #604: what the stage reported leaving undone, which finalize files.
+                events.extend(
+                    {"ts": _now(), "run_id": run_id, "task_id": effective.task_id,
+                     "stage": effective.stage.value, **notice}
+                    for notice in fold_notices.cut_work
                 )
                 events.extend(_parallel_safe_rejected_events(
                     run_id, effective.task_id, parallel_safe.rejected,
@@ -9598,10 +9609,14 @@ class Engine:
         note_md: str | None = None
         ts = self.project.task_source
         pr_info = self._record_completion_pr_evidence(run_id, task, ts)
+        # #604: before REVIEW's filings, which are deduped against it, and guarded on its own,
+        # so a raising mark_complete cannot lose the work the task reported leaving undone.
+        cut_filings = self._file_cut_work(run_id, task, ts)
+        cut_fps = {fp for fp, filing in cut_filings.items() if filing["ref"]}
         try:
             if task.pr_url or task.decomposition_children:
                 ts.mark_complete(task.task_id, task.pr_url)
-            followups = self._file_review_followups(run_id, task, ts)
+            followups = self._file_review_followups(run_id, task, ts, skip_fingerprints=cut_fps)
             # #188 dedup: don't file the improvement as a separate enhancement when it is
             # the same observation the reviewer also emitted as a (now-filed) non-blocking
             # finding (the #186/#187 class — one idea, filed twice). Fingerprint the filed
@@ -9610,7 +9625,7 @@ class Engine:
             # whose file_followup raised is appended with ref=None, and must NOT suppress an
             # identically-titled improvement — otherwise a filing failure leaves neither in
             # the tracker (the note records it, but the backlog entry is silently lost).
-            filed_fps = {
+            filed_fps = cut_fps | {
                 self._issue_fingerprint(f["title"]) for f in followups if f.get("ref") is not None
             }
             improvement_ref = self._file_review_improvement(run_id, task, ts, skip_fingerprints=filed_fps)
@@ -9618,10 +9633,7 @@ class Engine:
             # everything this same finalize actually filed — the improvement included, since
             # the reviewer and the optimizer read the same diff and can land on the same idea.
             if improvement_ref is not None:
-                review = task.stages.get(Stage.REVIEW)
-                improvement = (review.output or {}).get("improvement") if review else None
-                if isinstance(improvement, dict):
-                    filed_fps.add(self._issue_fingerprint(str(improvement.get("title") or "")))
+                filed_fps.add(self._issue_fingerprint(self._review_improvement_title(task)))
             # #546: ideas an earlier review pass filed-marked before a fix cycle replaced it.
             carried_improvements = self._file_carried_improvements(
                 run_id, task, ts, skip_fingerprints=filed_fps
@@ -9635,6 +9647,15 @@ class Engine:
                 {"ts": _now(), "type": "evidence_out_failed", "run_id": run_id,
                  "task_id": task.task_id, "error": str(exc)},
             )
+        # A cut item with no issue of its own may still have one that REVIEW or OPTIMIZE filed.
+        filed_elsewhere = [*followups, *carried_improvements, *optimize_refs]
+        if improvement_ref is not None:
+            filed_elsewhere.append({"title": self._review_improvement_title(task),
+                                    "ref": improvement_ref})
+        for other in filed_elsewhere:
+            filing = cut_filings.get(self._issue_fingerprint(str(other.get("title") or "")))
+            if filing is not None and not filing["ref"] and other.get("ref"):
+                filing["ref"] = other["ref"]
         try:
             # Rendered ONCE here and handed to both consumers (#359): the task source's
             # completion note and the alerting payload's "what was done" prose. The engine
@@ -9655,8 +9676,9 @@ class Engine:
                 task, followups, improvement_ref, optimize_refs, cost_total,
                 carried_improvements=carried_improvements,
                 unmet_pr_ask=self._unmet_pr_ask(task)[0] if task.pr_url else None,
+                cut_filings=cut_filings,
             )
-            self._publish_completion_note(run_id, task, ts, note_md, followups)
+            self._publish_completion_note(run_id, task, ts, note_md, followups, cut_filings)
         except Exception as exc:  # noqa: BLE001 - evidence-out must never crash finalize
             self.store.append_event(
                 run_id,
@@ -9672,7 +9694,8 @@ class Engine:
              "optimize_suggestions_filed": sum(
                  1 for r in optimize_refs if not r.get("deduped")
              ),
-             "review_fixups_applied": sum(fixup.applied for fixup in task.review_fixups)},
+             "review_fixups_applied": sum(fixup.applied for fixup in task.review_fixups),
+             "cut_work_filed": len(cut_fps)},
         )
         # Alerting (#359): the success half of the per-task pair, symmetric with the
         # ``task_failed`` that ``_terminal_effects`` fires. Emitted from THIS choke point
@@ -9719,10 +9742,13 @@ class Engine:
         ``_on_task_completed``: the task is already terminal and cannot be replayed."""
         note_md: str | None = None
         summary: str | None = None
+        ts = self.project.task_source
+        # #604: code that is already on the base can still leave a step for a person.
+        cut_filings = self._file_cut_work(run_id, task, ts)
         try:
             summary = no_change_summary(task)
-            note_md = render_no_change_note(task)
-            self._publish_completion_note(run_id, task, self.project.task_source, note_md, [])
+            note_md = render_no_change_note(task, cut_filings)
+            self._publish_completion_note(run_id, task, ts, note_md, [], cut_filings)
         except Exception as exc:  # noqa: BLE001 - evidence-out must never crash finalize
             self.store.append_event(
                 run_id,
@@ -9732,7 +9758,8 @@ class Engine:
         self.store.append_event(
             run_id,
             {"ts": _now(), "type": "task_no_change_needed", "run_id": run_id,
-             "task_id": task.task_id, "summary": summary},
+             "task_id": task.task_id, "summary": summary,
+             "cut_work_filed": sum(1 for filing in cut_filings.values() if filing["ref"])},
         )
         # The task_completed kind, not a new one: a sink filtered to the existing kinds must
         # still deliver it. ``task_state`` tells the two endings apart.
@@ -9860,8 +9887,8 @@ class Engine:
         route_by_capacity pattern) so a run-wide baseline survives the per-command CLI
         process boundary that rebuilds the engine.
 
-        Shared by the review follow-ups and the OPTIMIZE suggestions (#519) so the two filing
-        paths cannot drift onto different caps. Each path counts its OWN filings against it:
+        Shared by the review follow-ups, the OPTIMIZE suggestions (#519) and the cut work (#604)
+        so the filing paths cannot drift onto different caps. Each path counts its OWN filings against it:
         the cap bounds one kind of evidence turning into a hydra, and a task that both
         reviewed and optimized has genuinely two kinds to report.
         """
@@ -9874,7 +9901,75 @@ class Engine:
             else self.max_filed_followups
         )
 
-    def _file_review_followups(self, run_id: str, task: Task, task_source: object) -> list[dict]:
+    def _file_cut_work(
+        self, run_id: str, task: Task, task_source: object
+    ) -> dict[str, dict[str, str | None]]:
+        """File the work this task reported leaving undone, one issue per item (#604).
+
+        Human steps go first, so the cap (``_followup_cap``, counted for this path alone) cannot
+        leave out a step only a person can do in favor of code work. Issues are unlabeled: the
+        engine cannot tell a bug from a docs gap, and triage finds them by their ``Source:`` line.
+
+        Returns ``{fingerprint: {"ref", "reason"}}``, where ``reason`` says why an item has no
+        issue. Never raises. An item missing from the result was not reached, and the completion
+        note lists it as unfiled."""
+        filings: dict[str, dict[str, str | None]] = {}
+        if not task.cut_work:
+            return filings
+        try:
+            keyed = getattr(task_source, "file_followup_keyed", None)
+            plain = getattr(task_source, "file_followup", None)
+            can_file = callable(keyed) or callable(plain)
+            cap = self._followup_cap(run_id, task)
+            for index, item in enumerate(filing_order(task.cut_work)):
+                event = {"ts": _now(), "run_id": run_id, "task_id": task.task_id,
+                         "title": item.title, "kind": item.kind}
+                if not can_file or index >= cap:
+                    reason = "over per-task cap" if can_file else "the task source cannot file issues"
+                    filings[item.fingerprint] = {"ref": None, "reason": reason}
+                    self.store.append_event(
+                        run_id, {**event, "type": "cut_work_not_filed", "level": "warning",
+                                 "reason": reason})
+                    continue
+                body = issue_body(
+                    item, run_id=run_id, task_id=task.task_id, pr_url=task.pr_url)
+                try:
+                    if callable(keyed):
+                        ref = keyed(
+                            title=item.title, body=body,
+                            idempotency_key=f"cut-work:{run_id}:{task.task_id}:{item.fingerprint}",
+                        )
+                    else:
+                        assert callable(plain)
+                        ref = plain(title=item.title, body=body)
+                    if not ref:
+                        raise RuntimeError("the task source returned no reference")
+                except Exception as exc:  # noqa: BLE001 - finalize must survive a flaky task source
+                    filings[item.fingerprint] = {"ref": None, "reason": "filing failed"}
+                    self.store.append_event(
+                        run_id, {**event, "type": "cut_work_failed", "level": "warning",
+                                 "error": str(exc)})
+                    continue
+                filings[item.fingerprint] = {"ref": str(ref), "reason": None}
+                self.store.append_event(run_id, {**event, "type": "cut_work_filed", "ref": ref})
+        except Exception as exc:  # noqa: BLE001 - evidence-out must never crash finalize
+            self.store.append_event(
+                run_id,
+                {"ts": _now(), "type": "evidence_out_failed", "run_id": run_id,
+                 "task_id": task.task_id, "error": str(exc)},
+            )
+        return filings
+
+    @staticmethod
+    def _review_improvement_title(task: Task) -> str:
+        review = task.stages.get(Stage.REVIEW)
+        improvement = (review.output or {}).get("improvement") if review else None
+        return str(improvement.get("title") or "").strip() if isinstance(improvement, dict) else ""
+
+    def _file_review_followups(
+        self, run_id: str, task: Task, task_source: object,
+        skip_fingerprints: Collection[str] = (),
+    ) -> list[dict]:
         """File non-blocking review findings as UNLABELED follow-up issues — but only
         the ones that clear the #188 filing threshold, so task completion doesn't become a
         hydra. A finding is filed only when its ``disposition`` is explicitly ``file`` AND
@@ -9892,7 +9987,10 @@ class Engine:
         same cap — unless the final review restated them (any disposition: the last reviewer
         saw the finished change, so its call wins), which is evented as
         ``review_filing_carried_deduped``. One over the cap is listed in the completion note
-        like any other overflow."""
+        like any other overflow.
+
+        ``skip_fingerprints`` are the cut-work issues this finalize already filed (#604). A
+        finding with the same title is evented as ``followup_deduped``, and takes none of the cap."""
         file_followup = getattr(task_source, "file_followup", None)
         if not callable(file_followup):
             return []
@@ -9905,6 +10003,16 @@ class Engine:
             findings = []
         cap = self._followup_cap(run_id, task)
         filed: list[dict] = []
+
+        def _already_filed(title: str) -> bool:
+            if issue_fingerprint(title) not in skip_fingerprints:
+                return False
+            self.store.append_event(
+                run_id,
+                {"ts": _now(), "type": "followup_deduped", "run_id": run_id,
+                 "task_id": task.task_id, "title": title, "reason": "already filed as cut work"},
+            )
+            return True
 
         def _file(title: str, body: str) -> None:
             try:
@@ -9936,7 +10044,7 @@ class Engine:
             # #188/#228 gate: filing is opt-in. Absent, empty, unrecognized, fix-in-place,
             # and drop dispositions are surfaced in the completion note, not filed.
             disposition = str(finding.get("disposition") or "").strip().casefold()
-            if disposition != "file":
+            if disposition != "file" or _already_filed(title):
                 continue
             # #188 cap: past the per-task limit, additional `file` findings are also noted,
             # not filed — the completion note lists them as "over per-task cap".
@@ -9952,6 +10060,8 @@ class Engine:
         for c in carried:
             if c.fingerprint in restated:
                 self._event_carried_deduped(run_id, task, c)
+                continue
+            if _already_filed(c.title):
                 continue
             if len(filed) >= cap:
                 continue  # listed in the completion note's "Noted, not filed" (#188)
@@ -10938,7 +11048,7 @@ class Engine:
 
     def _publish_completion_note(
         self, run_id: str, task: Task, task_source: object, body: str,
-        followups: list[dict],
+        followups: list[dict], cut_filings: Mapping[str, Mapping[str, str | None]],
     ) -> None:
         """Persist the run's completion evidence, then publish it via the adapter's
         ``publish_note`` hook. Failure is logged, never fatal to finalize.
@@ -10957,12 +11067,14 @@ class Engine:
         Takes the ALREADY-RENDERED note (#359) rather than rendering it here: the caller
         also feeds the same markdown to the ``task_completed`` alert, and rendering it twice
         would risk the note published to the PR and the note mailed to the operator drifting
-        apart. ``followups`` is still needed to compute the unfiled set for the events."""
-        unfiled = unfiled_findings(
+        apart. ``followups`` and ``cut_filings`` (what ``_file_cut_work`` returned) are still
+        needed to compute the unfiled set for the events."""
+        unfiled = unfiled_cut_work(task, cut_filings) + unfiled_findings(
             (task.stages[Stage.REVIEW].output or {}) if Stage.REVIEW in task.stages else {},
             followups,
             task.review_fixups,
             task.carried_review_filings,
+            filed_cut_work(cut_filings),
         )
         note_file: str | None = None
         try:

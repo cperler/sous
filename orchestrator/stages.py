@@ -16,6 +16,7 @@ from pathlib import Path
 from .model_table import Role
 from .pr_notes import render_notes_section
 from .schemas.enums import STAGE_ORDER, Effort, Stage
+from .schemas.status import CutWork
 from .schemas.work import FinderSpec, ReviewPlan, ToolPolicy
 
 # DELIVER's default instruction for an issue-sourced task. Named because a task that keeps
@@ -161,9 +162,16 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "If the task is large but should still ship as one change, set "
             "`implementation_budget` to `long` to give IMPLEMENT 60 minutes instead of 30 "
             "(#615); omit it otherwise.\n"
+            "List in `cut_work` what this task will not do, and the engine files each item "
+            "as an issue when the task finishes. A step on live data or systems the harness "
+            "may not touch is a `human_step`, with the steps in `why`: never plan it into "
+            "IMPLEMENT. Anything the task asks for that the plan leaves out, including a "
+            "requirement added in an issue comment, is `deferred`. No stage files issues, so "
+            "the plan must not say that one will.\n"
             "Return: feasible, blocked_reason, plan (list of prose subtasks), files (list "
             "of repo-relative paths, or {path, mode} objects), performance (string), "
-            "optional implementation_budget (standard|long), and optional subtasks (list "
+            "optional implementation_budget (standard|long), optional cut_work (list of "
+            "{title, why, kind: deferred|human_step}), and optional subtasks (list "
             "of {id, description, agent, quality_tier: full|light|none, "
             "implementation_budget: standard|short|long, depends_on: [local ids]})."
         ),
@@ -201,8 +209,14 @@ STAGE_SPECS: dict[Stage, StageSpec] = {
             "If the task spec or a review issue asks the PR to state something, write that text "
             "in `pr_notes`, which DELIVER puts in the PR description. Nothing in `summary` or a "
             "commit message reaches it.\n"
+            "If you leave out something the task asks for, list it in `cut_work`: `deferred` for "
+            "code work, or `human_step`, with the steps in `why`, for an operation on live data "
+            "or systems you may not touch. The engine files each item as an issue; a mention in "
+            "`summary` or a commit message files nothing. Ideas the task did not ask for are not "
+            "cut work: leave those to the reviewer.\n"
             f"Return: files_changed, {_COMMITS_FIELD}, summary, committed, blocked_reason only "
-            "when blocked, and pr_notes only when the PR must state something. "
+            "when blocked, pr_notes only when the PR must state something, and cut_work (list of "
+            "{title, why, kind: deferred|human_step}) only when you left something out. "
             f"{_THIS_PASS_ONLY}"
         ),
     ),
@@ -499,6 +513,47 @@ def _deliver_pr_notes_directive(notes: str) -> str:
         "block between the same markers, or append this one if there is none, and leave the "
         "rest as it is. Change the text only where an instruction above forbids a closing "
         f"keyword.\n\n{render_notes_section(notes)}"
+    )
+
+
+_CUT_WORK_WHY_CHARS = 500  # per item in a prompt; the filed issue carries the whole text
+
+
+def _cut_work_list(items: Sequence[CutWork]) -> str:
+    lines = []
+    for item in items:
+        why = " ".join(item.why.split())
+        if len(why) > _CUT_WORK_WHY_CHARS:
+            why = why[:_CUT_WORK_WHY_CHARS] + " … [truncated]"
+        lines.append(f"- [{item.kind}] {item.title}" + (f" — {why}" if why else ""))
+    return "\n".join(lines)
+
+
+def _recorded_cut_work_directive(items: Sequence[CutWork] | None) -> str:
+    """The IMPLEMENT block showing what is already recorded as cut (#604), or ``""``."""
+    if not items:
+        return ""
+    return (
+        "\n\n## Cut work already recorded\n"
+        "The engine will file an issue for each item below. Do not do them and do not list them "
+        "again. If a review issue makes you do one after all, put its exact title in "
+        f"`cut_work_done`, so that no issue is filed for it.\n\n{_cut_work_list(items)}"
+    )
+
+
+def _review_cut_work_directive(items: Sequence[CutWork] | None) -> str:
+    """The REVIEW block naming the cuts the engine files (#604), or ``""``.
+
+    The list is the implementer's own, so it must not read as permission to leave work out."""
+    if not items:
+        return ""
+    return (
+        "\n\n## Work this task reports leaving out\n"
+        "The engine files an issue for each item below when the task finishes, so do not raise "
+        "the same thing as a non-blocking finding or an `improvement`. If you must, use the "
+        "item's exact title, which is how the engine avoids a second issue. Being listed does "
+        "not make a cut acceptable: if the change does not achieve the task goal without an "
+        f"item, report that as a blocking issue.\n\n{_cut_work_list(items)}"
     )
 
 
@@ -1044,6 +1099,7 @@ def render_prompt(
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
     pr_notes: str | None = None,
+    cut_work: Sequence[CutWork] | None = None,
 ) -> str:
     """Assemble a stage prompt as ordered sections, stable parts FIRST for prompt-cache
     reuse (2026-07-01 context-plane design note §4):
@@ -1128,6 +1184,10 @@ def render_prompt(
       description. DELIVER is told to put it there, also in a PR that is already open. A
       fix-cycle IMPLEMENT is shown it, so it can correct it. Default None adds nothing.
 
+    - IMPLEMENT and REVIEW + ``cut_work`` (#604): the items the engine will file as issues, so
+      IMPLEMENT does not do or repeat them and REVIEW does not raise them a second time.
+      Empty or None adds nothing.
+
     The frontend and inherited-changes blocks read model-influenced context rather than
     ENGINE-lane parameters (unlike ``change_class``) because both ADD scrutiny or attribution — never a relaxation; see
     ``render_review_plan`` for the same boundary stated over the finder set.
@@ -1153,6 +1213,8 @@ def render_prompt(
         instruction += _unit_suite_denied_directive(denied_unit_suite)
     if stage is Stage.IMPLEMENT and pr_notes:
         instruction += _recorded_pr_notes_directive(pr_notes)
+    if stage is Stage.IMPLEMENT:
+        instruction += _recorded_cut_work_directive(cut_work)
     if stage is Stage.DELIVER and pr_notes:
         instruction += _deliver_pr_notes_directive(pr_notes)
     # #41: a deterministically-tagged docs-only change has no behavioral surface. Tell REVIEW
@@ -1179,6 +1241,7 @@ def render_prompt(
         instruction += _named_survivors_directive(open_mutants)
         # #624: a retry after a timeout continues from what the timed-out attempt ran.
         instruction += _review_progress_directive(review_progress)
+        instruction += _review_cut_work_directive(cut_work)
         # #310: a task stacked on unmerged batch dependencies (#216) is told which commits
         # are its own, so the reviewer doesn't judge the PR's trunk-relative diff — which
         # carries the dependencies' commits too — as if it were this task's change. Empty
@@ -1461,6 +1524,7 @@ def render_review_plan(
     no_disposable_workspace: bool = False,
     open_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
+    cut_work: Sequence[CutWork] | None = None,
 ) -> ReviewPlan:
     """Resolve the multi-agent REVIEW plan deterministically at ``next_work`` (design §1).
 
@@ -1529,6 +1593,7 @@ def render_review_plan(
             instruction += _named_survivors_directive(open_mutants)
         # #624: every finder sees what a timed-out attempt had already run.
         instruction += _review_progress_directive(review_progress)
+        instruction += _review_cut_work_directive(cut_work)
         # The docs-only directive is ENGINE-trusted (parameter, not context) and rides every
         # surviving lens so a finder doesn't demand unreachable test coverage.
         if docs_only:

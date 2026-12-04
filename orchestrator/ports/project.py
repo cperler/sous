@@ -105,7 +105,8 @@ class TaskSource(Protocol):
     #   file_followup(title, body, labels=None) -> str | None
     #       open a follow-up (e.g. a review's non-blocking finding); return its ref/URL.
     #   file_followup_keyed(title, body, labels=None, *, idempotency_key) -> str | None
-    #       optional create-or-look-up variant for crash-safe external side effects. Kept
+    #       optional create-or-look-up variant for crash-safe external side effects, used for
+    #       the batch gate's issue and for cut work (#604). Kept
     #       distinct so adding keyed recovery does not break existing duck-typed adapters.
     #   issue_url(task_id) -> str | None
     #       Web address of the task's source issue (#409), for the human-gate alert to link

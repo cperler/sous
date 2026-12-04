@@ -334,6 +334,21 @@ so its cost and failures are visible without restoring the old opaque quality lo
   and there are no notes, DELIVER emits a warning-grade `pr_notes_missing` and the completion note
   says to check the PR before merging. It never fails the stage.
 
+- **Work a task leaves undone (#604).** SCOPE and IMPLEMENT return it as the optional `cut_work`,
+  a list of `{title, why, kind}`. `deferred` is work the task asked for (in its body or an issue
+  comment) and did not do; `human_step` is a step on live data or systems the harness may not
+  touch. The fold (`orchestrator/cut_work.py`) keeps the items on `Task.cut_work`. A later SCOPE
+  replaces SCOPE's items. An IMPLEMENT only adds to or updates the list, so a fix cycle that says
+  nothing keeps it, and `cut_work_done` takes out an item a pass did after all. A blocked IMPLEMENT
+  changes nothing. IMPLEMENT and REVIEW are shown the list. When the task completes, or ends
+  `no_change_needed`, `Engine._file_cut_work` opens one unlabeled issue per item through
+  `file_followup_keyed` (or `file_followup`), human steps first, up to the follow-up cap, each with
+  a `**Source:** <task>` line. A review finding, improvement or OPTIMIZE suggestion with the title
+  of a filed item is not filed again. An item with no issue (over the cap, failed, or no hook) is
+  written out in full on the completion note. A task that fails or is rejected files nothing, since
+  its own issue is still open. Events: `cut_work_recorded`, `cut_work_withdrawn`,
+  `cut_work_dropped`, `cut_work_filed`, `cut_work_not_filed`, `cut_work_failed`.
+
 - **Who writes which docstrings (#382).** IMPLEMENT owns design rationale (why a choice was
   made). DELIVER's `docstring` agent owns API description (contracts, and refreshing docs
   the diff made stale). This needs no prompt text: in 156 post-#381 tasks, IMPLEMENT wrote
