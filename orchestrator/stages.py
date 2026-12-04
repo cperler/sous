@@ -21,6 +21,7 @@ from .pr_notes import render_notes_section
 from .schemas.enums import STAGE_ORDER, Effort, Stage
 from .schemas.status import CutWork
 from .schemas.work import FinderSpec, ReviewPlan, ToolPolicy
+from .state_machine import unclaimed_mutants
 
 # DELIVER's default instruction for an issue-sourced task. Named because a task that keeps
 # its issue open (#613) gets ``_deliver_keep_open_sentence`` in its place.
@@ -606,7 +607,8 @@ _MUTATION_CHECK_HEADING = "## The mutation-check command"
 
 
 def _mutation_check_directive(project_ref: str | None) -> str:
-    """The one place a REVIEW prompt says how to run the command; every other block names it.
+    """The one place a prompt says how to run the command; every other block names it. REVIEW gets
+    it, and an IMPLEMENT that is asked to mutate its own change (#631).
 
     ``project_ref`` is the run's persisted adapter. Without one the flag is omitted and the
     command uses the workspace's own ``.orchestration``."""
@@ -624,6 +626,30 @@ def _mutation_check_directive(project_ref: str | None) -> str:
         "`--origin MODULE`, with or without `--mutate`, reports where the test runner imports "
         "MODULE from and refuses when that is outside the workspace. To run another test "
         "command, put it after `--`."
+    )
+
+
+# #631: IMPLEMENT runs a few mutations on its own new code, so REVIEW does not spend a fix cycle
+# finding them. The directive alone would be prose nobody checks: the engine records what came back
+# and events a pass that added product code and ran none (``implement_self_mutation_skipped``).
+_SELF_MUTATION_HEADING = "## Mutate your own new code before handing off"
+
+
+def _self_mutation_directive(project_ref: str | None) -> str:
+    """The #631 IMPLEMENT block, with the command it uses."""
+    return (
+        f"\n\n{_SELF_MUTATION_HEADING}\n"
+        "Commit your change first. Then use the `mutation-check` command below, with `-C` set to "
+        "this worktree, on at most FIVE of the riskiest guards, branches or connections between "
+        "components that this pass added, not on every line. If a review named surviving "
+        "mutations, include those. One or two calls are enough. When a mutation on required "
+        "behaviour survives, add or sharpen a test and run that mutation again.\n"
+        "The command edits this worktree and restores it. Check that `git status` shows no "
+        "leftover mutation before your last commit. Copy each result's `mutation`, "
+        "`failed_tests` and `tests_run` into `mutation_checks`, so REVIEW aims at other lines. "
+        "Report only mutations you ran. Leave `mutation_checks` out if this pass added no "
+        "product code, or if the command cannot read this project's test runner."
+        + _mutation_check_directive(project_ref)
     )
 
 
@@ -687,6 +713,30 @@ def _named_survivors_directive(open_mutants: Sequence[str] | None) -> str:
         "`tests_meaningful` on these before sampling anything new, and apply the same stopping "
         "rule to any fresh survivor: `blocking: true` with a reason only on spec-required "
         "behaviour or a money-path / safety guard.\n"
+        f"{listed}"
+    )
+
+
+# #631: what the implementer says it already closed, so REVIEW samples other mutations. The failing
+# test ids are left out on purpose: an entry that carried them could be copied as REVIEW's proof.
+_CLOSED_MUTANTS_HEADING = "## Mutations the implementer already closed"
+
+
+def _closed_mutants_directive(
+    closed_mutants: Sequence[str] | None, open_mutants: Sequence[str] | None
+) -> str:
+    """The #631 block, or ``""`` when the implementer closed none besides the named survivors."""
+    closed = unclaimed_mutants(closed_mutants or (), open_mutants or ())
+    if not closed:
+        return ""
+    listed = "\n".join(f"- {m}" for m in closed)
+    return (
+        f"\n\n{_CLOSED_MUTANTS_HEADING}\n"
+        "The implementer reports that the tests fail on each mutation below. Aim yours at OTHER "
+        "behaviour this change adds. The list is the implementer's own claim, not proof: an "
+        "approval still needs a mutation you ran in this review. Re-apply one only if the test "
+        "for it looks vacuous. Any survivors named for re-checking above are not in this list and "
+        "must still be re-applied.\n"
         f"{listed}"
     )
 
@@ -1165,11 +1215,13 @@ def render_prompt(
     pr_base: str | None = None,
     denied_unit_suite: str | None = None,
     open_mutants: Sequence[str] | None = None,
+    closed_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
     pr_notes: str | None = None,
     project_ref: str | None = None,
     cut_work: Sequence[CutWork] | None = None,
     fix_cycle: FixCycle | None = None,
+    self_mutation: bool = False,
 ) -> str:
     """Assemble a stage prompt as ordered sections, stable parts FIRST for prompt-cache
     reuse (2026-07-01 context-plane design note §4):
@@ -1260,6 +1312,13 @@ def render_prompt(
       this dispatch's ``tool_policy`` denies, and says TEST runs it next. Default None, so a
       project with no declared unit command gets a byte-identical prompt.
 
+    - IMPLEMENT + ``self_mutation`` (#631): asks for a few mutations of the pass's own new code,
+      and states the ``mutation-check`` command. Default False adds nothing.
+
+    - REVIEW + ``closed_mutants`` (#631): the mutations IMPLEMENT reports killed, so the reviewer
+      aims at others. Left out where REVIEW must not mutate and on a docs-only change. Empty adds
+      nothing.
+
     - IMPLEMENT and DELIVER + ``pr_notes`` (#661): what IMPLEMENT recorded for the PR
       description. DELIVER is told to put it there, also in a PR that is already open. A
       fix-cycle IMPLEMENT is shown it, so it can correct it. Default None adds nothing.
@@ -1291,6 +1350,8 @@ def render_prompt(
     instruction = f"## {stage.value.upper()}\n{template}"
     if stage is Stage.IMPLEMENT and denied_unit_suite:
         instruction += _unit_suite_denied_directive(denied_unit_suite)
+    if stage is Stage.IMPLEMENT and self_mutation:
+        instruction += _self_mutation_directive(project_ref)
     if stage is Stage.IMPLEMENT and pr_notes:
         instruction += _recorded_pr_notes_directive(pr_notes)
     if stage is Stage.IMPLEMENT:
@@ -1319,6 +1380,9 @@ def render_prompt(
             instruction += _NO_DISPOSABLE_WORKSPACE_DIRECTIVE
         # #614: a re-review after a survivor-driven fix cycle re-checks the named survivors.
         instruction += _named_survivors_directive(open_mutants)
+        # #631: only a reviewer that will mutate is told which mutations to aim past.
+        if not tool_posture_unenforced and (context or {}).get("change_class") != "docs-only":
+            instruction += _closed_mutants_directive(closed_mutants, open_mutants)
         # #624: a retry after a timeout continues from what the timed-out attempt ran.
         instruction += _review_progress_directive(review_progress)
         instruction += _review_cut_work_directive(cut_work)
@@ -1608,6 +1672,7 @@ def render_review_plan(
     diff_stat: DiffStat | None = None,
     no_disposable_workspace: bool = False,
     open_mutants: Sequence[str] | None = None,
+    closed_mutants: Sequence[str] | None = None,
     review_progress: str | None = None,
     project_ref: str | None = None,
     cut_work: Sequence[CutWork] | None = None,
@@ -1684,6 +1749,9 @@ def render_review_plan(
         # #614: only the lens that mutates is told which survivors to re-apply.
         if lens is _LENS_TESTS:
             instruction += _named_survivors_directive(open_mutants)
+        # #631: ``find:tests`` is not on a docs-only panel, so only the lane can rule this out.
+        if lens is _LENS_TESTS and not no_disposable_workspace:
+            instruction += _closed_mutants_directive(closed_mutants, open_mutants)
         # #624: every finder sees what a timed-out attempt had already run.
         instruction += _review_progress_directive(review_progress)
         instruction += _review_cut_work_directive(cut_work)

@@ -269,6 +269,9 @@ _MAX_CONTEXT_BYTES = 16_384  # whole-context ceiling
 # #661: Task.pr_notes. Well under GitHub's 65,536-character PR body, which the issue text shares.
 _MAX_PR_NOTES = 8000
 _MAX_DROPPED_VALUE = 200  # a dropped pr_* value / its reason, in a drop notice (#201)
+# #631: Task.closed_mutants entries kept, newest first to stay. IMPLEMENT is asked for at most five
+# a pass, so this covers several fix cycles and bounds the block REVIEW reads.
+_MAX_CLOSED_MUTANTS = 20
 # #591: Task.baseline_lint entries kept. Generous because a repo can carry hundreds of old lint
 # errors, and bounded because the task doc is rewritten on every update. An entry past the cap
 # is reported, and its finding reads as new at REVIEW, which blocks as it did before #591.
@@ -463,6 +466,7 @@ def _absorb_outputs(
                     })
     if result.stage is Stage.IMPLEMENT:
         _absorb_pr_notes(task, out, dropped, truncations)
+        truncations.extend(_absorb_closed_mutants(task, out))
     cut_work: list[dict[str, object]] = []
     # A blocked IMPLEMENT did nothing, so what it would have cut is not settled yet.
     if result.stage is Stage.SCOPE or (
@@ -554,6 +558,27 @@ def _absorb_pr_notes(
                             "dropped_chars": len(notes) - _MAX_PR_NOTES})
         notes = notes[:_MAX_PR_NOTES] + " … [truncated]"
     task.pr_notes = notes
+
+
+def _absorb_closed_mutants(task: Task, out: dict) -> list[dict[str, object]]:
+    """Fold the mutations IMPLEMENT reports killed onto the task (#631); returns the cap notice.
+
+    A pass replaces only what it reported again, so a fix cycle that mutates nothing keeps the
+    earlier entries, and a mutation now reported as survived or not checked leaves the list. An
+    attempt that reported itself blocked (#707) has no finished change to describe."""
+    blocked = out.get("blocked_reason")
+    if isinstance(blocked, str) and blocked.strip():
+        return []
+    report = self_mutation_report(out)
+    again = {_normalize_mutation(m) for group in report for m in group}
+    merged = [m for m in task.closed_mutants if _normalize_mutation(m) not in again]
+    merged += report.closed
+    task.closed_mutants = merged[-_MAX_CLOSED_MUTANTS:]
+    dropped = len(merged) - len(task.closed_mutants)
+    if not dropped:
+        return []
+    return [{"field": "closed_mutants", "part": "list_head",
+             "kept_items": len(task.closed_mutants), "dropped_items": dropped}]
 
 
 def _tail_notice(field: str, total: int, kept: int) -> list[dict[str, object]]:
@@ -897,6 +922,12 @@ def _ran_no_tests(check: dict) -> bool:
     return isinstance(count, (int, float)) and not isinstance(count, bool) and count == 0
 
 
+def _failed_a_test(check: dict) -> bool:
+    """Whether a ``mutation_checks`` entry names at least one test that failed on it."""
+    failed = check.get("failed_tests")
+    return isinstance(failed, list) and any(str(test).strip() for test in failed)
+
+
 def proving_mutation_count(output: dict) -> int:
     """How many of a REVIEW output's ``mutation_checks`` actually failed a test: a named
     mutation with at least one failing test id, from a run that ran tests. A survived mutation
@@ -910,9 +941,50 @@ def proving_mutation_count(output: dict) -> int:
         if isinstance(check, dict)
         and str(check.get("mutation") or "").strip()
         and not _ran_no_tests(check)
-        and isinstance(check.get("failed_tests"), list)
-        and any(str(test).strip() for test in check["failed_tests"])
+        and _failed_a_test(check)
     )
+
+
+class SelfMutationReport(NamedTuple):
+    """The mutations an IMPLEMENT ran on its own change (#631), each in one group: ``closed``
+    failed a test, ``survived`` failed none, ``not_checked`` ran no tests (#675)."""
+
+    closed: list[str]
+    survived: list[str]
+    not_checked: list[str]
+
+
+def self_mutation_report(output: dict) -> SelfMutationReport:
+    """Sort an IMPLEMENT output's ``mutation_checks`` by result. A mutation listed twice takes its
+    last entry, because the pass re-runs a survivor after adding a test for it. Tolerant of any
+    shape, since a model wrote it; an entry that names no mutation is ignored."""
+    report = SelfMutationReport([], [], [])
+    checks = output.get("mutation_checks")
+    last: dict[str, tuple[str, dict]] = {}
+    for check in checks if isinstance(checks, list) else ():
+        if isinstance(check, dict) and (text := _mutation_text(check)):
+            last[_normalize_mutation(text)] = (text, check)
+    for text, check in last.values():
+        if _ran_no_tests(check):
+            report.not_checked.append(text)
+        else:
+            (report.closed if _failed_a_test(check) else report.survived).append(text)
+    return report
+
+
+def asks_self_mutation(task: Task) -> bool:
+    """Whether this task's IMPLEMENT is asked to mutate its own new code (#631). Only where a
+    REVIEW will judge the tests: without one there is no review cycle to save, and a pipeline with
+    no TEST is exempt from the proof (``no_test_surface``). The dispatch and the report-only check
+    both read this, so a stage is never reported for skipping what it was not asked to do."""
+    return Stage.TEST in task.pipeline and Stage.REVIEW in task.pipeline
+
+
+def unclaimed_mutants(closed: Collection[str], open_mutants: Collection[str]) -> list[str]:
+    """The implementer's closed mutations REVIEW may aim past (#631): all but the named survivors
+    it must re-apply (#614), or a fix cycle would tell it to re-check and to avoid the same one."""
+    named = {_normalize_mutation(m) for m in open_mutants}
+    return [m for m in closed if _normalize_mutation(m) not in named]
 
 
 class SurvivorDisposition(NamedTuple):
@@ -991,8 +1063,7 @@ def surviving_mutant_disposition(output: dict) -> SurvivorDisposition:
                           "survived nothing",
             })
             continue
-        failed = check.get("failed_tests")
-        if isinstance(failed, list) and any(str(t).strip() for t in failed):
+        if _failed_a_test(check):
             continue  # a proving mutation; not this rule's business
         reason = check.get("blocking_reason")
         reason = re.sub(r"\s+", " ", reason).strip()[:300] if isinstance(reason, str) else ""

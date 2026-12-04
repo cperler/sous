@@ -227,6 +227,7 @@ from .schemas.work import (
     ToolPolicy,
     WorkItem,
 )
+from .self_mutation import read_pass_additions
 from .spec_refresh import diff_summary as spec_diff_summary
 from .spec_refresh import fingerprint as spec_fingerprint
 from .stages import STAGE_SPECS, DiffStat, render_prompt, render_review_plan
@@ -234,6 +235,7 @@ from .state_machine import (
     CLAIM_CHECKED_STAGES,
     OPTIMIZE_REVERT_KEY,
     apply_result,
+    asks_self_mutation,
     begin_stage,
     deliver_base_mismatch,
     deliver_push_mismatch,
@@ -254,6 +256,7 @@ from .state_machine import (
     resolve_learnings,
     resume_point,
     review_proof_gate,
+    self_mutation_report,
     stage_claims,
     surviving_mutant_disposition,
     unchecked_named_survivors,
@@ -590,6 +593,9 @@ _ATTRIBUTION_SCAN_COMMIT_CAP = 50
 # How many changed paths an OPTIMIZE non-code skip names on its event and stage record; the
 # full count always travels alongside, so a long docs sweep stays bounded but never lies.
 _NON_CODE_FILES_CAP = 50
+
+# #631: how many mutations ``implement_self_mutation_recorded`` names per result group.
+_SELF_MUTATIONS_SHOWN = 20
 
 
 class _SkipRaced(Exception):  # noqa: N818 - private control-flow signal, not an error
@@ -2652,8 +2658,13 @@ class Engine:
             pr_base=self._expected_pr_base(task) if stage is Stage.DELIVER else None,
             # #614: a re-review after a survivor-driven fix cycle re-applies the named ones.
             open_mutants=task.open_mutants if stage is Stage.REVIEW else None,
-            # #672: which adapter REVIEW's mutation-check command names, off the Run doc (#206).
-            project_ref=run.project_ref if stage is Stage.REVIEW else None,
+            # #631: IMPLEMENT mutates a few of its own new lines, and REVIEW aims past those.
+            self_mutation=stage is Stage.IMPLEMENT and asks_self_mutation(task),
+            closed_mutants=task.closed_mutants if stage is Stage.REVIEW else None,
+            # #672: which adapter the mutation-check command names, off the Run doc (#206).
+            project_ref=(
+                run.project_ref if stage in (Stage.IMPLEMENT, Stage.REVIEW) else None
+            ),
             # #624: a REVIEW after a timed-out one continues from what that attempt ran.
             review_progress=task.review_progress if stage is Stage.REVIEW else None,
             pr_notes=task.pr_notes,  # #661: rendered for IMPLEMENT and DELIVER only
@@ -3647,6 +3658,7 @@ class Engine:
             diff_stat=self._deterministic_diff_stat(task),
             no_disposable_workspace=not self._lane_enforces_tool_policy(lane),
             open_mutants=task.open_mutants,
+            closed_mutants=task.closed_mutants,
             review_progress=task.review_progress,
             project_ref=run.project_ref,
             cut_work=task.cut_work,
@@ -4129,6 +4141,11 @@ class Engine:
             no_change, no_change_event = self._confirm_no_change(run_id, task, effective)
             if no_change_event is not None:
                 events.append(no_change_event)
+            # #631: did it mutate its own new code? Reported, never failed.
+            if not no_change and asks_self_mutation(task):
+                events.extend(self._self_mutation_events(
+                    run_id, task, effective, since=prior_checkpoint_sha
+                ))
         # #688: the same policy gate, run as soon as the code is ready, so a red one is fixed
         # before a model review is paid for. The commands run here, outside the task lock; what
         # they mean is decided inside it, where this result's baseline refresh is folded.
@@ -5530,6 +5547,50 @@ class Engine:
                 "pr_url": (result.structured_output or {}).get("pr_url"),
                 "reason": "the task text asks the PR to state something, but IMPLEMENT returned "
                           "no pr_notes",
+            })
+        return events
+
+    def _self_mutation_events(
+        self, run_id: str, task: Task, result: StageResult, *, since: str | None
+    ) -> list[dict]:
+        """What to record about the mutations an IMPLEMENT ran on its own change (#631).
+
+        ``implement_self_mutation_recorded`` lists the ones it reported. When none of them ran a
+        test, the engine reads the pass's commits: warning-grade
+        ``implement_self_mutation_skipped`` says it added product code all the same, and
+        ``implement_self_mutation_check_failed`` that git could not say."""
+        base = {"ts": _now(), "run_id": run_id, "task_id": task.task_id,
+                "stage": result.stage.value, "attempt": result.attempt}
+        report = self_mutation_report(result.structured_output or {})
+        events: list[dict] = []
+        if any(report):
+            events.append({
+                **base, "type": "implement_self_mutation_recorded", "level": "info",
+                "closed": len(report.closed), "survived": len(report.survived),
+                "not_checked": len(report.not_checked),
+                "mutations": {group: names[:_SELF_MUTATIONS_SHOWN]
+                              for group, names in report._asdict().items()},
+            })
+        if report.closed or report.survived:
+            return events
+        globs, glob_notice = resolve_test_file_globs(self.project)
+        if glob_notice is not None:
+            events.append({**base, "type": "test_file_globs_invalid", "level": "warning",
+                           "detail": glob_notice, "globs": list(globs)})
+        additions, why = read_pass_additions(
+            task.context.get("worktree"), since or task.context.get("base_sha"), globs
+        )
+        if additions is None:
+            events.append({
+                **base, "type": "implement_self_mutation_check_failed", "level": "info",
+                "reason": why, "detail": "could not tell whether the pass added product code",
+            })
+        elif additions.files:
+            events.append({
+                **base, "type": "implement_self_mutation_skipped", "level": "warning",
+                **additions.event_fields(), "not_checked": len(report.not_checked),
+                "reason": "the pass added product code, but IMPLEMENT reported no mutation that "
+                          "ran a test",
             })
         return events
 

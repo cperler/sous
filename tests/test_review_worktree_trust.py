@@ -193,7 +193,8 @@ def test_engine_names_the_runs_persisted_adapter_in_the_review_command(tmp_path,
         eng.create_run("r1", project_ref="some-adapter", review_workflow=workflow)
         eng.add_task("r1", "t1")
         while (w := eng.next_work("r1", "t1")) is not None and w.stage is not Stage.REVIEW:
-            assert "--project some-adapter" not in w.prompt
+            # #631: IMPLEMENT mutates its own new lines with the same command.
+            assert ("--project some-adapter" in w.prompt) is (w.stage is Stage.IMPLEMENT)
             eng.record("r1", make_result(w))
         assert w is not None
         assert "mutation-check -C <workspace> --project some-adapter --test" in w.prompt
