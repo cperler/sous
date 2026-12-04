@@ -34,7 +34,9 @@ tracker or fix-forward.
 - **Nothing is silently dropped** (`gh issue list -R cperler/sous`).
   Anything cut, thinned, or found-missing while building gets an ordinary issue with a
   `**Source:** #N` line naming the task that cut it — that line, not a label, is what
-  `triage-followups` matches on. **The label set is deliberately small and standard** —
+  `triage-followups` matches on. A run does this through `cut_work`, which SCOPE and IMPLEMENT
+  return and the engine files when the task finishes (#604); no stage files issues itself.
+  **The label set is deliberately small and standard** —
   `bug`, `enhancement`, `docs`, `ux`, `chore`, `duplicate` — and every one of them means
   what it means anywhere else on GitHub. Do not invent a label for a workflow state; a
   label nobody can read without a glossary is the failure mode that retired
@@ -42,8 +44,8 @@ tracker or fix-forward.
   **`meta-authoring`** is read by `Engine` (a task sourced from an issue carrying it
   persists `hold_before=deliver`), so it changes behavior rather than describing work.
   The engine itself labels sparingly: an `improvement` files as `enhancement`, a red
-  post-merge trunk gate files as `bug`, and a review's non-blocking findings file
-  **unlabeled** — the engine cannot tell whether a nit is a bug, a docs gap, or an
+  post-merge trunk gate files as `bug`, and a review's non-blocking findings
+  and a task's cut work file **unlabeled** — the engine cannot tell whether one is a bug, a docs gap, or an
   enhancement, so it declines to guess and triage assigns one. Build narrative lives in
   commits, PRs, and issue comments, never in a ledger file. There is no `deferred-scope` and no
   gate-review ritual: both were rebuild-phase machinery for proving nothing was lost against

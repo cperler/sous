@@ -27,6 +27,25 @@
       "type": ["string", "null"],
       "description": "text the task spec, or a review issue, asks the PR to state (#661), in Markdown without a heading. DELIVER puts it in the PR description under `## Notes`. A non-blank value replaces the notes an earlier pass recorded; null or absent keeps them."
     },
+    "cut_work": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["title", "why", "kind"],
+        "properties": {
+          "title": {"type": "string", "description": "issue title, one line"},
+          "why": {"type": "string", "description": "for deferred: what is left out and why. For human_step: the steps, complete enough to follow without this task's history"},
+          "kind": {"type": "string", "enum": ["deferred", "human_step"]}
+        },
+        "additionalProperties": false
+      },
+      "description": "work this task leaves undone on purpose (#604). The engine files one issue per item when the task finishes. 'deferred' is work the task asks for, in its body or an issue comment, that it will not do; 'human_step' is an operational step on live data or systems the harness may not touch. Items add to the ones already recorded; null, absent or [] keeps those."
+    },
+    "cut_work_done": {
+      "type": ["array", "null"],
+      "items": {"type": "string"},
+      "description": "titles of already recorded cut_work items that this pass did after all, so the engine does not file them"
+    },
     "mutation_checks": {
       "type": ["array", "null"],
       "description": "#631: the mutations this pass ran with `mutation-check` on its own new product code. They tell REVIEW which mutations are already closed, so it aims at others. They never count as REVIEW's proof that the tests mean anything. Null or absent when none was run.",

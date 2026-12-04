@@ -105,7 +105,8 @@ class TaskSource(Protocol):
     #   file_followup(title, body, labels=None) -> str | None
     #       open a follow-up (e.g. a review's non-blocking finding); return its ref/URL.
     #   file_followup_keyed(title, body, labels=None, *, idempotency_key) -> str | None
-    #       optional create-or-look-up variant for crash-safe external side effects. Kept
+    #       optional create-or-look-up variant for crash-safe external side effects, used for
+    #       the batch gate's issue and for cut work (#604). Kept
     #       distinct so adding keyed recovery does not break existing duck-typed adapters.
     #   issue_url(task_id) -> str | None
     #       Web address of the task's source issue (#409), for the human-gate alert to link
@@ -358,7 +359,8 @@ class ProjectConfig(Protocol):
     #       The project's own speed benchmark, as argv. The ENGINE runs it (twice: at the
     #       last-good checkpoint and at the OPTIMIZE stage's commit) and keeps that commit
     #       UNLESS a metric regresses beyond the tolerance below (or the change breaks the
-    #       benchmark) — so "the pass did not slow anything down" is checked by the harness
+    #       benchmark). A regressed pair is measured once more, and only a metric that is
+    #       slower both times reverts the commit (#665) — so "the pass did not slow anything down" is checked by the harness
     #       rather than reported by the model. A win is reported but not required. The engine
     #       never picks a profiler: no argv means no check, and the stage's changes are then
     #       kept but marked UNVERIFIED (a warning event, never green). Output contract: the LAST
@@ -368,7 +370,13 @@ class ProjectConfig(Protocol):
     #       ``lower_is_better`` defaults to true (a duration) — a throughput metric must say
     #       false. Same ``['true']``/empty no-op sentinel handling as the other command
     #       getters, and the benchmark should be deterministic enough that noise stays inside
-    #       the tolerance on one run: the gate measures once per side, not N times.
+    #       the tolerance on one run: the gate measures once per side, plus the one re-run.
+    #   bench_paths: Sequence[str]
+    #       The repo paths the benchmark imports (directories, files or globs), as a list or
+    #       tuple ATTRIBUTE. When the OPTIMIZE commit changes none of them the benchmark is not
+    #       run and the commit is kept (``optimize_benchmark_skipped``, #665). A generated
+    #       ``review_findings`` applies the same declaration to the whole task (#634). Absent or
+    #       malformed means always measure.
     #   benchmark_tolerance: float
     #       The noise band: a metric must get worse by MORE than this fraction to revert the
     #       commit (and better by more than it to be reported as improved), (0.05 = 5%), as

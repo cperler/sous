@@ -49,7 +49,7 @@
     },
     "benchmark": {
       "type": "object",
-      "description": "ENGINE-OWNED verdict (#520) — do NOT author this key: whatever a stage returns here is overwritten by the engine's own before/after run of the project adapter's declared benchmark command, taken at the last-good checkpoint and at this stage's commit. The keep rule is NO REGRESSION, not a measured win. `status` is `verified` (measured, no comparable metric regressed past the tolerance — commit kept; `reason` is `improved` or `no_regression`), `regressed` (a metric got slower past the tolerance — reverted), `failed` (the benchmark was green at the anchor but red or unreadable at the stage's commit, i.e. the change broke it, or the tree could not be put back after measuring — reverted), `unverified` (nothing could be measured: no adapter benchmark, a benchmark already broken at the anchor, no shared metric, uncommitted leftovers git would not discard, no anchor — commit KEPT, warning-grade) or `skipped` (the pass committed nothing, e.g. `impact: none`, so the benchmark did not run). `no_win` and `unavailable` are the pre-redesign statuses (a win was required then, and unmeasurable meant reverted); they appear only on runs recorded before the change.",
+      "description": "ENGINE-OWNED verdict (#520) — do NOT author this key: whatever a stage returns here is overwritten by the engine's own before/after run of the project adapter's declared benchmark command, taken at the last-good checkpoint and at this stage's commit. The keep rule is NO REGRESSION, not a measured win. `status` is `verified` (measured, no comparable metric regressed past the tolerance — commit kept; `reason` is `improved` or `no_regression`), `regressed` (the same metric got slower past the tolerance in two measurements in a row — reverted), `failed` (the benchmark was green at the anchor but red or unreadable at the stage's commit, i.e. the change broke it, or the tree could not be put back after measuring — reverted), `unverified` (nothing could be measured: no adapter benchmark, a benchmark already broken at the anchor, no shared metric, uncommitted leftovers git would not discard, no anchor; or a metric measured slower once and the re-run did not confirm it, `reason` `regression_not_confirmed` — commit KEPT, warning-grade) or `skipped` (the benchmark did not run: the pass committed nothing, e.g. `impact: none`, or it committed only files outside the adapter's `bench_paths`, `reason` `bench_unreachable` — that commit is KEPT). `no_win` and `unavailable` are the pre-redesign statuses (a win was required then, and unmeasurable meant reverted); they appear only on runs recorded before the change.",
       "properties": {
         "status": {
           "type": "string",
@@ -67,6 +67,14 @@
           "items": {"type": "object", "additionalProperties": true}
         },
         "summary": {"type": "array", "items": {"type": "string"}},
+        "rerun": {"type": "object", "description": "the second before/after measurement, taken only after the first one regressed: reason, metrics, summary, notices and legs as above, or reason, detail and legs when it gave no numbers to compare", "additionalProperties": true},
+        "regressed_metrics": {
+          "type": "array",
+          "description": "on a `regressed` verdict, the metrics that got slower in BOTH measurements: name/unit/lower_is_better/tolerance, before/after/ratio, and rerun_before/rerun_after/rerun_ratio. A ratio is after/before, null when the baseline is zero or negative",
+          "items": {"type": "object", "additionalProperties": true}
+        },
+        "changed_files": {"type": "array", "items": {"type": "string"}, "description": "on a `bench_unreachable` skip, the files the kept commit changed (capped; `changed_files_count` is exact)"},
+        "reverted_files": {"type": "array", "items": {"type": "string"}, "description": "on a CONFIRMED revert, the files the removed commit changed (capped; `reverted_files_count` is exact). Absent, with `reverted_files_error` saying why, when git could not list them"},
         "notices": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
         "legs": {"type": "array", "items": {"type": "object", "additionalProperties": true}}
       },
@@ -74,7 +82,7 @@
     },
     "optimize_reverted": {
       "type": "string",
-      "description": "ENGINE-OWNED (#564) — do NOT author this key: whatever a stage returns here is discarded. Present only when the engine confirmed it reverted this pass's commit, naming the commit, the commit it went back to, and the cause. It folds into every later stage's context."
+      "description": "ENGINE-OWNED (#564) — do NOT author this key: whatever a stage returns here is discarded. Present only when the engine confirmed it reverted this pass's commit, naming the commit, the commit it went back to, the cause (each slower metric with both readings), and the files it changed. It folds into every later stage's context."
     },
     "suggestions": {
       "type": "array",

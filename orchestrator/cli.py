@@ -249,7 +249,7 @@ def _store_root_for(args: argparse.Namespace, project_name: str) -> Path:
 _ENGINE_COMMANDS = frozenset({
     "init-run", "add-task", "add-dependency", "next", "record", "dispatchable", "run-headless",
     "hold", "approve", "unpause", "park-supervisor", "resume-supervisor", "reject",
-    "abandon", "retire", "resume", "status", "refresh-spec",
+    "abandon", "retry", "retire", "resume", "status", "refresh-spec",
     "watch", "cost-report", "retrospective", "trunk-gate",
 })
 
@@ -660,6 +660,14 @@ def main(argv: list[str] | None = None) -> int:
     ab.add_argument("--force", action="store_true",
                     help="override the liveness guard (the process is known dead, or you "
                          "will stop it yourself)")
+    ry_help = ("re-open a FAILED task at the stage that failed, with a fresh retry budget, and "
+               "unblock the dependents its failure blocked (#698). Keeps the branch and its "
+               "commits. Dispatches nothing: re-run the driver afterwards. Refused while a "
+               "driver is running the run")
+    ry = sub.add_parser("retry", help=ry_help, description=ry_help)
+    ry.add_argument("--task", required=True)
+    ry.add_argument("--reason", required=True, help="why it can succeed now, e.g. what was fixed")
+    ry.add_argument("--by", default=None, help="who is retrying it")
     rt = sub.add_parser("retire", help="retire a run the human superseded (#257): drive every "
                                        "non-terminal task to SUPERSEDED and finalize the run, "
                                        "with NO note published to any issue")
@@ -2019,6 +2027,19 @@ def main(argv: list[str] | None = None) -> int:
                            force=args.force)
         _emit({"abandoned": task.task_id, "state": task.state.value,
                "disposition": disposition})
+    elif args.cmd == "retry":
+        from .errors import OrchestratorError
+
+        try:
+            retried = eng.retry_task(args.run, args.task, reason=args.reason, retried_by=args.by)
+        except OrchestratorError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        release = {"paused": "unpause", "parked": "resume-supervisor"}.get(retried["run_state"])
+        _emit({"ok": True, **retried,
+               "next": (f"the run is {retried['run_state']}: run `orchestrator --run {args.run} "
+                        f"{release}`, then " if release else "")
+                       + "re-run the command that drives this run (e.g. the same run-headless)"})
     elif args.cmd == "retire":
         run = eng.retire(args.run, reason=args.reason, retired_by=args.by,
                          superseded_by=args.superseded_by, force=args.force)

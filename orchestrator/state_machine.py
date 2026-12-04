@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from .cut_work import absorb as absorb_cut_work
 from .file_contention import normalize_claims, relax_claims
 from .policy_gate import union_baselines
 from .schemas.enums import (
@@ -26,6 +27,7 @@ from .schemas.enums import (
     ResultStatus,
     Stage,
     StageStatus,
+    TaskState,
 )
 from .schemas.status import ResumeCursor, StageRecord, Task
 from .schemas.work import Metered, StageResult
@@ -118,6 +120,8 @@ class FoldNotices(NamedTuple):
       #615); ``applied`` is false when a per-task pin, or an unknown value, kept it out
     * ``baseline_refreshes`` → ``baseline_refreshed`` or ``baseline_refresh_failed`` (#671),
       named by each notice's ``type``
+    * ``cut_work`` → ``cut_work_recorded``, ``cut_work_withdrawn`` or ``cut_work_dropped``
+      (#604), also named by ``type``
 
     Kept as separate lists rather than one, so the call site needs no per-notice branching
     and each event's payload stays a flat, self-describing shape."""
@@ -129,13 +133,14 @@ class FoldNotices(NamedTuple):
     relaxed_claims: list[dict[str, object]]
     budgets: list[dict[str, object]]
     baseline_refreshes: list[dict[str, object]]
+    cut_work: list[dict[str, object]]
 
 
 def _no_notices() -> FoldNotices:
     """An empty FoldNotices (fresh lists — never a shared mutable default)."""
     return FoldNotices(
         pr_fields=[], truncations=[], evictions=[], file_claims=[], relaxed_claims=[],
-        budgets=[], baseline_refreshes=[],
+        budgets=[], baseline_refreshes=[], cut_work=[],
     )
 
 
@@ -241,7 +246,8 @@ CONTEXT_KEYS: dict[Stage, tuple[str, ...]] = {
 # Engine-INJECTED context keys (#72): folded into task.context by the engine directly
 # (not from a stage's structured output), so they are EXEMPT from the injective stage-write
 # map above and rendered/framed separately. ``prior_learnings`` is the cross-run KB recall
-# the engine folds at intake. Advisory ("may or may not apply"), so it is shed FIRST when
+# the engine folds at intake, as ``{stage, text}`` hits that ``prompt_context`` filters per
+# stage (#676). Advisory ("may or may not apply"), so it is shed FIRST when
 # the context ceiling is exceeded — durable stage-derived context always outranks it.
 ENGINE_INJECTED_KEYS: tuple[str, ...] = ("prior_learnings",)
 
@@ -461,6 +467,12 @@ def _absorb_outputs(
     if result.stage is Stage.IMPLEMENT:
         _absorb_pr_notes(task, out, dropped, truncations)
         truncations.extend(_absorb_closed_mutants(task, out))
+    cut_work: list[dict[str, object]] = []
+    # A blocked IMPLEMENT did nothing, so what it would have cut is not settled yet.
+    if result.stage is Stage.SCOPE or (
+        result.stage is Stage.IMPLEMENT and not _reported_blocked(out)
+    ):
+        cut_work = absorb_cut_work(task, result.stage, out, truncations)
     # Generalized fold: every whitelisted key present in the result, bounded.
     engine_lane = result.lane_used.execution_mode is ExecutionMode.ENGINE
     for key in CONTEXT_KEYS.get(result.stage, ()):
@@ -511,8 +523,13 @@ def _absorb_outputs(
     return FoldNotices(
         pr_fields=dropped, truncations=truncations, evictions=evictions,
         file_claims=file_claims, relaxed_claims=relaxed_claims, budgets=budgets,
-        baseline_refreshes=[],
+        baseline_refreshes=[], cut_work=cut_work,
     )
+
+
+def _reported_blocked(out: dict) -> bool:
+    blocked = out.get("blocked_reason")
+    return isinstance(blocked, str) and bool(blocked.strip())
 
 
 def _absorb_pr_notes(
@@ -527,8 +544,7 @@ def _absorb_pr_notes(
     fix cycle that only changes code has nothing new to say, and codex must send null for a field
     it does not use. An attempt that reported itself blocked made no change to describe."""
     notes = out.get("pr_notes")
-    blocked = out.get("blocked_reason")
-    if notes is None or (isinstance(blocked, str) and blocked.strip()):
+    if notes is None or _reported_blocked(out):
         return
     if not isinstance(notes, str):
         dropped.append({"field": "pr_notes", "value": _bound_dropped_value(notes),
@@ -1292,6 +1308,54 @@ def reset_for_fix_cycle(task: Task, from_stage: Stage, *, cause: str = "review")
     return reset
 
 
+def reopen_failed_task(task: Task, *, anchor: str | None) -> Stage | None:
+    """Re-open a FAILED task at the stage that failed, with a fresh retry budget (#698).
+
+    The failed stage gets a fresh record, so it restarts at attempt 0. Completed stages, the
+    branch and worktree, the PR, approvals, ``last_checkpoint`` and the learnings all stay.
+    ``anchor`` is the commit the worktree is on now (see ``Task.retry_anchor``).
+
+    ``review_cycles`` and ``base_sync_cycles`` stay too: running out of review rework parks a
+    task rather than failing it, and the counts are part of its history. The file claim is
+    dropped because another task may have taken those files since, so it must be won again.
+
+    Returns the re-opened stage, or None (task unchanged) when no stage is left to run."""
+    stage = next_stage(task)
+    if stage is None:
+        return None
+    task.stages[stage] = StageRecord()
+    # Fold the spent cycles into the log-file numbering before zeroing the budget. The extra
+    # one keeps the numbers apart when no fix cycle was spent.
+    task.retired_cycles += task.test_fix_cycles + 1
+    task.test_fix_cycles = 0
+    task.base_sync_conflicts = 0
+    task.error_signatures = []
+    task.infra_resets = 0
+    task.rate_limit_waits = 0
+    task.salvage_count = 0
+    task.salvage_in_place = False
+    task.last_error = None
+    task.not_before = None
+    task.pending_fallback_model = None
+    task.test_wait_for_quiet = False
+    task.session_ref = None
+    task.session_provider = None
+    task.session_stage = None
+    task.file_claim_acquired_at = None
+    task.file_contention_deferred_on = []
+    # The failure released the port block and INTAKE will not run again to take another, so
+    # ``next_work`` reserves one when it sees the key missing.
+    task.context.pop("port_base", None)
+    task.context.pop("port_count", None)
+    task.retry_anchor = anchor
+    task.retries += 1
+    task.resume_cursor = ResumeCursor(
+        stage=stage, hint=f"retry {task.retries}: re-running {stage.value} after the task failed"
+    )
+    task.state = TaskState.PENDING
+    return stage
+
+
 _REVIEW_LEARNING_KINDS = ("review_rejection", "review_fixup")
 # The stages that act on a review's findings: one fixes them, the other checks the fix (#666).
 _REVIEW_FINDING_STAGES = (Stage.IMPLEMENT, Stage.REVIEW)
@@ -1348,13 +1412,29 @@ def render_learnings(task: Task, stage: Stage) -> tuple[str, int]:
     return "\n".join(shown), len(task.learnings) - len(shown)
 
 
-def prompt_context(task: Task, stage: Stage) -> dict:
-    """``task.context`` as a dispatch of ``stage`` should read it (#666).
+def prompt_context(task: Task, stage: Stage) -> tuple[dict, int]:
+    """``task.context`` as a dispatch of ``stage`` should read it, and how many of its
+    ``prior_learnings`` were left out. The stored context is never changed.
+
+    A cross-run lesson goes only to the stage it is about; one that names no stage goes to
+    every stage (#676). The hits become plain texts here, which is what the renderer takes. A
+    bare string is a hit stored before #676, which kept no stage. The count goes on
+    ``stage_dispatched`` as ``prior_learnings_withheld``."""
+    context = _issues_context(task, stage)
+    prior = context.get("prior_learnings")
+    if not isinstance(prior, list):
+        return context, 0
+    hits = [hit if isinstance(hit, dict) else {"text": str(hit)} for hit in prior]
+    shown = [hit["text"] for hit in hits if hit.get("stage") in (None, stage.value)]
+    return {**context, "prior_learnings": shown}, len(prior) - len(shown)
+
+
+def _issues_context(task: Task, stage: Stage) -> dict:
+    """``task.context`` with REVIEW's ``issues`` shown only where they are actionable (#666).
 
     REVIEW's ``issues`` are folded into the context too, with more detail than the learning
     keeps, so they follow the rule ``render_learnings`` applies to the same findings: only
-    IMPLEMENT and REVIEW see them, marked applied once a commit answered them. The stored
-    context is never changed."""
+    IMPLEMENT and REVIEW see them, marked applied once a commit answered them."""
     if "issues" not in task.context:
         return task.context
     if stage not in _REVIEW_FINDING_STAGES:
