@@ -318,6 +318,8 @@ def test_one_stages_lessons_cannot_take_every_slot(tmp_path) -> None:
     assert "IMPLEMENT-LESSON" in prompts[Stage.IMPLEMENT]
     assert prompts[Stage.TEST].count("login backoff quirk") == 2
     assert len(eng.store.load_task("r1", "t1").context["prior_learnings"]) == 5
+    recalled = [e for e in eng.store.read_events("r1") if e["type"] == "prior_learnings_recalled"]
+    assert [(e["count"], e["skipped_stage_cap"]) for e in recalled] == [(5, 4)]
 
 
 def test_the_recall_does_not_favour_intake_lessons(tmp_path) -> None:

@@ -833,7 +833,8 @@ def _score(entry: dict, query: dict) -> tuple[int, int, int, int]:
 
 class Recall(NamedTuple):
     """What one KB query returns (#676): the hits, best first, and how many rows that matched
-    the query were left out, by reason (``capacity``, ``merge_conflict``, ``duplicate``)."""
+    the query were left out, by reason (``capacity``, ``merge_conflict``, ``duplicate``,
+    ``stage_cap``). Rows ranked below the last hit once every slot is full are not counted."""
 
     hits: list[dict]
     skipped: dict[str, int]
@@ -860,24 +861,25 @@ def _entry_stage(entry: dict) -> str | None:
 
 def _top_distinct(
     ranked: list[dict], limit: int, per_stage: int | None
-) -> tuple[list[dict], int]:
+) -> tuple[list[dict], dict[str, int]]:
     """The first ``limit`` ranked entries with each recurring-failure summary and the row it
-    summarizes sharing ONE slot, and how many rows that dropped. The fuller row is the one
-    kept, in the better-ranked position of the two. ``per_stage`` caps how many of the slots
-    may go to lessons about any one stage; a lesson naming no stage is never capped."""
+    summarizes sharing ONE slot. The fuller row is the one kept, in the better-ranked position
+    of the two. ``per_stage`` caps how many of the slots may go to lessons about any one stage;
+    a lesson naming no stage is never capped. Also returns how many rows each rule dropped
+    (``duplicate``, ``stage_cap``)."""
     kept: list[dict] = []
-    dropped = 0
+    dropped = {"duplicate": 0, "stage_cap": 0}
     for entry in ranked:
         if len(kept) >= limit:
             break
         text = entry["text"]
         if any(_summarizes(text, k["text"]) for k in kept):
-            dropped += 1
+            dropped["duplicate"] += 1
             continue
         covered = next((i for i, k in enumerate(kept) if _summarizes(k["text"], text)), None)
         if covered is not None:
             kept[covered] = entry
-            dropped += 1
+            dropped["duplicate"] += 1
             continue
         stage = _entry_stage(entry)
         if (
@@ -885,6 +887,7 @@ def _top_distinct(
             and stage is not None
             and sum(_entry_stage(k) == stage for k in kept) >= per_stage
         ):
+            dropped["stage_cap"] += 1
             continue
         kept.append(entry)
     return kept, dropped
@@ -929,7 +932,7 @@ def recall_learnings(
     resolved one, but a resolved finding about the file actually in play still beats a
     stranger matching on a stage or a token."""
     scored: list[tuple[tuple[int, int, int, int, int], str, dict]] = []
-    skipped = {"capacity": 0, "merge_conflict": 0, "duplicate": 0}
+    skipped = {"capacity": 0, "merge_conflict": 0}
     for entry in read_entries(path):
         if entry.get("kind") == "process":
             continue  # detector fuel, never advice for an unrelated product task
@@ -948,10 +951,10 @@ def recall_learnings(
         scored.append((key, str(entry.get("ts") or ""), entry))
     # score desc, then recency desc; stable for exact ties (file order preserved).
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    kept, skipped["duplicate"] = _top_distinct(
-        [entry for _, _, entry in scored], limit, per_stage
+    kept, dropped = _top_distinct([entry for _, _, entry in scored], limit, per_stage)
+    return Recall(
+        [{"stage": _entry_stage(e), "text": e["text"]} for e in kept], {**skipped, **dropped}
     )
-    return Recall([{"stage": _entry_stage(e), "text": e["text"]} for e in kept], skipped)
 
 
 def resolve_kb_path(runs_root: str | Path, project: object | None = None) -> Path:
