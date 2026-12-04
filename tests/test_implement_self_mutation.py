@@ -163,7 +163,8 @@ def test_a_blocked_implement_reports_and_folds_nothing(tmp_path, repo) -> None:
 def test_a_no_change_implement_reports_nothing(tmp_path, repo) -> None:
     run = Run(tmp_path, repo)
     run.record(run.until(Stage.IMPLEMENT), {
-        "files_changed": [], "commits": [], "summary": "already so", "committed": False})
+        "files_changed": [], "commits": [], "summary": "already so", "committed": False,
+        "mutation_checks": [_killed("src/app.py:1 a -> b")]})  # of code that was already there
     assert run.task().state is TaskState.NO_CHANGE_NEEDED and _self_events(run) == []
 
 
