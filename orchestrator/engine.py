@@ -91,6 +91,7 @@ from .file_contention import (
     relax_claims,
     summarize_contention,
 )
+from .fix_cycle import FixCycle, read_fix_cycle, resolve_test_file_globs
 from .gitcmd import run_git
 from .host_identity import is_this_machine, machine_id
 from .host_slots import (
@@ -592,7 +593,7 @@ _NON_CODE_FILES_CAP = 50
 
 
 class _SkipRaced(Exception):  # noqa: N818 - private control-flow signal, not an error
-    """The OPTIMIZE skip's locked re-check saw the stage move; abort without writing."""
+    """A stage skip's locked re-check saw the stage move; abort without writing."""
 
 
 # Per-run wall-clock bound for ONE benchmark leg of the OPTIMIZE gate (#520); the gate runs
@@ -2271,11 +2272,15 @@ class Engine:
         # hold gate (a hold before OPTIMIZE still parks) and before the contention gate (a
         # skipped stage needs no file claim); the re-entry then resolves the next stage
         # through every gate above as usual.
+        # #655: SIMPLIFY is skipped the same way on a fix cycle that changed no product code.
         if (
-            stage is Stage.OPTIMIZE
+            stage in (Stage.SIMPLIFY, Stage.OPTIMIZE)
             and not resume
             and task.stages[stage].status is StageStatus.PENDING
-            and self._skip_optimize_if_non_code(run_id, task)
+            and (
+                self._skip_optimize_if_non_code(run_id, task) if stage is Stage.OPTIMIZE
+                else self._skip_simplify_on_fix_cycle(run_id, task)
+            )
         ):
             return self.next_work(
                 run_id, task_id,
@@ -2596,6 +2601,28 @@ class Engine:
         verifies_test_verdict = (
             stage is Stage.TEST and not deterministic and self._lane_verifies_test_verdict(lane)
         )
+        # #655: a fix cycle with no product code in it. REVIEW reads only that range, and a
+        # model TEST is pointed at the touched tests. The ENGINE-lane runner reads it itself.
+        fix_cycle = (
+            self._fix_cycle(run_id, task, stage)
+            if stage in (Stage.TEST, Stage.REVIEW) and not deterministic else None
+        )
+        # #558: a model-lane TEST is told which tests the adapter maps from the diff.
+        # The deterministic lane selects for itself inside the runner.
+        impacted_tests = (
+            self._impacted_tests_for_prompt(task, fix_cycle)
+            if stage is Stage.TEST and not deterministic else None
+        )
+        # What ``fix_cycle_narrowed`` says this dispatch narrowed, if anything. Where the lane
+        # re-runs the declared tests after a model TEST, that run reports its own scope.
+        narrowed: str | None = None
+        if fix_cycle is not None and stage is Stage.REVIEW:
+            narrowed = "range_review"
+        elif (
+            fix_cycle is not None and fix_cycle.kind == "tests-only" and impacted_tests
+            and not verifies_test_verdict
+        ):
+            narrowed = "touched_tests_prompt"
         prompt = render_prompt(
             stage,
             task_id=task_id,
@@ -2612,12 +2639,7 @@ class Engine:
             # check — the `worktree_origin_verification_skipped` notice is emitted from both
             # places. False everywhere else, so no other prompt changes a byte.
             worktree_origin_unverified=review_origin_unverified,
-            # #558: a model-lane TEST is told which tests the adapter maps from the diff.
-            # The deterministic lane selects for itself inside the runner.
-            impacted_tests=(
-                self._impacted_tests_for_prompt(task)
-                if stage is Stage.TEST and not deterministic else None
-            ),
+            impacted_tests=impacted_tests,
             # A model-lane TEST on a cell that re-runs the declared test commands is told
             # that run decides pass/fail (the cell's ``verifies_test_verdict`` capability).
             test_verdict_verified=verifies_test_verdict,
@@ -2636,6 +2658,7 @@ class Engine:
             review_progress=task.review_progress if stage is Stage.REVIEW else None,
             pr_notes=task.pr_notes,  # #661: rendered for IMPLEMENT and DELIVER only
             cut_work=task.cut_work,  # #604: rendered for IMPLEMENT and REVIEW only
+            fix_cycle=fix_cycle,  # #655: rendered for REVIEW only
         )
         role = task.agent_role if stage is Stage.IMPLEMENT and task.agent_role else spec.agent_role
         agent = self.project.agent_for(stage, role)
@@ -2648,7 +2671,7 @@ class Engine:
             if deterministic
             else self._review_plan_for(
                 task, stage=stage, run=run, lane=lane, util_pct=util_pct,
-                learnings=learnings, context=context,
+                learnings=learnings, context=context, fix_cycle=fix_cycle,
             )
         )
         timeout_s = spec.timeout_s
@@ -2864,6 +2887,22 @@ class Engine:
                 event["plan"] = True
                 event["plan_lenses"] = [f.lens for f in work.plan.finders]
             evs.append(event)
+            # #655: this prompt covers only the fix cycle's own change.
+            if fix_cycle is not None and narrowed is not None:
+                evs.append(
+                    {
+                        "ts": _now(),
+                        "type": "fix_cycle_narrowed",
+                        "level": "info",
+                        "run_id": run_id,
+                        "task_id": task_id,
+                        "stage": stage.value,
+                        "attempt": attempt,
+                        "work_item_id": work.id,
+                        "action": narrowed,
+                        **fix_cycle.event_fields(),
+                    }
+                )
             if review_origin_rerouted_from is not None:
                 evs.append(
                     {
@@ -3198,12 +3237,34 @@ class Engine:
         }
         now = _now()
 
+        event = {
+            "ts": now, "type": "optimize_skipped_non_code", "level": "info",
+            "run_id": run_id, "task_id": task.task_id, "stage": Stage.OPTIMIZE.value,
+            "changed_files": shown, "changed_files_count": len(verdict.non_code),
+            "changed_files_truncated": len(verdict.non_code) > len(shown),
+            "non_code_globs": list(globs),
+            "diff_range": diff_range, "diff_from": str(diff_from),
+        }
+        # This cycle ran no pass, so an earlier cycle's revert note is no longer current.
+        return self._commit_stage_skip(
+            run_id, task.task_id, Stage.OPTIMIZE, now=now, output=output, event=event,
+            stale_context=(OPTIMIZE_REVERT_KEY,),
+        )
+
+    def _commit_stage_skip(
+        self, run_id: str, task_id: str, stage: Stage, *,
+        now: str, output: dict, event: dict, stale_context: tuple[str, ...] = (),
+    ) -> bool:
+        """Record ``stage`` as SKIPPED on the engine lane at $0, together with ``event``, and
+        drop the ``stale_context`` keys. False, with nothing written, when the stage is no
+        longer a fresh next stage (a concurrent dispatch)."""
+
         def _skip(t: Task) -> None:
-            rec = t.stages[Stage.OPTIMIZE]
+            rec = t.stages[stage]
             if (
                 rec.status is not StageStatus.PENDING
                 or t.pending_work_item_id is not None
-                or next_stage(t) is not Stage.OPTIMIZE
+                or next_stage(t) is not stage
             ):
                 raise _SkipRaced
             rec.status = StageStatus.SKIPPED
@@ -3214,22 +3275,60 @@ class Engine:
             rec.lane = ExecutionMode.ENGINE
             rec.cost_usd = 0.0
             rec.output = dict(output)
-            # This cycle ran no pass, so an earlier cycle's revert note is no longer current.
-            t.context.pop(OPTIMIZE_REVERT_KEY, None)
+            for key in stale_context:
+                t.context.pop(key, None)
 
-        event = {
-            "ts": now, "type": "optimize_skipped_non_code", "level": "info",
-            "run_id": run_id, "task_id": task.task_id, "stage": Stage.OPTIMIZE.value,
-            "changed_files": shown, "changed_files_count": len(verdict.non_code),
-            "changed_files_truncated": len(verdict.non_code) > len(shown),
-            "non_code_globs": list(globs),
-            "diff_range": diff_range, "diff_from": str(diff_from),
-        }
         try:
-            self.store.commit_task_events(run_id, task.task_id, _skip, [event])
+            self.store.commit_task_events(run_id, task_id, _skip, [event])
         except _SkipRaced:
             return False
         return True
+
+    def _fix_cycle(self, run_id: str, task: Task, stage: Stage) -> FixCycle | None:
+        """The review fix cycle ``stage`` may be narrowed to (#655), or None for the full path.
+
+        Read again at every dispatch and never stored, because a later stage may still touch
+        product code (a model DELIVER edits docstrings), which must bring the full REVIEW back.
+        A range that cannot be trusted is evented as ``fix_cycle_check_failed``, and an unusable
+        ``test_file_globs`` as ``test_file_globs_invalid``. A task with no review fix cycle does
+        no git read."""
+        if not task.review_fix_base_sha:
+            return None
+        globs, glob_notice = resolve_test_file_globs(self.project)
+        common = {"run_id": run_id, "task_id": task.task_id, "stage": stage.value}
+        if glob_notice is not None:
+            self.store.append_event(
+                run_id, {"ts": _now(), "type": "test_file_globs_invalid", "level": "warning",
+                         **common, "detail": glob_notice, "globs": list(globs)},
+            )
+        cycle, why = read_fix_cycle(
+            task.context.get("worktree"), task.review_fix_base_sha,
+            task.context.get("base_sha"), globs,
+        )
+        if why is not None:
+            self.store.append_event(
+                run_id, {"ts": _now(), "type": "fix_cycle_check_failed", "level": "info",
+                         **common, "diff_from": task.review_fix_base_sha, "reason": why,
+                         "detail": "could not tell what the fix cycle changed; "
+                                   "running the stage in full"},
+            )
+        return cycle
+
+    def _skip_simplify_on_fix_cycle(self, run_id: str, task: Task) -> bool:
+        """Record SIMPLIFY as SKIPPED on a fix cycle that changed no product code (#655). The
+        first cycle's SIMPLIFY already had its pass over the code. True once it is recorded."""
+        cycle = self._fix_cycle(run_id, task, Stage.SIMPLIFY)
+        if cycle is None:
+            return False
+        now = _now()
+        fields = cycle.event_fields()
+        return self._commit_stage_skip(
+            run_id, task.task_id, Stage.SIMPLIFY, now=now,
+            output={"skipped_reason": "review_fix_cycle", **fields},
+            event={"ts": now, "type": "fix_cycle_narrowed", "level": "info", "run_id": run_id,
+                   "task_id": task.task_id, "stage": Stage.SIMPLIFY.value,
+                   "action": "skipped", **fields},
+        )
 
     def _sync_base_before_deliver(self, run_id: str, task: Task) -> tuple[str, Task]:
         """Merge the task's moved base into its worktree before DELIVER (#585), and return
@@ -3367,12 +3466,15 @@ class Engine:
             return "reenter", task
         return "dispatch", task
 
-    def _impacted_tests_for_prompt(self, task: Task) -> list[str] | None:
+    def _impacted_tests_for_prompt(
+        self, task: Task, cycle: FixCycle | None = None
+    ) -> list[str] | None:
         """The impacted test files for a model-lane TEST prompt (#558), or None.
 
         Same engine-side selection the deterministic runner uses (the engine's own git read
         of ``base_sha``..worktree, then the adapter's optional ``impacted_tests`` hook), so
         the two lanes cannot disagree about what "the tests for the changed files" are.
+        A tests-only fix ``cycle`` maps its own files instead, as the runner does (#655).
         Advisory only: any error, or any full-suite fallback, yields None and the prompt is
         unchanged."""
         base_sha = task.context.get("base_sha")
@@ -3380,7 +3482,10 @@ class Engine:
         if not (base_sha and worktree and Path(str(worktree)).is_dir()):
             return None
         try:
-            changed = test_changed_files(str(worktree), str(base_sha))
+            changed = (
+                list(cycle.changed_files) if cycle is not None and cycle.kind == "tests-only"
+                else test_changed_files(str(worktree), str(base_sha))
+            )
             selection = select_tests(self.project, changed, cwd=str(worktree))
         except Exception:  # noqa: BLE001 - a prompt hint must never fail the dispatch
             return None
@@ -3474,6 +3579,7 @@ class Engine:
         util_pct: float,
         learnings: str,
         context: dict,
+        fix_cycle: FixCycle | None = None,
     ) -> ReviewPlan | None:
         """The single gate deciding whether THIS dispatch carries a multi-agent REVIEW plan.
 
@@ -3544,6 +3650,7 @@ class Engine:
             review_progress=task.review_progress,
             project_ref=run.project_ref,
             cut_work=task.cut_work,
+            fix_cycle=fix_cycle,
         )
 
     @staticmethod
@@ -4607,11 +4714,12 @@ class Engine:
                      "level": "warning", "run_id": run_id, "task_id": result.task_id,
                      "stage": result.stage.value, **workspace_origin}
                 )
-            # Execution adapters return warnings; the engine owns durable event I/O.  A
-            # toolchain-origin mismatch is status-affecting in the runner AND observable
-            # here with both the expected worktree and offending resolved path (#381).
+            # Execution adapters return notices; the engine owns durable event I/O. A notice
+            # is a warning unless it names its own level (#655). A toolchain-origin mismatch is
+            # status-affecting in the runner AND observable here with both the expected
+            # worktree and offending resolved path (#381).
             events.extend(
-                {**notice, "ts": _now(), "type": "execution_notice", "level": "warning",
+                {"level": "warning", **notice, "ts": _now(), "type": "execution_notice",
                  "run_id": run_id, "task_id": result.task_id,
                  "stage": result.stage.value}
                 for notice in effective.execution_notices
@@ -9797,6 +9905,9 @@ class Engine:
             dep_branches = self._dep_branches(run, task)
             if dep_branches:
                 ctx["dep_branches"] = dep_branches
+        # #655: the TEST runner narrows a fix cycle that changed no product code since this.
+        if stage is Stage.TEST and task.review_fix_base_sha:
+            ctx["review_fix_base_sha"] = task.review_fix_base_sha
         # #671: a base was merged in after INTAKE, so this stage's runner measures what is
         # already red on it. ``baseline_lint`` rides along because it is not a context key.
         if stage in (Stage.TEST, Stage.DELIVER) and task.baseline_refresh is not None:

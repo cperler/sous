@@ -339,6 +339,19 @@ class ProjectConfig(Protocol):
     #       lockfile, CI config), as a list attribute or a zero-arg callable. A pattern
     #       without ``/`` matches a file name at any depth; one with ``/`` matches the whole
     #       repo-relative path (``*`` crosses directories). Touching one forces the full suite.
+    #   test_file_globs: Sequence[str]
+    #       Globs naming the project's TEST files, as a list attribute or a zero-arg callable
+    #       (#655). When a review fix cycle changed only these and docs since the commit the
+    #       review saw, SIMPLIFY is skipped, TEST runs only the touched tests, and REVIEW reads
+    #       only the fix's commits (``orchestrator.fix_cycle``). The value REPLACES
+    #       ``fix_cycle.DEFAULT_TEST_FILE_GLOBS`` (``tests/``, ``test/`` and ``__tests__/``
+    #       directories at any depth). An empty list makes tests count as product code, so a
+    #       cycle that touches one is never narrowed. Same glob semantics as
+    #       ``test_global_paths``. Never match product code: those files would skip the full
+    #       suite. An unusable value falls back to the defaults and is reported as
+    #       ``test_file_globs_invalid``. TEST is narrowed only when ``impacted_tests`` maps a
+    #       touched test file (usually to itself) AND ``test_unit_cmd`` honours ``files``.
+    #       Otherwise it runs the full suite, as for any other change.
     #
     # Optional OPTIMIZE benchmark hooks (#520; duck-typed via ``getattr``, NOT part of the
     # versioned contract, no CONTRACT_VERSION bump — same pattern as ``types_cmd``):
