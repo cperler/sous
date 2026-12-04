@@ -39,6 +39,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from .runs_layout import AmbiguousRunDirError, find_run_dir
 from .schemas.enums import TERMINAL_TASK_STATES, FailureKind, Stage, TaskState
@@ -129,9 +130,21 @@ _HEAD_LIMIT_PREFIXES = (
 # The engine-authored prefixes a learning's error text can follow: one failed attempt
 # (``_failure_learning``) or one distilled retrospective pattern (``_harvest_retrospective``).
 _LEARNING_HEAD_RE = re.compile(
-    r"^(?:[a-z_]+ \(attempt \d+\)|recurring failure at [a-z_]+ \([^)]*\)):\s*",
+    r"^(?:(?P<attempt>[a-z_]+) \(attempt \d+\)"
+    r"|recurring failure at (?P<recurring>[a-z_]+) \([^)]*\)):\s*",
     re.IGNORECASE,
 )
+
+# --- merge-conflict logs (#676) -----------------------------------------------------
+#
+# INTAKE's dependency-merge failure and the pre-DELIVER base-sync conflict each describe one
+# old branch: a git transcript, or instructions to merge that branch. Neither teaches a later
+# task anything. Matched only where the harness itself wrote the text, so a reviewer's prose
+# about merge conflicts stays a lesson. The first phrase is a copy of the one
+# ``adapters.execution.deterministic_setup`` raises, because ``orchestrator/`` may not import
+# ``adapters`` (#273).
+_DEP_MERGE_CONFLICT_PREFIX = "merge conflict composing dependency branch"
+_BASE_SYNC_CONFLICT_PREFIX = "base sync before deliver:"
 
 
 def _now() -> str:
@@ -239,6 +252,16 @@ def is_capacity_notice(text: str) -> bool:
     if not m:
         return False  # no engine-authored prefix — never guess from a task's own prose
     return head[m.end():].lstrip("\"'").startswith(_HEAD_LIMIT_PREFIXES)
+
+
+def is_merge_conflict_log(text: str) -> bool:
+    """True if one learning is the harness's own record of a branch merge that conflicted
+    (#676), rather than a lesson. Deterministic and pure; see the prefix constants."""
+    low = str(text or "").strip().lower()
+    if low.startswith(_BASE_SYNC_CONFLICT_PREFIX):
+        return True
+    m = _LEARNING_HEAD_RE.match(low)
+    return m is not None and low[m.end():].startswith(_DEP_MERGE_CONFLICT_PREFIX)
 
 
 # --- resolved review findings (#393) -------------------------------------------------
@@ -522,7 +545,7 @@ def harvest_from_task(path: str | Path, task: object, run_id: str, *, now: str |
     entries written — empty for a task that learned nothing (a clean first-pass task), so
     the engine can skip the harvest event for it.
 
-    Two #384 filters keep the KB's recall pool honest:
+    Three filters keep the KB's recall pool honest (the first two from #384):
 
     - A provider capacity/rate-limit notice is NOT a learning (``is_capacity_notice``) and is
       dropped here. It is an infra event, already durable in the run log, and its wall-clock
@@ -530,6 +553,8 @@ def harvest_from_task(path: str | Path, task: object, run_id: str, *, now: str |
     - Each entry is tagged with only the task files its own text NAMES (``mentioned_files``),
       not the task's whole ``files_changed`` list. File overlap strictly dominates recall, so
       an inherited path list let an entry with no file locus outrank every real lesson.
+    - A merge-conflict log (``is_merge_conflict_log``, #676) is dropped: it describes one old
+      branch.
 
     Every row is also stamped with the task's terminal state as ``task_outcome`` (#393).
     This function only ever runs at task FINALIZE, so the outcome is a fact by the time the
@@ -555,7 +580,7 @@ def harvest_from_task(path: str | Path, task: object, run_id: str, *, now: str |
             "ts": now,
         }
         for text in learnings
-        if not is_capacity_notice(text)
+        if not is_capacity_notice(text) and not is_merge_conflict_log(text)
     ]
     return append_learnings(path, entries)
 
@@ -806,8 +831,81 @@ def _score(entry: dict, query: dict) -> tuple[int, int, int, int]:
     return (file_overlap, kind_match, stage_match, token_overlap)
 
 
+class Recall(NamedTuple):
+    """What one KB query returns (#676): the hits, best first, and how many rows that matched
+    the query were left out, by reason (``capacity``, ``merge_conflict``, ``duplicate``,
+    ``stage_cap``). Rows ranked below the last hit once every slot is full are not counted."""
+
+    hits: list[dict]
+    skipped: dict[str, int]
+
+
+def _summarizes(summary: str, other: str) -> bool:
+    """True if ``summary`` is a "recurring failure at X (Nx)" row whose error text ``other``, a
+    failure row for the same stage, already carries (#676). A prefix match, because the
+    retrospective cuts its sample error short and an attempt row adds detail after it."""
+    s, o = _LEARNING_HEAD_RE.match(summary), _LEARNING_HEAD_RE.match(other)
+    if not s or not o or not s["recurring"]:
+        return False
+    if s["recurring"].lower() != (o["attempt"] or o["recurring"]).lower():
+        return False
+    return other[o.end():].startswith(summary[s.end():].removesuffix(_TRUNC_SUFFIX))
+
+
+def _entry_stage(entry: dict) -> str | None:
+    """The stage an entry is about, or None. An unknown value counts as none, so a typo in
+    ``kb add --stage`` cannot hide a lesson from every prompt."""
+    stage = entry.get("stage")
+    return stage if isinstance(stage, str) and stage in _STAGE_VALUES else None
+
+
+def _top_distinct(
+    ranked: list[dict], limit: int, per_stage: int | None
+) -> tuple[list[dict], dict[str, int]]:
+    """The first ``limit`` ranked entries with each recurring-failure summary and the row it
+    summarizes sharing ONE slot. The fuller row is the one kept, in the better-ranked position
+    of the two. ``per_stage`` caps how many of the slots may go to lessons about any one stage;
+    a lesson naming no stage is never capped. Also returns how many rows each rule dropped
+    (``duplicate``, ``stage_cap``)."""
+    kept: list[dict] = []
+    dropped = {"duplicate": 0, "stage_cap": 0}
+    for entry in ranked:
+        if len(kept) >= limit:
+            break
+        text = entry["text"]
+        if any(_summarizes(text, k["text"]) for k in kept):
+            dropped["duplicate"] += 1
+            continue
+        covered = next((i for i, k in enumerate(kept) if _summarizes(k["text"], text)), None)
+        if covered is not None:
+            kept[covered] = entry
+            dropped["duplicate"] += 1
+            continue
+        stage = _entry_stage(entry)
+        if (
+            per_stage is not None
+            and stage is not None
+            and sum(_entry_stage(k) == stage for k in kept) >= per_stage
+        ):
+            dropped["stage_cap"] += 1
+            continue
+        kept.append(entry)
+    return kept, dropped
+
+
 def relevant_learnings(path: str | Path, query: dict, *, limit: int = 5) -> list[str]:
-    """The ``limit`` most-relevant prior-learning TEXTS for a task, by deterministic score.
+    """The TEXTS of ``recall_learnings``' hits, best first."""
+    return [hit["text"] for hit in recall_learnings(path, query, limit=limit).hits]
+
+
+def recall_learnings(
+    path: str | Path, query: dict, *, limit: int = 5, per_stage: int | None = None
+) -> Recall:
+    """The ``limit`` most-relevant prior learnings for a task, by deterministic score, each as
+    ``{stage, text}``. ``stage`` is the stage the lesson is about, or None when it names none.
+    ``per_stage`` caps the hits about any one stage, for a caller that shows each stage only
+    its own (#676): without it one stage's lessons can fill every slot and leave the other
+    stages none.
 
     ``query``: ``{files, stage, failure_kind, title_tokens}``. Ordering is file-overlap >
     NOT-resolved > failure-kind > stage > title-token overlap, recency (ts) as the tiebreak.
@@ -818,7 +916,8 @@ def relevant_learnings(path: str | Path, query: dict, *, limit: int = 5) -> list
     capacity/rate-limit notices are excluded for the same reason they are no longer
     harvested (#384) — the filter is applied at READ time too because the KB is
     append-only, so rows written before the harvest filter existed would otherwise keep
-    winning slots forever.
+    winning slots forever. Merge-conflict logs are excluded at both ends the same way (#676),
+    and a recurring-failure summary shares one slot with the row it summarizes.
 
     A RETIRED row (#480) never reaches the scoring at all: ``read_entries`` drops it, which
     is the whole point of the manual prune — an entry a human judged stale should stop
@@ -833,20 +932,29 @@ def relevant_learnings(path: str | Path, query: dict, *, limit: int = 5) -> list
     resolved one, but a resolved finding about the file actually in play still beats a
     stranger matching on a stage or a token."""
     scored: list[tuple[tuple[int, int, int, int, int], str, dict]] = []
+    skipped = {"capacity": 0, "merge_conflict": 0}
     for entry in read_entries(path):
         if entry.get("kind") == "process":
             continue  # detector fuel, never advice for an unrelated product task
-        if is_capacity_notice(str(entry.get("text") or "")):
-            continue  # an infra event, not a lesson — and legacy rows carry inherited files
         s = _score(entry, query)
         if sum(s) == 0:
             continue  # no signal at all — not relevant
+        entry["text"] = str(entry["text"])  # a hand-edited row must not break recall
+        if is_capacity_notice(entry["text"]):
+            skipped["capacity"] += 1  # an infra event; legacy rows carry inherited files
+            continue
+        if is_merge_conflict_log(entry["text"]):
+            skipped["merge_conflict"] += 1
+            continue
         live = 0 if resolved_defect(entry) else 1
         key = (s[0], live, s[1], s[2], s[3])
         scored.append((key, str(entry.get("ts") or ""), entry))
     # score desc, then recency desc; stable for exact ties (file order preserved).
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return [entry["text"] for _, _, entry in scored[:limit]]
+    kept, dropped = _top_distinct([entry for _, _, entry in scored], limit, per_stage)
+    return Recall(
+        [{"stage": _entry_stage(e), "text": e["text"]} for e in kept], {**skipped, **dropped}
+    )
 
 
 def resolve_kb_path(runs_root: str | Path, project: object | None = None) -> Path:

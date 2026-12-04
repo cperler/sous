@@ -710,16 +710,22 @@ never satisfy.
   `<runs-root>/learnings-kb.jsonl` across runs: terminal tasks harvest their learnings
   (classified, fingerprint-deduped), and each new task's FIRST stage recalls relevant prior
   entries into the `prior_learnings` context key — read-only advisory text, folded once
-  per task, rendered (hedged) into every stage prompt. The manual surface is `orchestrator
-  kb show|add|prune|backfill-outcomes`. Two filters keep the recall pool honest (#384): a
-  provider capacity/rate-limit notice is not a learning — it is an infra event already
-  durable in `events.jsonl`/`stage-costs.jsonl`, so `is_capacity_notice` drops it at
+  per task as `{stage, text}` hits. `prompt_context` renders a hit (hedged) only into the
+  prompt of the stage it is about, or of every stage when it names none, and
+  `stage_dispatched.prior_learnings_withheld` counts the rest (#676). That one recall serves
+  every stage, so its query names no stage and at most two of its five hits are about the same
+  one. The manual surface is `orchestrator kb show|add|prune|backfill-outcomes`. These filters
+  keep the recall pool honest (the first two from #384): a provider capacity/rate-limit notice
+  is not a learning — it is an infra event already durable in `events.jsonl`/`stage-costs.jsonl`, so `is_capacity_notice` drops it at
   harvest AND at recall (the KB is append-only, so pre-filter rows can only be neutralised
   at read time), and the drop is evented as `learnings_harvested.skipped_capacity` rather
   than being silent; and an entry is tagged with only the changed files its own text NAMES
   (`mentioned_files`), never the task's whole `files_changed` list, because file overlap
   strictly dominates `_score` and an inherited path list let a contentless failure outrank
-  every real lesson in that package. A third signal DEMOTES rather than filters (#393):
+  every real lesson in that package. `is_merge_conflict_log` drops the harness's own record of
+  a branch merge that conflicted at both ends in the same way (#676), and a "recurring failure
+  at X" row shares one recall slot with the row it summarizes; `prior_learnings_recalled` and
+  `learnings_harvested` carry the counts. A third signal DEMOTES rather than filters (#393):
   harvest runs at task finalize, so the task's terminal state is a fact by the time a row is
   written and is stamped on it as `task_outcome`. A `review` entry from a COMPLETED task
   therefore describes a defect that the same task's fix cycle closed (`resolved_defect`),

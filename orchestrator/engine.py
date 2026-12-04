@@ -101,7 +101,8 @@ from .learnings_kb import (
     harvest_from_task,
     harvest_process_retrospective,
     is_capacity_notice,
-    relevant_learnings,
+    is_merge_conflict_log,
+    recall_learnings,
     resolve_kb_path,
 )
 from .learnings_kb import (
@@ -2436,21 +2437,22 @@ class Engine:
         # before any code exists), recall relevant PRIOR learnings and fold them into the
         # context plane under ``prior_learnings``. Once only per task (guarded on absence),
         # so a crash-resume/retry of the first stage doesn't re-query. Read-only advisory
-        # context; it renders (hedged) into this and every later stage's prompt.
-        prior_learnings: list[str] | None = None
+        # context; each hit renders (hedged) into the prompt of the stage it is about, or of
+        # every stage when it names none (#676, ``prompt_context``).
+        prior_learnings: list[dict] | None = None
         if (
             self._learnings_kb_enabled()
             and task.pipeline
             and stage is task.pipeline[0]
             and "prior_learnings" not in task.context
         ):
-            prior_learnings = self._recall_prior_learnings(task, stage)
+            prior_learnings = self._recall_prior_learnings(task)
             if prior_learnings:
                 task.context["prior_learnings"] = prior_learnings
         # #666: resolved entries, and review findings outside IMPLEMENT/REVIEW, are left out of
         # the prompt. The count rides ``stage_dispatched`` so the omission is never silent.
         learnings, learnings_withheld = render_learnings(task, stage)
-        context = prompt_context(task, stage)
+        context, prior_learnings_withheld = prompt_context(task, stage)
         # Tool posture (#272): declared by the stage spec, attached on model lanes only (the
         # deterministic ENGINE lane runs no model, so there is no toolset to narrow). Purely
         # derived — nothing run-level to persist (#206), so re-reading the spec at every
@@ -2733,6 +2735,8 @@ class Engine:
                 "prompt_file": prompt_file,
                 # #666: how many of the task's learnings this prompt left out (0 included).
                 "learnings_withheld": learnings_withheld,
+                # #676: how many recalled cross-run lessons are about another stage.
+                "prior_learnings_withheld": prior_learnings_withheld,
             }
             # #642: TEST only, so every other stage's dispatch event stays byte-identical.
             if test_load is not None:
@@ -11072,10 +11076,15 @@ class Engine:
         except Exception:  # noqa: BLE001 - recall enrichment must never break next_work
             return []
 
-    def _recall_prior_learnings(self, task: Task, stage: Stage) -> list[str] | None:
+    def _recall_prior_learnings(self, task: Task) -> list[dict] | None:
         """Deterministic KB recall for a fresh task at intake: query by the task's title
-        tokens (+ any reachable issue labels) and the dispatched stage. Best-effort — a
-        missing/corrupt KB or a raising query yields None (no fold), never an exception."""
+        tokens (+ any reachable issue labels). Best-effort — a missing/corrupt KB or a raising
+        query yields None (no fold), never an exception.
+
+        This one recall serves every stage's prompt, and each stage is shown only its own
+        lessons (#676). So the query names no stage, and at most two of the five hits may be
+        about the same one; otherwise lessons for one stage can leave the others none.
+        What matched but was left out is counted on ``prior_learnings_recalled``."""
         try:
             path = self._learnings_kb_path()
             if not path.exists():
@@ -11085,11 +11094,18 @@ class Engine:
                 title_tokens.extend(_kb_tokenize(label))
             query = {
                 "files": list(task.context.get("files_changed") or []),
-                "stage": stage.value,
+                "stage": None,
                 "failure_kind": None,
                 "title_tokens": title_tokens,
             }
-            hits = relevant_learnings(path, query, limit=5)
+            hits, skipped = recall_learnings(path, query, limit=5, per_stage=2)
+            if hits or any(skipped.values()):
+                self.store.append_event(
+                    task.run_id,
+                    {"ts": _now(), "type": "prior_learnings_recalled", "run_id": task.run_id,
+                     "task_id": task.task_id, "count": len(hits),
+                     **{f"skipped_{reason}": n for reason, n in skipped.items()}},
+                )
             return hits or None
         except Exception as exc:  # noqa: BLE001 - recall must never break a dispatch
             self.store.append_event(
@@ -11105,13 +11121,15 @@ class Engine:
         harvests nothing (harvest_from_task returns []), so no noise and no event. NEVER
         breaks finalize: a raising/corrupt KB is swallowed + evented.
 
-        #384: capacity/rate-limit notices are dropped at harvest rather than persisted as
-        learnings. That drop is not silent — the receipt carries ``skipped_capacity``, and it
-        is emitted even when EVERY learning was a notice (written empty), so "harvested
-        nothing" and "filtered everything" never read alike."""
+        #384/#676: capacity/rate-limit notices and merge-conflict logs are dropped at harvest
+        rather than persisted as learnings. That drop is not silent — the receipt carries
+        ``skipped_capacity`` and ``skipped_merge_conflict``, and it is emitted even when EVERY
+        learning was dropped (written empty), so "harvested nothing" and "filtered everything"
+        never read alike."""
         if not self._learnings_kb_enabled():
             return
         skipped = sum(1 for text in task.learning_texts if is_capacity_notice(text))
+        conflicts = sum(1 for text in task.learning_texts if is_merge_conflict_log(text))
         try:
             written = harvest_from_task(self._learnings_kb_path(), task, run_id)
         except Exception as exc:  # noqa: BLE001 - KB harvest must never break finalize
@@ -11121,12 +11139,12 @@ class Engine:
                  "task_id": task.task_id, "error": str(exc)},
             )
             return
-        if written or skipped:
+        if written or skipped or conflicts:
             self.store.append_event(
                 run_id,
                 {"ts": _now(), "type": "learnings_harvested", "run_id": run_id,
                  "task_id": task.task_id, "count": len(written),
-                 "skipped_capacity": skipped},
+                 "skipped_capacity": skipped, "skipped_merge_conflict": conflicts},
             )
 
     def _harvest_process_retrospective(self, run_id: str, task: Task) -> None:
@@ -11390,6 +11408,7 @@ class Engine:
         if not self._learnings_kb_enabled():
             return
         entries: list[dict] = []
+        conflicts = 0
         for pat in retro.get("patterns", []):
             # Only genuinely distilled patterns are worth persisting cross-run: a signature
             # that recurred (breaker plateau) or spanned tasks (systemic) — not a one-off.
@@ -11407,11 +11426,14 @@ class Engine:
             text = f"recurring failure at {stage} ({pat.get('occurrences')}x{span}): {sample}"
             if is_capacity_notice(text):
                 continue
+            if is_merge_conflict_log(text):  # #676: one old branch's conflict, not a lesson
+                conflicts += 1
+                continue
             entries.append(
                 {"run_id": run_id, "task_id": None, "kind": "failure", "stage": stage,
                  "failure_kind": None, "files": [], "text": text}
             )
-        if not entries:
+        if not entries and not conflicts:
             return
         try:
             written = append_kb_learnings(self._learnings_kb_path(), entries)
@@ -11422,11 +11444,12 @@ class Engine:
                  "error": str(exc)},
             )
             return
-        if written:
+        if written or conflicts:
             self.store.append_event(
                 run_id,
                 {"ts": _now(), "type": "learnings_harvested", "run_id": run_id,
-                 "source": "retrospective", "count": len(written)},
+                 "source": "retrospective", "count": len(written),
+                 "skipped_merge_conflict": conflicts},
             )
 
     def _cascade_from(self, run_id: str, failed_task_id: str) -> None:

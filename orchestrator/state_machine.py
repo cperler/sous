@@ -241,7 +241,8 @@ CONTEXT_KEYS: dict[Stage, tuple[str, ...]] = {
 # Engine-INJECTED context keys (#72): folded into task.context by the engine directly
 # (not from a stage's structured output), so they are EXEMPT from the injective stage-write
 # map above and rendered/framed separately. ``prior_learnings`` is the cross-run KB recall
-# the engine folds at intake. Advisory ("may or may not apply"), so it is shed FIRST when
+# the engine folds at intake, as ``{stage, text}`` hits that ``prompt_context`` filters per
+# stage (#676). Advisory ("may or may not apply"), so it is shed FIRST when
 # the context ceiling is exceeded — durable stage-derived context always outranks it.
 ENGINE_INJECTED_KEYS: tuple[str, ...] = ("prior_learnings",)
 
@@ -1277,13 +1278,29 @@ def render_learnings(task: Task, stage: Stage) -> tuple[str, int]:
     return "\n".join(shown), len(task.learnings) - len(shown)
 
 
-def prompt_context(task: Task, stage: Stage) -> dict:
-    """``task.context`` as a dispatch of ``stage`` should read it (#666).
+def prompt_context(task: Task, stage: Stage) -> tuple[dict, int]:
+    """``task.context`` as a dispatch of ``stage`` should read it, and how many of its
+    ``prior_learnings`` were left out. The stored context is never changed.
+
+    A cross-run lesson goes only to the stage it is about; one that names no stage goes to
+    every stage (#676). The hits become plain texts here, which is what the renderer takes. A
+    bare string is a hit stored before #676, which kept no stage. The count goes on
+    ``stage_dispatched`` as ``prior_learnings_withheld``."""
+    context = _issues_context(task, stage)
+    prior = context.get("prior_learnings")
+    if not isinstance(prior, list):
+        return context, 0
+    hits = [hit if isinstance(hit, dict) else {"text": str(hit)} for hit in prior]
+    shown = [hit["text"] for hit in hits if hit.get("stage") in (None, stage.value)]
+    return {**context, "prior_learnings": shown}, len(prior) - len(shown)
+
+
+def _issues_context(task: Task, stage: Stage) -> dict:
+    """``task.context`` with REVIEW's ``issues`` shown only where they are actionable (#666).
 
     REVIEW's ``issues`` are folded into the context too, with more detail than the learning
     keeps, so they follow the rule ``render_learnings`` applies to the same findings: only
-    IMPLEMENT and REVIEW see them, marked applied once a commit answered them. The stored
-    context is never changed."""
+    IMPLEMENT and REVIEW see them, marked applied once a commit answered them."""
     if "issues" not in task.context:
         return task.context
     if stage not in _REVIEW_FINDING_STAGES:
