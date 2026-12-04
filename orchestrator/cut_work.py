@@ -39,9 +39,7 @@ def _as_list(value: object) -> list[object]:
     return value if isinstance(value, list) else [value]
 
 
-def _parse(
-    raw: object, stage: Stage, truncations: list[dict[str, object]]
-) -> CutWork | None:
+def _parse(raw: object, stage: Stage) -> CutWork | None:
     """One reported item, or None when it names nothing. Losing the item is the failure this
     feature exists to stop, so anything with text in it is kept."""
     if isinstance(raw, str):
@@ -52,16 +50,29 @@ def _parse(
     title = _clean_title(raw.get("title")) or _clean_title(_first_line(why))
     if not title:
         return None
-    if len(why) > MAX_WHY:
-        truncations.append({"field": "cut_work", "part": title, "kept_chars": MAX_WHY,
-                            "dropped_chars": len(why) - MAX_WHY})
-        why = why[:MAX_WHY] + " … [truncated]"
     named = str(raw.get("kind") or "").strip().casefold().replace("-", "_").replace(" ", "_")
     kind: Literal["deferred", "human_step"] = (
         "human_step" if named == "human_step" else "deferred"
     )
     return CutWork(title=title, why=why, kind=kind, stage=stage,
                    fingerprint=issue_fingerprint(title))
+
+
+def _combine(a: CutWork, b: CutWork) -> CutWork:
+    """Two items of one result that share a fingerprint, as one item that keeps both texts.
+
+    A human step wins the kind, and its text goes first so the length limit cuts the other."""
+    first, second = filing_order([a, b])
+    extra = second.why
+    if second.title.casefold() != first.title.casefold():  # alike only as far as the fingerprint
+        extra = f"{second.title}\n\n{extra}".rstrip()
+    if extra in first.why:
+        why = first.why
+    elif first.why in extra:
+        why = extra
+    else:
+        why = f"{first.why}\n\n{extra}"
+    return first.model_copy(update={"why": why})
 
 
 def absorb(
@@ -87,11 +98,17 @@ def absorb(
     items = {c.fingerprint: c for c in task.cut_work}
     reported: dict[str, CutWork] = {}
     for raw in _as_list(out.get("cut_work")):
-        item = _parse(raw, stage, truncations)
+        item = _parse(raw, stage)
         if item is None:
             drop("no title or text", value=repr(raw)[:_MAX_REPORTED])
-        else:
-            reported[item.fingerprint] = item
+            continue
+        twin = reported.get(item.fingerprint)
+        reported[item.fingerprint] = _combine(twin, item) if twin else item
+    for item in reported.values():
+        if len(item.why) > MAX_WHY:
+            truncations.append({"field": "cut_work", "part": item.title, "kept_chars": MAX_WHY,
+                                "dropped_chars": len(item.why) - MAX_WHY})
+            item.why = item.why[:MAX_WHY] + " … [truncated]"
 
     if stage is Stage.SCOPE:
         for old in [c for c in items.values() if c.stage is Stage.SCOPE]:

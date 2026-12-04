@@ -409,6 +409,40 @@ def test_the_same_title_updates_an_item_and_folding_twice_changes_nothing() -> N
             (IMPORT["title"], IMPORT["why"], "deferred")]
 
 
+@pytest.mark.parametrize("human_first", [True, False])
+def test_two_items_with_one_title_in_a_result_keep_both_texts(human_first) -> None:
+    step = {"title": "Repair ledger", "why": "1. Run `repair.py`.", "kind": "human_step"}
+    code = {"title": "repair  Ledger", "why": "Guard the writer.", "kind": "deferred"}
+    pair = [step, code] if human_first else [code, step]
+    task = _task()
+    for _ in range(2):  # a repeat of the result adds nothing
+        _fold(task, Stage.IMPLEMENT, cut_work=[*pair, EXPORT, pair[0]])
+        assert [(c.title, c.why, c.kind) for c in task.cut_work] == [
+            (step["title"], "1. Run `repair.py`.\n\nGuard the writer.", "human_step"),
+            (EXPORT["title"], EXPORT["why"], "deferred")]
+
+
+def test_titles_alike_only_as_far_as_the_fingerprint_are_both_kept() -> None:
+    task = _task()
+    first, second = "t" * 160 + " reads", "t" * 160 + " writes"
+    _fold(task, Stage.SCOPE, cut_work=[{"title": first, "why": "one", "kind": "deferred"},
+                                       {"title": second, "why": "two", "kind": "deferred"}])
+    (item,) = task.cut_work
+    assert (item.title, item.why) == (first, f"one\n\n{second}\n\ntwo")
+
+
+def test_combined_text_is_cut_once_and_the_human_steps_are_what_is_kept() -> None:
+    task = _task()
+    truncations: list[dict] = []
+    absorb(task, Stage.IMPLEMENT, {"cut_work": [
+        {"title": "Repair", "why": "c" * MAX_WHY, "kind": "deferred"},
+        {"title": "Repair", "why": "the steps", "kind": "human_step"}]}, truncations)
+    (item,) = task.cut_work
+    assert item.why.startswith("the steps\n\nccc")
+    assert len(item.why) == MAX_WHY + len(" … [truncated]")
+    assert [t["dropped_chars"] for t in truncations] == [len("the steps\n\n")]
+
+
 def test_an_item_reported_as_both_cut_and_done_is_still_cut() -> None:
     task = _task()
     _fold(task, Stage.SCOPE, cut_work=[EXPORT])

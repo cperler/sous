@@ -340,7 +340,8 @@ so its cost and failures are visible without restoring the old opaque quality lo
   touch. The fold (`orchestrator/cut_work.py`) keeps the items on `Task.cut_work`. A later SCOPE
   replaces SCOPE's items. An IMPLEMENT only adds to or updates the list, so a fix cycle that says
   nothing keeps it, and `cut_work_done` takes out an item a pass did after all. A blocked IMPLEMENT
-  changes nothing. IMPLEMENT and REVIEW are shown the list. When the task completes, or ends
+  changes nothing. Two items with one title in the same result become one that keeps both texts, and
+  is a `human_step` if either was. IMPLEMENT and REVIEW are shown the list. When the task completes, or ends
   `no_change_needed`, `Engine._file_cut_work` opens one unlabeled issue per item through
   `file_followup_keyed` (or `file_followup`), human steps first, up to the follow-up cap, each with
   a `**Source:** <task>` line. A review finding, improvement or OPTIMIZE suggestion with the title
